@@ -109,9 +109,15 @@ fn clip(slot: &Slot) -> Value {
         },
         SlotKind::Photo | SlotKind::PhotoScenic => (TIMELINE_FPS, None),
     };
+    // OTIO has no standard rotation effect; record the turn so a human (or
+    // a conform script) can re-apply it in the editor.
+    let metadata = match slot.rotate {
+        0 => json!({}),
+        deg => json!({ "eidetic": { "rotate_cw_degrees": deg } }),
+    };
     json!({
         "OTIO_SCHEMA": "Clip.2",
-        "metadata": {},
+        "metadata": metadata,
         "name": stem(&slot.source),
         "source_range": time_range(slot.start, slot.duration, rate),
         "effects": [],
@@ -212,6 +218,7 @@ mod tests {
                     start: 3.0,
                     duration: 2.0,
                     focus_x: None,
+                    rotate: 0,
                     score: 0.4,
                     pinned: false,
                     transition_in: Transition::Cut,
@@ -226,6 +233,7 @@ mod tests {
                     start: 0.0,
                     duration: 1.5,
                     focus_x: None,
+                    rotate: 0,
                     score: 0.3,
                     pinned: false,
                     transition_in: Transition::Cut,

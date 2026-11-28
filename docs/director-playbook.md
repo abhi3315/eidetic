@@ -33,8 +33,15 @@ not invented.
    `reorder`: with 4 slots, dropping 2 and reordering is
    `drop 2` + `order [4, 1, 3]`, never the post-drop numbers. Ops apply
    in a fixed order whatever order you list them: pin/unpin → retime →
-   transition → swap → drop → reorder. A bad op fails the whole call and
-   nothing is saved.
+   transition → swap → rotate → drop → reorder. A bad op fails the whole
+   call and nothing is saved.
+   - **Sideways content.** Phones filming with orientation lock on record
+     clips whose metadata says upright while the picture lies on its side
+     (sky on the left or right edge). Metadata cannot show this; a
+     preview sheet or the human can. Fix it with `rotate` (`degrees` 90
+     clockwise, -90 counter-clockwise) rather than swapping a good shot
+     away; rotate after a swap in the same batch turns the new shot, and
+     a later swap of that slot resets the turn with the footage.
    - A transition belongs to its shot and moves with it on reorder. To
      put a joint into a position the reorder *creates*, use two calls:
      `reorder [3, 1, 2]`, then `transition` slot 2 against the cut list

@@ -220,6 +220,11 @@ impl ReelProject {
                 "slot {n} has an unusable start ({})",
                 s.start
             );
+            ensure!(
+                matches!(s.rotate, 0 | 90 | 180 | 270),
+                "slot {n} turns {}°; rotations are 0, 90, 180 or 270",
+                s.rotate
+            );
             let t = s.transition_in.secs();
             ensure!(
                 (0.0..=reel::MAX_TRANSITION_SECS).contains(&t),
@@ -1356,6 +1361,15 @@ pub enum EditOp {
         slot: usize,
         style: String,
     },
+    /// Turn a slot's picture clockwise by `degrees` (0, 90, 180, 270, or
+    /// -90 for counter-clockwise), replacing any earlier turn; 0 undoes it.
+    /// For footage whose content is sideways although its metadata is
+    /// upright. Applies after swaps, so it turns the shot a swap in the
+    /// same batch brings in.
+    Rotate {
+        slot: usize,
+        degrees: i64,
+    },
     /// Replace a slot with the best library hit for a fresh query; the
     /// slot's length is kept so beat sync survives.
     Swap {
@@ -1442,7 +1456,7 @@ pub(crate) fn choose_voiceover<'a>(
 }
 
 /// Apply a batch of ops to a project, in the documented fixed order:
-/// pin/unpin → retime → transition → swap → drop → reorder, every slot
+/// pin/unpin → retime → transition → swap → rotate → drop → reorder, every slot
 /// number meaning the ORIGINAL position. Pins apply first, so a batch that
 /// pins a slot also refuses to swap or drop it, and one that unpins it
 /// allows both. Any error leaves `proj` partly mutated in memory; callers
@@ -1466,6 +1480,7 @@ pub async fn apply_ops(proj: &mut ReelProject, ops: &[EditOp], config: &Config) 
     let mut unpins = Vec::new();
     let mut retimes = Vec::new();
     let mut transitions = Vec::new();
+    let mut rotations = Vec::new();
     let mut swaps: Vec<(usize, String)> = Vec::new();
     let mut drops: HashSet<usize> = HashSet::new();
     let mut reorder: Option<Vec<usize>> = None;
@@ -1482,6 +1497,9 @@ pub async fn apply_ops(proj: &mut ReelProject, ops: &[EditOp], config: &Config) 
             }
             EditOp::Transition { slot, style } => {
                 transitions.push((idx(*slot)?, reel::Transition::parse(style)?));
+            }
+            EditOp::Rotate { slot, degrees } => {
+                rotations.push((idx(*slot)?, reel::parse_rotation(*degrees)?));
             }
             EditOp::Swap { slot, query } => swaps.push((idx(*slot)?, query.clone())),
             EditOp::Drop { slot } => {
@@ -1655,6 +1673,11 @@ pub async fn apply_ops(proj: &mut ReelProject, ops: &[EditOp], config: &Config) 
         }
     }
 
+    // After the swaps, so a batch can bring a shot in and turn it upright.
+    for (i, deg) in rotations {
+        proj.slots[i].rotate = deg;
+    }
+
     // Every slot is re-annotated, pinned ones included: their footage is
     // untouched, but what repeats them (and, after a retime, the moment
     // their motion describes) may have changed.
@@ -1723,6 +1746,7 @@ mod tests {
             start: 3.2,
             duration: 2.0,
             focus_x: Some(0.4),
+            rotate: 0,
             score: 0.31,
             pinned: true,
             transition_in: Transition::Crossfade { secs: 0.5 },
@@ -2175,6 +2199,7 @@ mod tests {
                 start: 0.0,
                 duration: 2.0 + i as f64,
                 focus_x: None,
+                rotate: 0,
                 pinned: false,
                 transition_in: Transition::Cut,
                 ..slot()
@@ -2289,6 +2314,71 @@ mod tests {
             p.slots[0].transition_in,
             Transition::Crossfade { .. }
         ));
+    }
+
+    /// A rotation names the shot like every op, travels with it through a
+    /// reorder, and 0 undoes it; pinned slots may be turned (a pin guards
+    /// the footage, and turning keeps it).
+    #[tokio::test]
+    async fn rotate_turns_the_named_shot_and_zero_undoes_it() {
+        let mut p = four();
+        let a = assets(&p);
+        p.slots[2].pinned = true;
+        apply(
+            &mut p,
+            serde_json::json!([
+                {"op": "rotate", "slot": 2, "degrees": -90},
+                {"op": "rotate", "slot": 3, "degrees": 450},
+                {"op": "reorder", "order": [2, 1, 3, 4]},
+            ]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(assets(&p), vec![a[1], a[0], a[2], a[3]]);
+        assert_eq!(p.slots[0].rotate, 270, "-90 is a counter-clockwise turn");
+        assert_eq!(p.slots[2].rotate, 90, "a full extra turn is dropped");
+        assert_eq!(p.slots[1].rotate, 0);
+        p.validate().unwrap();
+        // The field survives a save and load, and is absent when unturned.
+        let json = serde_json::to_value(&p).unwrap();
+        assert_eq!(json["slots"][0]["rotate"], 270);
+        assert!(json["slots"][1].get("rotate").is_none(), "{json}");
+        let back: ReelProject = serde_json::from_value(json).unwrap();
+        assert_eq!(back.slots[0].rotate, 270);
+
+        apply(
+            &mut p,
+            serde_json::json!([{"op": "rotate", "slot": 1, "degrees": 0}]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(p.slots[0].rotate, 0);
+    }
+
+    #[tokio::test]
+    async fn rotate_refuses_anything_but_quarter_turns_and_changes_nothing() {
+        let mut p = four();
+        let err = apply(
+            &mut p,
+            serde_json::json!([
+                {"op": "rotate", "slot": 1, "degrees": 90},
+                {"op": "rotate", "slot": 2, "degrees": 45},
+            ]),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("not a quarter turn"), "{err}");
+        assert!(p.slots.iter().all(|s| s.rotate == 0), "nothing applied");
+    }
+
+    /// A hand-edited project with an impossible turn is refused before any
+    /// render reads it.
+    #[test]
+    fn validate_refuses_a_rotation_that_is_not_a_quarter_turn() {
+        let mut p = four();
+        p.slots[1].rotate = 45;
+        let err = p.validate().unwrap_err();
+        assert!(err.to_string().contains("slot 2 turns 45°"), "{err}");
     }
 
     #[tokio::test]

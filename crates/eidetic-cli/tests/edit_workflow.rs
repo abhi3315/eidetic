@@ -227,7 +227,8 @@ fn edit_reel_descriptions_state_the_contract_the_tests_check() {
     for claim in [
         "BEFORE the call",
         "a drop does not renumber later ops",
-        "pin/unpin, retime, transition, swap, drop, reorder",
+        "pin/unpin, retime, transition, swap, rotate, drop, reorder",
+        "it applies after swaps",
         "moves with it on reorder",
         "use two calls",
         "changes nothing on disk",
@@ -970,6 +971,121 @@ fn preview_sheet_shows_each_slot_as_the_render_frames_it() {
     assert_eq!(std::fs::read(&output).unwrap(), b"the final reel");
     assert_eq!(listing(dir), files_before);
     assert!(listing(&dir.join("tmp")).is_empty());
+}
+
+/// Footage whose content lies on its side while its metadata says upright
+/// (a phone filming with orientation lock on) is turned with `rotate`, and
+/// the frames the render reads come out turned: an 80x40 clip, red left and
+/// blue right, turned 90° clockwise stands portrait with red on top; turned
+/// -90° with blue on top. The CLI flag takes the same degrees.
+#[test]
+fn rotate_turns_a_sideways_clip_upright_in_what_the_render_reads() {
+    if eidetic_ingest::video::ffmpeg().is_none() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let home = scratch();
+    let dir = home.path();
+    let arg = |p: &Path| p.to_str().unwrap().to_string();
+    let lib = library(dir);
+    let flat = lib.join("flat.mp4");
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=red:s=80x40:r=30:d=1",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=blue:s=80x40:r=30:d=1",
+        "-filter_complex",
+        "[0][1]hstack",
+        "-pix_fmt",
+        "yuv420p",
+        &arg(&flat),
+    ]);
+    let clip = |transition_in: Value| SlotSpec {
+        source: flat.clone(),
+        kind: "video",
+        start: 0.0,
+        duration: 1.0,
+        transition_in,
+    };
+    let project = write_project(
+        dir,
+        (320, 180),
+        "pad",
+        &[clip(json!("cut")), clip(json!("cut")), clip(json!("cut"))],
+    );
+
+    let mut mcp = Mcp::start_with(dir, &["--allow-previews"]);
+    let out = mcp
+        .call(
+            "edit_reel",
+            json!({"project": arg(&project), "ops": [
+                {"op": "rotate", "slot": 1, "degrees": 90},
+                {"op": "rotate", "slot": 2, "degrees": -90},
+            ]}),
+        )
+        .unwrap();
+    // The returned cut list shows the turns the agent asked for.
+    let text = out.to_string();
+    assert!(text.contains(r#""rotate":90"#), "{text}");
+    assert!(text.contains(r#""rotate":270"#), "{text}");
+    let slots = saved(&project)["slots"].clone();
+    assert_eq!(slots[0]["rotate"], json!(90));
+    assert_eq!(slots[1]["rotate"], json!(270));
+    assert!(slots[2].get("rotate").is_none(), "{slots}");
+
+    let (_, img) = sheet(&mcp.call_raw("preview_sheet", json!({"project": arg(&project)})));
+    let ends = |k: u32| {
+        let (x, y) = tile_origin(k);
+        (
+            patch(&img, x + 20, y + 90),
+            patch(&img, x + 160, y + 30),
+            patch(&img, x + 160, y + 150),
+        )
+    };
+    let (side, top, bottom) = ends(0);
+    assert!(is(side, BLACK), "a turned clip is portrait: {side:?}");
+    assert!(
+        is(top, RED) && is(bottom, BLUE),
+        "90°: top {top:?} bottom {bottom:?}"
+    );
+    let (side, top, bottom) = ends(1);
+    assert!(is(side, BLACK), "{side:?}");
+    assert!(
+        is(top, BLUE) && is(bottom, RED),
+        "-90°: top {top:?} bottom {bottom:?}"
+    );
+    // The unturned clip still fills the landscape frame side to side.
+    let (x, y) = tile_origin(2);
+    assert!(is(patch(&img, x + 20, y + 90), RED));
+    assert!(is(patch(&img, x + 300, y + 90), BLUE));
+    drop(mcp);
+
+    // The CLI takes the same degrees (negative ones included) and undoes
+    // a turn with 0; a non-quarter turn is refused without writing.
+    let reel_edit = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_eidetic"));
+        cmd.args(["reel", "edit"]).arg(&project).args(args);
+        hermetic(&mut cmd, dir);
+        cmd.output().expect("run eidetic reel edit")
+    };
+    let out = reel_edit(&["--rotate", "1", "0", "--rotate", "3", "-90", "--dry-run"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let slots = saved(&project)["slots"].clone();
+    assert!(slots[0].get("rotate").is_none(), "{slots}");
+    assert_eq!(slots[2]["rotate"], json!(270));
+    let before = std::fs::read(&project).unwrap();
+    let out = reel_edit(&["--rotate", "2", "45", "--dry-run"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("not a quarter turn"));
+    assert_eq!(std::fs::read(&project).unwrap(), before);
 }
 
 #[test]

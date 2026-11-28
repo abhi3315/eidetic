@@ -115,6 +115,13 @@ pub struct Slot {
     /// cover-crop window. None = centred.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus_x: Option<f64>,
+    /// Clockwise quarter turns (0, 90, 180 or 270 degrees) the render
+    /// applies on top of what the source shows upright — for footage whose
+    /// *content* is sideways although its metadata is not (a phone recording
+    /// with orientation lock on). Set with `reel edit --rotate`; a swap
+    /// resets it with the footage.
+    #[serde(default, skip_serializing_if = "is_unrotated")]
+    pub rotate: u16,
     /// The search score that put the asset here; 0 when placed by hand.
     #[serde(default)]
     pub score: f32,
@@ -142,6 +149,31 @@ pub struct Slot {
     /// or no embedding from the active model and no identical footage).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub near_duplicates: Option<Vec<SlotRef>>,
+}
+
+fn is_unrotated(deg: &u16) -> bool {
+    *deg == 0
+}
+
+/// A clockwise rotation in degrees as a slot stores it: any multiple of 90
+/// (negative = counter-clockwise), normalised to 0, 90, 180 or 270.
+pub fn parse_rotation(degrees: i64) -> Result<u16> {
+    anyhow::ensure!(
+        degrees % 90 == 0,
+        "rotation {degrees} is not a quarter turn; use 0, 90, 180, 270 or -90"
+    );
+    Ok(degrees.rem_euclid(360) as u16)
+}
+
+/// The ffmpeg filters that turn a frame `deg` degrees clockwise, with a
+/// trailing comma so they prefix a chain; empty for no rotation.
+fn rotation_prefix(deg: u16) -> &'static str {
+    match deg {
+        90 => "transpose=clock,",
+        180 => "hflip,vflip,",
+        270 => "transpose=cclock,",
+        _ => "",
+    }
 }
 
 /// Names a slot independently of its position, so annotations survive
@@ -515,6 +547,9 @@ impl Slot {
         if self.pinned {
             s.push_str(" [pinned]");
         }
+        if self.rotate != 0 {
+            s.push_str(&format!(" [turned {}° clockwise]", self.rotate));
+        }
         if self.kind == SlotKind::Video {
             match self.motion {
                 Some(m) => s.push_str(&format!(" [motion {m:.3}]")),
@@ -530,7 +565,8 @@ impl Slot {
                     None => "no rotation metadata".to_string(),
                 };
                 s.push_str(&format!(" [{}x{}, {rotation}]", g.width, g.height));
-                if g.may_render_sideways() {
+                // A turned slot was fixed by hand; the warning is answered.
+                if g.may_render_sideways() && self.rotate == 0 {
                     s.push_str(" [rotation not applied by the render: may come out sideways]");
                 }
             }
@@ -552,6 +588,7 @@ fn video_slot(r: &SearchResult, start: f64, duration: f64, focus_x: Option<f64>)
         start,
         duration,
         focus_x,
+        rotate: 0,
         score: r.score,
         pinned: false,
         transition_in: Transition::Cut,
@@ -573,6 +610,7 @@ fn photo_slot(r: &SearchResult, library_dir: &Path, duration: f64, scenic: bool)
         start: 0.0,
         duration,
         focus_x: None,
+        rotate: 0,
         score: r.score,
         pinned: false,
         transition_in: Transition::Cut,
@@ -865,7 +903,11 @@ pub fn render(
         let seg_path = workdir.path().join(format!("seg_{i:03}.mp4"));
         let rendered = slot.duration + fade;
         let mut vf = match slot.kind {
-            SlotKind::Photo => ken_burns_filter(width, height, rendered),
+            SlotKind::Photo => format!(
+                "{}{}",
+                rotation_prefix(slot.rotate),
+                ken_burns_filter(width, height, rendered)
+            ),
             SlotKind::Video | SlotKind::PhotoScenic => still_filter(slot, width, height, fit),
         };
         // Real phone footage carries non-square sample aspect ratios; the
@@ -1498,14 +1540,24 @@ pub fn photo_source(r: &SearchResult, library_dir: &Path) -> PathBuf {
 /// cover-crop the Ken Burns push-in starts from. Shared with the preview
 /// sheet so a tile shows what the reel will.
 pub(crate) fn still_filter(slot: &Slot, w: u32, h: u32, fit: Fit) -> String {
-    match slot.kind {
-        SlotKind::Video => match slot.focus_x {
+    // The face focus is a fraction of the source's width: a half turn
+    // mirrors it, a quarter turn moves it onto the other axis, where the
+    // horizontal crop window cannot follow it — so it centres, still
+    // framed as a face shot (Auto covers faces, blur-fills scenery).
+    let focus = match slot.rotate {
+        0 => slot.focus_x,
+        180 => slot.focus_x.map(|fx| 1.0 - fx),
+        _ => slot.focus_x.map(|_| 0.5),
+    };
+    let framed = match slot.kind {
+        SlotKind::Video => match focus {
             Some(fx) => focus_filter(w, h, fit.resolve(true), fx),
             None => normalize_filter(w, h, fit.resolve(false)),
         },
         SlotKind::Photo => normalize_filter(w, h, Fit::Cover),
         SlotKind::PhotoScenic => blur_fill_filter(w, h),
-    }
+    };
+    format!("{}{framed}", rotation_prefix(slot.rotate))
 }
 
 /// Cover-crop centred on a horizontal focus point (0..1 of source width) —
@@ -2159,6 +2211,7 @@ mod tests {
             start,
             duration: 2.0,
             focus_x: None,
+            rotate: 0,
             score: 0.3,
             pinned: false,
             transition_in: Transition::Cut,
@@ -2261,6 +2314,94 @@ mod tests {
         );
         let slots = plan(&pool, 6.0, &lib(), &HashMap::new(), &sig);
         assert_eq!(ids(&slots), vec![pool[0].id, pool[1].id]);
+    }
+
+    /// The turn runs first, so the framing (crop, blur fill, Ken Burns)
+    /// works on the upright picture; a quarter turn drops the face focus,
+    /// which is a fraction of the unturned width, and a half turn mirrors it.
+    #[test]
+    fn rotation_prefixes_the_framing_and_moves_the_focus() {
+        let mut s = video_at(AssetId::new(), 0.0);
+        s.focus_x = Some(0.2);
+        let plain = still_filter(&s, 1080, 1920, Fit::Cover);
+        assert!(!plain.contains("transpose"), "{plain}");
+
+        s.rotate = 90;
+        let turned = still_filter(&s, 1080, 1920, Fit::Cover);
+        assert!(turned.starts_with("transpose=clock,"), "{turned}");
+        let centred = Slot {
+            rotate: 0,
+            focus_x: Some(0.5),
+            ..s.clone()
+        };
+        assert_eq!(
+            turned,
+            format!(
+                "transpose=clock,{}",
+                still_filter(&centred, 1080, 1920, Fit::Cover)
+            ),
+            "a quarter turn centres the face crop instead of steering it"
+        );
+        // Auto still frames a face shot as one (cover), not as scenery.
+        assert_eq!(
+            still_filter(&s, 1080, 1920, Fit::Auto),
+            format!(
+                "transpose=clock,{}",
+                still_filter(&centred, 1080, 1920, Fit::Auto)
+            )
+        );
+
+        s.rotate = 270;
+        assert!(still_filter(&s, 1080, 1920, Fit::Cover).starts_with("transpose=cclock,"));
+
+        s.rotate = 180;
+        let half = still_filter(&s, 1080, 1920, Fit::Cover);
+        let mirrored = Slot {
+            rotate: 0,
+            focus_x: Some(0.8),
+            ..s.clone()
+        };
+        assert_eq!(
+            half,
+            format!(
+                "hflip,vflip,{}",
+                still_filter(&mirrored, 1080, 1920, Fit::Cover)
+            )
+        );
+        assert!(
+            s.describe().contains("[turned 180° clockwise]"),
+            "{}",
+            s.describe()
+        );
+    }
+
+    /// Turning a slot answers the metadata warning: the cut list stops
+    /// telling an agent to fix what it already fixed.
+    #[test]
+    fn a_turned_slot_no_longer_warns_it_may_render_sideways() {
+        let mut s = video_at(AssetId::new(), 0.0);
+        s.geometry = Some(Geometry {
+            width: 4000,
+            height: 3000,
+            rotation_cw: Some(90),
+            rotation_applied: false,
+        });
+        assert!(s.describe().contains("may come out sideways"));
+        s.rotate = 90;
+        assert!(
+            !s.describe().contains("may come out sideways"),
+            "{}",
+            s.describe()
+        );
+    }
+
+    #[test]
+    fn parse_rotation_normalises_quarter_turns() {
+        assert_eq!(parse_rotation(0).unwrap(), 0);
+        assert_eq!(parse_rotation(-90).unwrap(), 270);
+        assert_eq!(parse_rotation(-270).unwrap(), 90);
+        assert_eq!(parse_rotation(720).unwrap(), 0);
+        assert!(parse_rotation(30).is_err());
     }
 
     #[test]
@@ -2547,6 +2688,7 @@ mod tests {
             start: 0.0,
             duration: 0.5,
             focus_x: None,
+            rotate: 0,
             score: 0.0,
             pinned: false,
             transition_in: Transition::Cut,

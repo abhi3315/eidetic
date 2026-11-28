@@ -174,7 +174,7 @@ struct EditReelParams {
     /// Mutations, applied as one all-or-nothing batch. Every slot number
     /// (reorder included) is 1-based against the cut list as it was BEFORE
     /// this call, whatever order the ops are listed in; they then apply as
-    /// pin/unpin → retime → transition → swap → drop → reorder.
+    /// pin/unpin → retime → transition → swap → rotate → drop → reorder.
     ops: Vec<EditOp>,
 }
 
@@ -409,9 +409,10 @@ impl EideticMcp {
     }
 
     #[tool(
-        description = "Mutate a reel project: swap a slot for a fresh search, drop, pin/unpin, retime, set transitions (cut/crossfade/dip/slide/whip, e.g. \"crossfade:0.8\"), reorder. \
+        description = "Mutate a reel project: swap a slot for a fresh search, drop, pin/unpin, retime, set transitions (cut/crossfade/dip/slide/whip, e.g. \"crossfade:0.8\"), rotate, reorder. \
             Index basis: every slot number in one call — reorder included — is the 1-based \"n\" from the cut list BEFORE the call; a drop does not renumber later ops. \
-            Ops apply in a fixed order regardless of how they are listed: pin/unpin, retime, transition, swap, drop, reorder. \
+            Ops apply in a fixed order regardless of how they are listed: pin/unpin, retime, transition, swap, rotate, drop, reorder. \
+            rotate turns a slot's picture clockwise by degrees (90, 180, 270, or -90 counter-clockwise; 0 undoes): use it when a clip's content lies on its side although its metadata is upright (sky at the left or right edge on a preview sheet) instead of swapping the shot away; it applies after swaps, so it turns the shot a swap in the same call brings in, and a swap in a later call resets the turn with the footage. \
             A reorder lists every slot not dropped in this call exactly once (4 slots, drop 2 → order [4,1,3]). \
             Pinned slots refuse swap and drop; pinning in the same call already protects, unpinning in the same call already releases. \
             A transition belongs to its shot and moves with it on reorder; the shot that ends up first has no joint, so its transition is ignored. \
@@ -831,12 +832,16 @@ fn cut_list_json(proj: &ReelProject, project_path: &Path) -> Value {
                     json!(s.motion.map(|m| (m as f64 * 1000.0).round() / 1000.0)),
                 );
             }
+            // Only a turned slot carries the key, like the project file.
+            if s.rotate != 0 {
+                o.insert("rotate".into(), json!(s.rotate));
+            }
             if let Some(g) = s.geometry {
                 o.insert("width".into(), json!(g.width));
                 o.insert("height".into(), json!(g.height));
                 o.insert("rotation_cw".into(), json!(g.rotation_cw));
                 o.insert("rotation_applied".into(), json!(g.rotation_applied));
-                if g.may_render_sideways() {
+                if g.may_render_sideways() && s.rotate == 0 {
                     o.insert("may_render_sideways".into(), json!(true));
                 }
             }
@@ -860,7 +865,8 @@ fn grid_provenance(g: &eidetic_ingest::beats::BeatGrid) -> Value {
 /// agent never mistakes a heuristic for a measurement it is not.
 const SIGNALS_NOTE: &str = "motion (videos only): mean pixel change between the matched frame and one 0.2s later, 0..1, uncalibrated — compare slots, don't threshold; null = not measured. \
      similar_to: other slots that repeat this one — the same footage (same photo, or the same moment of the same video) or a near-duplicate stored embedding (same scene, maybe a different file); null = could not be checked. \
-     width/height/rotation_cw come from file metadata: they can flag a rotation the render will not apply (may_render_sideways), but rotation 0 does not prove the picture is upright.";
+     width/height/rotation_cw come from file metadata: they can flag a rotation the render will not apply (may_render_sideways), but rotation 0 does not prove the picture is upright. \
+     rotate: the clockwise turn (90, 180 or 270) this edit applies on top of that, set with the rotate op for a clip whose content lies on its side; absent = none.";
 
 /// A transition in the edit-op vocabulary, e.g. `crossfade:0.8`.
 fn transition_spec(t: reel::Transition) -> String {
