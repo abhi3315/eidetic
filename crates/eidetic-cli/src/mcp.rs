@@ -836,6 +836,12 @@ fn cut_list_json(proj: &ReelProject, project_path: &Path) -> Value {
             if s.rotate != 0 {
                 o.insert("rotate".into(), json!(s.rotate));
             }
+            if let Some(n) = s.sideways {
+                o.insert(
+                    "sideways".into(),
+                    json!({"turn": n.turn_cw, "applied": n.applied}),
+                );
+            }
             if let Some(g) = s.geometry {
                 o.insert("width".into(), json!(g.width));
                 o.insert("height".into(), json!(g.height));
@@ -866,7 +872,8 @@ fn grid_provenance(g: &eidetic_ingest::beats::BeatGrid) -> Value {
 const SIGNALS_NOTE: &str = "motion (videos only): mean pixel change between the matched frame and one 0.2s later, 0..1, uncalibrated — compare slots, don't threshold; null = not measured. \
      similar_to: other slots that repeat this one — the same footage (same photo, or the same moment of the same video) or a near-duplicate stored embedding (same scene, maybe a different file); null = could not be checked. \
      width/height/rotation_cw come from file metadata: they can flag a rotation the render will not apply (may_render_sideways), but rotation 0 does not prove the picture is upright. \
-     rotate: the clockwise turn (90, 180 or 270) this edit applies on top of that, set with the rotate op for a clip whose content lies on its side; absent = none.";
+     rotate: the clockwise turn (90, 180 or 270) this edit applies on top of that, set with the rotate op for a clip whose content lies on its side; absent = none. \
+     sideways (videos only): what zero-shot detection made of the clip's content when it was planned or swapped in — turn is the clockwise turn that would stand it upright; applied: true means the planner already set rotate to it (undo with rotate 0 if the clip was upright), false means the evidence was weak: look before turning. Absent = not flagged, or never checked; detection misses some sideways clips.";
 
 /// A transition in the edit-op vocabulary, e.g. `crossfade:0.8`.
 fn transition_spec(t: reel::Transition) -> String {

@@ -51,6 +51,12 @@ enum Command {
         /// and changes no embedding.
         #[arg(long)]
         backfill_motion: bool,
+        /// Only score already-embedded video moments for sideways content
+        /// (clips filmed with orientation lock on, whose picture lies on its
+        /// side): embedded before the scores existed. Needs ffmpeg and loads
+        /// the embedding model; changes no embedding.
+        #[arg(long, conflicts_with = "backfill_motion")]
+        backfill_sideways: bool,
     },
     /// Generate missing thumbnails for previously-imported images.
     Thumbnail,
@@ -525,7 +531,10 @@ async fn main() -> anyhow::Result<()> {
                 .context("eval thread panicked")??;
         }
 
-        Command::Embed { backfill_motion } => {
+        Command::Embed {
+            backfill_motion,
+            backfill_sideways,
+        } => {
             let config = Config::from_env()?;
 
             let models_dir = config.paths.models_cache.clone();
@@ -537,6 +546,9 @@ async fn main() -> anyhow::Result<()> {
 
             if backfill_motion {
                 return backfill_motion_scores(&repo).await;
+            }
+            if backfill_sideways {
+                return backfill_sideways_scores(&repo, &models_dir).await;
             }
             let motion_backlog = repo
                 .fetch_motion_backlog()
@@ -557,6 +569,20 @@ async fn main() -> anyhow::Result<()> {
             // which.
             let (model_id, _dim) = eidetic_ml::active_model()
                 .context("failed to resolve the active embedding model")?;
+            if eidetic_ml::orientation::calibrated(model_id) {
+                let unscored = repo
+                    .fetch_sideways_backlog(model_id)
+                    .await
+                    .context("failed to count unscored video moments")?
+                    .len();
+                if unscored > 0 {
+                    eprintln!(
+                        "{unscored} embedded video(s) were never checked for sideways content; \
+                         `eidetic embed --backfill-sideways` scores them (reels cannot turn \
+                         them upright until then)."
+                    );
+                }
+            }
 
             let unembedded = repo
                 .fetch_unembedded(model_id)
@@ -656,14 +682,24 @@ async fn main() -> anyhow::Result<()> {
                                         )
                                         .ok()
                                         .flatten();
-                                        Ok((v, motion))
+                                        // Same rule: an unscored frame is
+                                        // NULL, never a failed frame.
+                                        let sideways = embedder
+                                            .sideways_scores(&frame, &v)
+                                            .ok()
+                                            .flatten()
+                                            .map(|s| [s.as_is, s.cw, s.ccw]);
+                                        Ok((v, motion, sideways))
                                     });
                                 match result {
-                                    Ok((vector, motion)) => frames.push(eidetic_db::NewFrame {
-                                        ts_secs: ts,
-                                        vector,
-                                        motion,
-                                    }),
+                                    Ok((vector, motion, sideways)) => {
+                                        frames.push(eidetic_db::NewFrame {
+                                            ts_secs: ts,
+                                            vector,
+                                            motion,
+                                            sideways,
+                                        })
+                                    }
                                     Err(e) => first_err = first_err.or(Some(e)),
                                 }
                             }
@@ -2143,6 +2179,89 @@ async fn reel_edit(
     println!("Rendering {}x{} @ 30fps…", proj.width, proj.height);
     project::render_project(&proj, &proj.render_target(false)).await?;
     println!("Wrote {}", proj.output.display());
+    Ok(())
+}
+
+/// `eidetic embed --backfill-sideways`: score embedded video moments of the
+/// active model that have no sideways scores. Each moment's frame is decoded
+/// again and embedded three ways (as it is and turned both ways); stored
+/// embeddings are untouched. A moment that cannot be decoded stays unscored
+/// and is listed again next run.
+async fn backfill_sideways_scores(
+    repo: &eidetic_db::AssetsRepo,
+    models_dir: &std::path::Path,
+) -> anyhow::Result<()> {
+    if eidetic_ingest::video::ffmpeg().is_none() {
+        anyhow::bail!(
+            "sideways backfill needs ffmpeg; install it (or set EIDETIC_FFMPEG_PATH) and re-run"
+        );
+    }
+    let (model_id, _dim) =
+        eidetic_ml::active_model().context("failed to resolve the active embedding model")?;
+    if !eidetic_ml::orientation::calibrated(model_id) {
+        println!(
+            "Sideways detection is calibrated for the default model only; {model_id} \
+             moments are not scored. Turn clips by hand with `eidetic reel edit --rotate`."
+        );
+        return Ok(());
+    }
+    let backlog = repo
+        .fetch_sideways_backlog(model_id)
+        .await
+        .context("failed to list unscored video moments")?;
+    if backlog.is_empty() {
+        println!("Every embedded video moment already has sideways scores.");
+        return Ok(());
+    }
+    let models_dir = models_dir.to_path_buf();
+    let mut embedder =
+        tokio::task::spawn_blocking(move || eidetic_ml::SiglipEmbedder::load(&models_dir))
+            .await
+            .context("model load thread panicked")?
+            .context("failed to load the embedding model")?;
+    let total = backlog.len();
+    let (mut scored, mut unscorable) = (0usize, 0usize);
+    for (i, video) in backlog.into_iter().enumerate() {
+        let path = video.storage_path.clone();
+        let timestamps = video.timestamps.clone();
+        let (back, results) = tokio::task::spawn_blocking(move || {
+            let results: Vec<(f64, Option<[f32; 3]>)> = timestamps
+                .into_iter()
+                .map(|ts| {
+                    let scores = eidetic_ingest::video::extract_frame(&path, ts)
+                        .ok()
+                        .flatten()
+                        .and_then(|frame| {
+                            let v = embedder.embed_image(&frame).ok()?;
+                            embedder.sideways_scores(&frame, &v).ok().flatten()
+                        })
+                        .map(|s| [s.as_is, s.cw, s.ccw]);
+                    (ts, scores)
+                })
+                .collect();
+            (embedder, results)
+        })
+        .await
+        .context("sideways thread panicked")?;
+        embedder = back;
+        let ok: Vec<(f64, [f32; 3])> = results
+            .iter()
+            .filter_map(|(ts, s)| s.map(|s| (*ts, s)))
+            .collect();
+        unscorable += results.len() - ok.len();
+        scored += ok.len();
+        repo.store_frame_sideways(video.id, model_id, &ok)
+            .await
+            .context("failed to store sideways scores")?;
+        println!(
+            "[{}/{total}] {} ({}/{} moment(s) scored)",
+            i + 1,
+            video.storage_path.display(),
+            ok.len(),
+            results.len()
+        );
+    }
+    println!("Done. Scored {scored} moment(s); {unscorable} could not be decoded.");
     Ok(())
 }
 

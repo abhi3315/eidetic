@@ -437,6 +437,7 @@ async fn legacy_rows_never_rank_under_a_pinned_model_id() {
         ts_secs: 1.0,
         vector: v.clone(),
         motion: None,
+        sideways: None,
     };
     repo.store_frame_embeddings(video, &[frame], LEGACY)
         .await
@@ -926,6 +927,7 @@ fn frame(ts_secs: f64) -> eidetic_db::NewFrame {
         ts_secs,
         vector: unit_vector(),
         motion: None,
+        sideways: None,
     }
 }
 

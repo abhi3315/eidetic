@@ -3,6 +3,7 @@ pub mod downbeats;
 mod error;
 pub mod face;
 pub mod image_io;
+pub mod orientation;
 mod siglip;
 #[cfg(feature = "speech")]
 pub mod speech;
