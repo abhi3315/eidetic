@@ -777,15 +777,12 @@ pub async fn plan_projects(spec: &ReelSpec, config: &Config) -> Result<Vec<ReelP
         .context("failed to connect to database")?;
     let repo = AssetsRepo::new(pool);
 
-    // Over-fetch: the plan trims to the target duration and drops the weak
-    // tail, so more candidates only ever improve the cut.
-    let candidates = (spec.duration / 2.0).ceil() as u32 + 10;
     let results = repo
         .search(
             &spec.prompt,
             query_emb.as_slice(),
             model_id,
-            candidates,
+            reel::candidate_pool(spec.duration),
             &eidetic_db::SearchFilters::default(),
         )
         .await

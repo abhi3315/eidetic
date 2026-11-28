@@ -673,6 +673,20 @@ fn motion_norm(pool: &[SearchResult], signals: &Signals) -> Vec<f64> {
         .collect()
 }
 
+/// How many search hits to plan a `target_secs` reel from. The plan trims
+/// to the target duration and [`strong_prefix`] drops the weak tail, so
+/// over-fetching never lowers the cut's floor; what it buys is alternates.
+/// A beat-synced reel cuts about once a bar (under 2 s at common tempi,
+/// twice that often in high-energy sections), and the diversity penalty in [`pick`] can only skip a
+/// near-duplicate when something else is left: with one hit per slot plus
+/// a few spare (the old `secs / 2 + 10`), a 30 s trip reel on a real
+/// 325-asset library repeated the same river scene in 9 of 20 slots; at
+/// this size it repeated none and its weakest slot scored 0.141 against
+/// 0.148.
+pub fn candidate_pool(target_secs: f64) -> u32 {
+    (target_secs.max(0.0) * 1.5).ceil() as u32 + 10
+}
+
 /// The prefix of (score-sorted) `results` that clears the weak-tail rules:
 /// positive score, at least [`RELATIVE_SCORE_FLOOR`] of the top hit. This
 /// is the pool every planner consumes — exposed so `--variations` can
