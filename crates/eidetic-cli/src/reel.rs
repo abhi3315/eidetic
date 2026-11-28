@@ -943,7 +943,10 @@ pub fn render(
         // concat/xfade filters refuse inputs whose SARs differ, so every
         // segment is squared here (found dogfooding on real trip media —
         // synthetic test sources are always 1:1 already).
-        vf.push_str(",setsar=1");
+        // Limited-range 4:2:0 out of every segment (see DELIVERY_PIX_FMT):
+        // JPEG sources decode full-range, and the range must be converted,
+        // not just retagged.
+        vf.push_str(",scale=out_range=tv,format=yuv420p,setsar=1");
         // Dip-to-black as an ENDING is the one place it always earns its
         // keep: with music, the video tail fades with the audio's fade.
         // The fade shrinks with a short final slot (drop sections end on
@@ -971,6 +974,7 @@ pub fn render(
             .args(["-t", &format!("{rendered:.3}")])
             .args(["-vf", &vf])
             .args(["-an", "-c:v", "libx264", "-preset", "veryfast"])
+            .args(DELIVERY_PIX_FMT)
             .arg(&seg_path);
         let done = subprocess::run(
             &mut cmd,
@@ -1049,6 +1053,14 @@ pub struct Music<'a> {
     pub track: &'a Path,
     pub start: f64,
 }
+
+/// Every encode in a render ends in 4:2:0, limited-range H.264 (High
+/// profile): what phones, Safari, QuickTime and upload pipelines accept.
+/// Left to choose, libx264 kept full-range yuvj420p from JPEG photos and
+/// went to 4:4:4 (High 4:4:4 Predictive) behind RGB-only filters, and the
+/// lossless concat join carried either into the final file: every dogfood
+/// reel since v0.8 came out 4:4:4.
+const DELIVERY_PIX_FMT: [&str; 2] = ["-pix_fmt", "yuv420p"];
 
 /// Lossless join for an all-cuts reel: the concat demuxer with `-c copy`.
 fn concat_copy(
@@ -1132,6 +1144,7 @@ fn xfade_chain(
     cmd.args(["-filter_complex", &graph])
         .args(["-map", &format!("[{acc}]")])
         .args(["-c:v", "libx264", "-preset", "veryfast"])
+        .args(DELIVERY_PIX_FMT)
         .args(extra)
         .arg(output);
     let done =

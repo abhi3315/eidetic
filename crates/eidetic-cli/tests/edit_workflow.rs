@@ -2771,3 +2771,92 @@ fn a_reel_whose_music_starts_mid_track_renders_from_there() {
     assert!(err.contains("which is only 8.0s long"), "{err}");
     assert_eq!(std::fs::read(&output).unwrap(), before);
 }
+
+/// `profile,pix_fmt` of a file's video stream, as ffprobe prints them.
+fn video_format(path: &Path) -> String {
+    let ffprobe = eidetic_ingest::video::ffprobe().unwrap();
+    let out = std::process::Command::new(ffprobe)
+        .args(["-v", "error", "-select_streams", "v:0"])
+        .args(["-show_entries", "stream=profile,pix_fmt", "-of", "csv=p=0"])
+        .arg(path)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Every render is 4:2:0 H.264 (High, yuv420p), whatever its sources and
+/// joins: phones, Safari and upload pipelines refuse or mangle the 4:4:4
+/// that full-range JPEG photos and some filters drift into if the encoder
+/// is left to choose (found on the real dogfood reels, all High 4:4:4).
+#[test]
+fn every_render_is_yuv420p_whatever_the_sources_and_joins() {
+    if eidetic_ingest::video::ffmpeg().is_none() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let home = scratch();
+    let dir = home.path();
+    let arg = |p: &Path| p.to_str().unwrap().to_string();
+    // A JPEG decodes as full-range yuvj; a phone-like clip is plain yuv420p.
+    let jpeg = dir.join("photo.jpg");
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=size=320x240",
+        "-frames:v",
+        "1",
+        &arg(&jpeg),
+    ]);
+    let clip = dir.join("clip.mp4");
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=size=256x144:rate=30",
+        "-t",
+        "3",
+        "-pix_fmt",
+        "yuv420p",
+        &arg(&clip),
+    ]);
+    let video = |transition_in: Value| SlotSpec {
+        source: clip.clone(),
+        kind: "video",
+        start: 0.5,
+        duration: 1.0,
+        transition_in,
+    };
+    let scenic = |transition_in: Value| SlotSpec {
+        kind: "photo_scenic",
+        transition_in,
+        ..photo(&jpeg, 1.0)
+    };
+    let mut mcp = Mcp::start(dir);
+    for (name, frame, slots) in [
+        (
+            "cuts",
+            "cover",
+            vec![photo(&jpeg, 1.0), video(json!("cut"))],
+        ),
+        (
+            "crossfades",
+            "blur",
+            vec![
+                video(json!("cut")),
+                scenic(json!({"crossfade": {"secs": 0.3}})),
+                SlotSpec {
+                    transition_in: json!({"whip": {"secs": 0.2}}),
+                    ..photo(&jpeg, 1.0)
+                },
+            ],
+        ),
+    ] {
+        let project = write_project(dir, (180, 320), frame, &slots);
+        std::fs::remove_file(dir.join("reel.mp4")).ok();
+        mcp.call("render", json!({"project": arg(&project)}))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let format = video_format(&dir.join("reel.mp4"));
+        assert_eq!(format, "High,yuv420p", "{name}");
+    }
+}
