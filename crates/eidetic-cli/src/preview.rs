@@ -445,6 +445,7 @@ mod tests {
             start,
             duration,
             focus_x: None,
+            rotate: 0,
             score: 0.0,
             pinned: false,
             transition_in: Transition::Cut,

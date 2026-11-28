@@ -246,8 +246,8 @@ enum ReelAction {
     /// Edit a reel project file and re-render it. All slot numbers refer
     /// to the cut list as last printed (1-based); when several ops are
     /// combined in one call they are resolved against that same numbering,
-    /// then applied as pin/unpin → retime → transition → swap → drop →
-    /// reorder. A transition belongs to its shot and moves with it on
+    /// then applied as pin/unpin → retime → transition → swap → rotate →
+    /// drop → reorder. A transition belongs to its shot and moves with it on
     /// --reorder; to set the joint into a NEW position, reorder first and
     /// transition in a second edit.
     Edit {
@@ -284,6 +284,13 @@ enum ReelAction {
         /// first has no joint, so its transition is ignored.
         #[arg(long, num_args = 2, value_names = ["SLOT", "STYLE"])]
         transition: Vec<String>,
+
+        /// Turn slot N's picture clockwise: --rotate N 90. Degrees are 0,
+        /// 90, 180, 270 or -90 (counter-clockwise); 0 undoes an earlier
+        /// turn. For clips whose content is sideways although the player
+        /// shows them upright (filmed with orientation lock on). Repeatable.
+        #[arg(long, num_args = 2, value_names = ["SLOT", "DEGREES"], allow_hyphen_values = true)]
+        rotate: Vec<String>,
 
         /// Reorder the (surviving) slots: a comma-separated permutation
         /// using the printed numbers, e.g. --reorder 3,1,2. With --drop,
@@ -1309,6 +1316,7 @@ async fn main() -> anyhow::Result<()> {
                     unpin,
                     retime,
                     transition,
+                    rotate,
                     reorder,
                     output,
                     export,
@@ -1324,6 +1332,7 @@ async fn main() -> anyhow::Result<()> {
                 &unpin,
                 &retime,
                 &transition,
+                &rotate,
                 reorder,
                 output,
                 export.as_deref(),
@@ -2034,7 +2043,7 @@ async fn main() -> anyhow::Result<()> {
 /// persisted cut list, then a re-render. Slot numbers are 1-based against
 /// the cut list as last printed; combined ops are resolved against that
 /// same numbering, then applied as pin/unpin → retime → transition → swap
-/// → drop → reorder (see `project::apply_ops`).
+/// → rotate → drop → reorder (see `project::apply_ops`).
 #[allow(clippy::too_many_arguments)]
 async fn reel_edit(
     project_path: &std::path::Path,
@@ -2044,6 +2053,7 @@ async fn reel_edit(
     unpin: &[usize],
     retime: &[String],
     transition: &[String],
+    rotate: &[String],
     reorder: Option<String>,
     output: Option<PathBuf>,
     export: Option<&str>,
@@ -2077,6 +2087,14 @@ async fn reel_edit(
         ops.push(EditOp::Transition {
             slot: parse_slot("transition", &c[0])?,
             style: c[1].clone(),
+        });
+    }
+    for c in rotate.chunks(2) {
+        ops.push(EditOp::Rotate {
+            slot: parse_slot("rotate", &c[0])?,
+            degrees: c[1]
+                .parse()
+                .with_context(|| format!("--rotate expects degrees, got {:?}", c[1]))?,
         });
     }
     for c in swap.chunks(2) {
