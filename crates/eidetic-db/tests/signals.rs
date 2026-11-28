@@ -358,10 +358,7 @@ async fn sideways_scores_round_trip_per_model_and_backfill_their_backlog() {
         .await
         .unwrap();
     assert_eq!(got.len(), 1, "unscored and other-model clips are absent");
-    assert_eq!(
-        got[&scored],
-        vec![(1.0, [0.01, 0.02, 0.0]), (4.0, [0.03, 0.04, 0.01])]
-    );
+    assert_eq!(got[&scored], vec![[0.01, 0.02, 0.0], [0.03, 0.04, 0.01]]);
     assert!(
         repo.fetch_clip_sideways(MODEL, &[])
             .await
@@ -385,7 +382,7 @@ async fn sideways_scores_round_trip_per_model_and_backfill_their_backlog() {
     );
     assert_eq!(
         repo.fetch_clip_sideways(MODEL, &[unscored]).await.unwrap()[&unscored],
-        vec![(4.0, [0.2, 0.1, 0.3])]
+        vec![[0.2, 0.1, 0.3]]
     );
     let sig = repo
         .fetch_moment_signals(

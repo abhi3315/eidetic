@@ -1259,10 +1259,14 @@ async fn finish_slots(
 }
 
 /// Sideways detection for freshly placed video slots: the stored per-frame
-/// scores of the frames inside the slot's span are averaged (the nearest
-/// frame when none falls inside: a phone can be turned mid-recording, so
-/// the rest of the clip says nothing about this cut;
-/// [`eidetic_ml::orientation`]); a confident
+/// scores of the whole clip are averaged ([`eidetic_ml::orientation`]), not
+/// just the frames inside the slot's span. Single frames are too noisy to
+/// judge alone: on the dogfood library upright clips had single frames
+/// scoring from -0.017 to +0.013 (twice [`eidetic_ml::orientation::TURN_AT`])
+/// while every whole-clip mean separated cleanly, and judging spans alone
+/// produced false hints and lost a turn in real reels. The cost: a clip
+/// whose phone was turned mid-recording is judged as a whole, so a cut from
+/// its other half needs `reel edit --rotate`. A confident
 /// verdict turns the slot, a weaker one leaves a hint in the cut list.
 /// Slots already turned by hand are left alone, and nothing happens for a
 /// model the thresholds are not calibrated for or for unscored clips.
@@ -1285,22 +1289,11 @@ async fn stand_upright(repo: &AssetsRepo, model_id: &str, slots: &mut [Slot]) ->
         .iter_mut()
         .filter(|s| s.kind == reel::SlotKind::Video && s.rotate == 0)
     {
-        let clip = scores.get(&slot.asset).map(Vec::as_slice).unwrap_or(&[]);
-        let (from, to) = (slot.start, slot.start + slot.duration);
-        let mut inside: Vec<&(f64, [f32; 3])> = clip
-            .iter()
-            .filter(|(ts, _)| (from..=to).contains(ts))
-            .collect();
-        if inside.is_empty() {
-            let mid = (from + to) / 2.0;
-            inside.extend(
-                clip.iter()
-                    .min_by(|a, b| (a.0 - mid).abs().total_cmp(&(b.0 - mid).abs())),
-            );
-        }
-        let frames: Vec<SidewaysScores> = inside
+        let frames: Vec<SidewaysScores> = scores
+            .get(&slot.asset)
             .into_iter()
-            .map(|&(_, [as_is, cw, ccw])| SidewaysScores { as_is, cw, ccw })
+            .flatten()
+            .map(|&[as_is, cw, ccw]| SidewaysScores { as_is, cw, ccw })
             .collect();
         slot.sideways = SidewaysScores::mean(&frames)
             .and_then(|m| m.verdict())
@@ -2622,8 +2615,9 @@ mod tests {
             None,
             // Clearly sideways, but already turned by hand below.
             Some([[0.012, 0.004, 0.014], [0.010, 0.002, 0.012]]),
-            // Turned mid-recording: sideways at 1s, upright at 5s.
-            Some([[0.012, 0.014, 0.002], [0.001, 0.009, 0.008]]),
+            // One noisy frame (as upright clips have) in a sideways clip:
+            // the clip as a whole decides, wherever the slot is cut.
+            Some([[0.016, 0.018, 0.002], [0.002, 0.004, 0.0]]),
         ];
         for (id, s) in ids.iter().zip(scores) {
             let frames: Vec<eidetic_db::NewFrame> = [1.0, 5.0]
@@ -2649,18 +2643,14 @@ mod tests {
             })
             .collect();
         slots[4].rotate = 180;
-        // Only the frames inside a slot's span speak for it.
-        slots[5].start = 0.5;
+        slots[5].start = 4.5;
         slots[5].duration = 1.0;
         let mut later = Slot {
-            start: 4.5,
-            duration: 1.0,
+            start: 0.5,
             ..slots[5].clone()
         };
-        // A span holding no sampled frame reads the nearest one (5s).
         let mut between = Slot {
-            start: 3.5,
-            duration: 0.5,
+            start: 2.5,
             ..slots[5].clone()
         };
         let mut photo = Slot {
@@ -2695,12 +2685,13 @@ mod tests {
             "photos are not checked"
         );
         assert_eq!((slots[5].rotate, slots[5].sideways), (270, note(270, true)));
-        assert_eq!(
-            (later.rotate, later.sideways),
-            (0, None),
-            "the upright half"
-        );
-        assert_eq!((between.rotate, between.sideways), (0, None));
+        for s in [&later, &between] {
+            assert_eq!(
+                (s.rotate, s.sideways),
+                (270, note(270, true)),
+                "same clip, same verdict"
+            );
+        }
         assert!(
             slots[0].describe().contains("auto-turned"),
             "{}",
