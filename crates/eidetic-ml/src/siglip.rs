@@ -159,6 +159,8 @@ pub struct SiglipEmbedder {
     text_session: Session,
     tokenizer: Tokenizer,
     variant: &'static ModelVariant,
+    /// [`crate::orientation`]'s prompt direction, embedded on first use.
+    sideways_direction: Option<Vec<f32>>,
 }
 
 impl SiglipEmbedder {
@@ -204,6 +206,7 @@ impl SiglipEmbedder {
             text_session,
             tokenizer,
             variant,
+            sideways_direction: None,
         })
     }
 
@@ -248,6 +251,41 @@ impl SiglipEmbedder {
         let mut vec: Vec<f32> = data.to_vec();
         l2_normalize(&mut vec);
         Ok(vec)
+    }
+
+    /// How sideways `img` looks as it is and turned a quarter either way
+    /// (see [`crate::orientation`]). `as_is` is `img`'s own embedding, which
+    /// every caller has already computed, so this costs two vision passes.
+    /// None when the active model is not the one the thresholds were
+    /// calibrated for: its scores would mean nothing.
+    pub fn sideways_scores(
+        &mut self,
+        img: &image::DynamicImage,
+        as_is: &[f32],
+    ) -> Result<Option<crate::orientation::SidewaysScores>> {
+        use crate::orientation as o;
+        if !o::calibrated(self.variant.id) {
+            return Ok(None);
+        }
+        if self.sideways_direction.is_none() {
+            let embed_all = |e: &mut Self, prompts: &[&str]| -> Result<Vec<Vec<f32>>> {
+                prompts.iter().map(|p| e.embed_text(p)).collect()
+            };
+            let sideways = embed_all(self, &o::SIDEWAYS_PROMPTS)?;
+            let upright = embed_all(self, &o::UPRIGHT_PROMPTS)?;
+            self.sideways_direction = Some(o::direction(&sideways, &upright));
+        }
+        let cw = self.embed_image(&img.rotate90())?;
+        let ccw = self.embed_image(&img.rotate270())?;
+        let d = self
+            .sideways_direction
+            .as_deref()
+            .expect("the direction was embedded just above");
+        Ok(Some(o::SidewaysScores {
+            as_is: o::dot(as_is, d),
+            cw: o::dot(&cw, d),
+            ccw: o::dot(&ccw, d),
+        }))
     }
 
     pub fn embed_text(&mut self, text: &str) -> Result<Vec<f32>> {

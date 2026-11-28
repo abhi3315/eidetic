@@ -248,12 +248,16 @@ pub struct NewFrame {
     pub ts_secs: f64,
     pub vector: Vec<f32>,
     pub motion: Option<f32>,
+    /// How sideways the frame looks as it is, turned 90° clockwise and
+    /// turned 90° counter-clockwise (eidetic-ml's `SidewaysScores`, in that
+    /// order); None = not scored.
+    pub sideways: Option<[f32; 3]>,
 }
 
-/// A video whose embedded moments lack motion (see
-/// [`AssetsRepo::fetch_motion_backlog`]).
+/// A video whose embedded moments lack a signal (see
+/// [`AssetsRepo::fetch_motion_backlog`], [`AssetsRepo::fetch_sideways_backlog`]).
 #[derive(Debug)]
-pub struct MotionBacklog {
+pub struct FrameBacklog {
     pub id: AssetId,
     pub storage_path: PathBuf,
     pub duration_secs: Option<f64>,
@@ -283,6 +287,17 @@ pub struct MomentSignals {
     pub motion: Option<f32>,
 }
 
+fn check_sideways(id: AssetId, sideways: Option<[f32; 3]>) -> crate::Result<()> {
+    match sideways.and_then(|s| s.into_iter().find(|x| !x.is_finite())) {
+        Some(bad) => Err(crate::Error::InvalidSignal {
+            signal: "sideways",
+            value: bad,
+            asset: id_text(id),
+        }),
+        None => Ok(()),
+    }
+}
+
 fn check_motion(id: AssetId, motion: Option<f32>) -> crate::Result<()> {
     match motion {
         Some(m) if !(m.is_finite() && (0.0..=1.0).contains(&m)) => {
@@ -294,6 +309,25 @@ fn check_motion(id: AssetId, motion: Option<f32>) -> crate::Result<()> {
         }
         _ => Ok(()),
     }
+}
+
+/// Backlog rows (asset, path, duration, ts) ordered by asset, grouped into
+/// one entry per video.
+fn group_backlog(rows: Vec<(String, String, Option<f64>, f64)>) -> Vec<FrameBacklog> {
+    let mut out: Vec<FrameBacklog> = Vec::new();
+    for (id, path, duration_secs, ts) in rows {
+        let id = parse_id(&id);
+        match out.last_mut() {
+            Some(last) if last.id == id => last.timestamps.push(ts),
+            _ => out.push(FrameBacklog {
+                id,
+                storage_path: PathBuf::from(path),
+                duration_secs,
+                timestamps: vec![ts],
+            }),
+        }
+    }
+    out
 }
 
 /// UUIDs are stored as lowercase hyphenated TEXT so the database stays
@@ -597,6 +631,7 @@ impl AssetsRepo {
     ) -> crate::Result<()> {
         for f in frames {
             check_motion(id, f.motion)?;
+            check_sideways(id, f.sideways)?;
         }
         let mut tx = self.pool.begin().await.map_err(crate::Error::Query)?;
         sqlx::query("DELETE FROM frame_embeddings WHERE asset_id = ?")
@@ -606,8 +641,8 @@ impl AssetsRepo {
             .map_err(crate::Error::Query)?;
         for f in frames {
             sqlx::query(
-                "INSERT INTO frame_embeddings (asset_id, ts_secs, dim, vector, model_id, motion) \
-                 VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO frame_embeddings (asset_id, ts_secs, dim, vector, model_id, motion, \
+                 sideways_as_is, sideways_cw, sideways_ccw) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(id_text(id))
             .bind(f.ts_secs)
@@ -615,6 +650,9 @@ impl AssetsRepo {
             .bind(vector::encode(&f.vector))
             .bind(model_id)
             .bind(f.motion)
+            .bind(f.sideways.map(|s| s[0]))
+            .bind(f.sideways.map(|s| s[1]))
+            .bind(f.sideways.map(|s| s[2]))
             .execute(&mut *tx)
             .await
             .map_err(crate::Error::Query)?;
@@ -627,7 +665,7 @@ impl AssetsRepo {
     /// measured (rows from before migration 011, or a companion frame that
     /// failed to decode): the input to `eidetic embed --backfill-motion`.
     /// Only the unmeasured timestamps are listed, ascending.
-    pub async fn fetch_motion_backlog(&self) -> crate::Result<Vec<MotionBacklog>> {
+    pub async fn fetch_motion_backlog(&self) -> crate::Result<Vec<FrameBacklog>> {
         let rows: Vec<(String, String, Option<f64>, f64)> = sqlx::query_as(
             "SELECT f.asset_id, a.storage_path, a.duration_secs, f.ts_secs \
              FROM frame_embeddings f JOIN assets a ON a.id = f.asset_id \
@@ -637,18 +675,89 @@ impl AssetsRepo {
         .fetch_all(&self.pool)
         .await
         .map_err(crate::Error::Query)?;
-        let mut out: Vec<MotionBacklog> = Vec::new();
-        for (id, path, duration_secs, ts) in rows {
-            let id = parse_id(&id);
-            match out.last_mut() {
-                Some(last) if last.id == id => last.timestamps.push(ts),
-                _ => out.push(MotionBacklog {
-                    id,
-                    storage_path: PathBuf::from(path),
-                    duration_secs,
-                    timestamps: vec![ts],
-                }),
-            }
+        Ok(group_backlog(rows))
+    }
+
+    /// Every video with at least one moment embedded by `model_id` that has
+    /// no sideways scores (rows from before migration 012): the input to
+    /// `eidetic embed --backfill-sideways`. Only those timestamps, ascending.
+    pub async fn fetch_sideways_backlog(&self, model_id: &str) -> crate::Result<Vec<FrameBacklog>> {
+        let rows: Vec<(String, String, Option<f64>, f64)> = sqlx::query_as(
+            "SELECT f.asset_id, a.storage_path, a.duration_secs, f.ts_secs \
+             FROM frame_embeddings f JOIN assets a ON a.id = f.asset_id \
+             WHERE f.model_id = ? AND f.sideways_as_is IS NULL \
+             ORDER BY f.asset_id, f.ts_secs",
+        )
+        .bind(model_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(crate::Error::Query)?;
+        Ok(group_backlog(rows))
+    }
+
+    /// Set sideways scores on existing moments embedded by `model_id`,
+    /// leaving their embeddings (and moments not listed) as they are.
+    pub async fn store_frame_sideways(
+        &self,
+        id: AssetId,
+        model_id: &str,
+        scored: &[(f64, [f32; 3])],
+    ) -> crate::Result<()> {
+        for (_, s) in scored {
+            check_sideways(id, Some(*s))?;
+        }
+        let mut tx = self.pool.begin().await.map_err(crate::Error::Query)?;
+        for (ts, s) in scored {
+            sqlx::query(
+                "UPDATE frame_embeddings SET sideways_as_is = ?, sideways_cw = ?, sideways_ccw = ? \
+                 WHERE asset_id = ? AND ts_secs = ? AND model_id = ?",
+            )
+            .bind(s[0])
+            .bind(s[1])
+            .bind(s[2])
+            .bind(id_text(id))
+            .bind(ts)
+            .bind(model_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(crate::Error::Query)?;
+        }
+        tx.commit().await.map_err(crate::Error::Query)?;
+        Ok(())
+    }
+
+    /// Each listed video's per-frame sideways scores from `model_id`'s rows
+    /// (frames scored by another model, or not at all, are left out); a
+    /// video with none is absent from the map.
+    pub async fn fetch_clip_sideways(
+        &self,
+        model_id: &str,
+        ids: &[AssetId],
+    ) -> crate::Result<std::collections::HashMap<AssetId, Vec<[f32; 3]>>> {
+        let mut out: std::collections::HashMap<AssetId, Vec<[f32; 3]>> =
+            std::collections::HashMap::new();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let placeholders = std::iter::repeat_n("?", ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT asset_id, sideways_as_is, sideways_cw, sideways_ccw FROM frame_embeddings \
+             WHERE model_id = ? AND sideways_as_is IS NOT NULL AND sideways_cw IS NOT NULL \
+             AND sideways_ccw IS NOT NULL AND asset_id IN ({placeholders}) \
+             ORDER BY asset_id, ts_secs"
+        );
+        // Safe: constant text plus `?` placeholders; every value goes through `.bind`.
+        let mut q =
+            sqlx::query_as::<_, (String, f64, f64, f64)>(sqlx::AssertSqlSafe(sql)).bind(model_id);
+        for id in ids {
+            q = q.bind(id_text(*id));
+        }
+        for (id, a, b, c) in q.fetch_all(&self.pool).await.map_err(crate::Error::Query)? {
+            out.entry(parse_id(&id))
+                .or_default()
+                .push([a as f32, b as f32, c as f32]);
         }
         Ok(out)
     }

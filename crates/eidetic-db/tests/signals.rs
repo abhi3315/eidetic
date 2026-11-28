@@ -72,6 +72,7 @@ fn frame(ts: f64, v: [f32; 2], motion: Option<f32>) -> NewFrame {
         ts_secs: ts,
         vector: v.to_vec(),
         motion,
+        sideways: None,
     }
 }
 
@@ -318,4 +319,106 @@ async fn migration_keeps_existing_frames_as_unmeasured() {
         .unwrap();
     assert_eq!(got[0].motion, None);
     assert_eq!(got[0].embedding.as_deref(), Some(&[1.0, 0.0][..]));
+}
+
+/// Sideways scores (migration 012): stored with the frame or backfilled
+/// onto it, read back per clip only from the asking model's rows, and
+/// listed as a backlog until scored. Non-finite scores are refused.
+#[tokio::test]
+async fn sideways_scores_round_trip_per_model_and_backfill_their_backlog() {
+    let (_tmp, config) = temp_db();
+    let repo = AssetsRepo::new(eidetic_db::connect(&config).await.expect("connect"));
+    let scored = insert(&repo, 1, "video/mp4").await;
+    let unscored = insert(&repo, 2, "video/mp4").await;
+    let legacy = insert(&repo, 3, "video/mp4").await;
+    let with = |ts: f64, s: [f32; 3]| NewFrame {
+        sideways: Some(s),
+        ..frame(ts, [1.0, 0.0], None)
+    };
+    repo.store_frame_embeddings(
+        scored,
+        &[with(1.0, [0.01, 0.02, 0.0]), with(4.0, [0.03, 0.04, 0.01])],
+        MODEL,
+    )
+    .await
+    .unwrap();
+    repo.store_frame_embeddings(
+        unscored,
+        &[frame(1.0, [1.0, 0.0], None), frame(4.0, [0.0, 1.0], None)],
+        MODEL,
+    )
+    .await
+    .unwrap();
+    repo.store_frame_embeddings(legacy, &[with(2.0, [0.5, 0.5, 0.5])], LEGACY)
+        .await
+        .unwrap();
+
+    let got = repo
+        .fetch_clip_sideways(MODEL, &[scored, unscored, legacy])
+        .await
+        .unwrap();
+    assert_eq!(got.len(), 1, "unscored and other-model clips are absent");
+    assert_eq!(got[&scored], vec![[0.01, 0.02, 0.0], [0.03, 0.04, 0.01]]);
+    assert!(
+        repo.fetch_clip_sideways(MODEL, &[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Only the active model's unscored moments are backlog.
+    let backlog = repo.fetch_sideways_backlog(MODEL).await.unwrap();
+    assert_eq!(backlog.len(), 1);
+    assert_eq!(backlog[0].id, unscored);
+    assert_eq!(backlog[0].timestamps, vec![1.0, 4.0]);
+
+    // Backfill one moment: the other stays backlog, embeddings untouched.
+    repo.store_frame_sideways(unscored, MODEL, &[(4.0, [0.2, 0.1, 0.3])])
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.fetch_sideways_backlog(MODEL).await.unwrap()[0].timestamps,
+        vec![1.0]
+    );
+    assert_eq!(
+        repo.fetch_clip_sideways(MODEL, &[unscored]).await.unwrap()[&unscored],
+        vec![[0.2, 0.1, 0.3]]
+    );
+    let sig = repo
+        .fetch_moment_signals(
+            MODEL,
+            &[MomentKey {
+                asset: unscored,
+                at: Some(4.0),
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(sig[0].embedding.as_deref(), Some(&[0.0, 1.0][..]));
+
+    // A backfill written for another model's rows touches nothing.
+    repo.store_frame_sideways(unscored, LEGACY, &[(1.0, [0.9, 0.9, 0.9])])
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.fetch_sideways_backlog(MODEL).await.unwrap()[0].timestamps,
+        vec![1.0]
+    );
+
+    // Non-finite scores never reach the database.
+    assert!(
+        repo.store_frame_embeddings(scored, &[with(1.0, [f32::NAN, 0.0, 0.0])], MODEL)
+            .await
+            .is_err()
+    );
+    assert!(
+        repo.store_frame_sideways(unscored, MODEL, &[(1.0, [0.0, f32::INFINITY, 0.0])])
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        repo.fetch_clip_sideways(MODEL, &[scored]).await.unwrap()[&scored].len(),
+        2,
+        "the refused rewrite left the stored frames alone"
+    );
 }

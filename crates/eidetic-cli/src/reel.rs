@@ -122,6 +122,11 @@ pub struct Slot {
     /// resets it with the footage.
     #[serde(default, skip_serializing_if = "is_unrotated")]
     pub rotate: u16,
+    /// What sideways detection said about this video's content when it was
+    /// planned or swapped in (see [`SidewaysNote`]); None = nothing, or
+    /// never checked. Cleared once the slot is turned by hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sideways: Option<SidewaysNote>,
     /// The search score that put the asset here; 0 when placed by hand.
     #[serde(default)]
     pub score: f32,
@@ -149,6 +154,16 @@ pub struct Slot {
     /// or no embedding from the active model and no identical footage).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub near_duplicates: Option<Vec<SlotRef>>,
+}
+
+/// Sideways detection's finding for a video slot (eidetic-ml orientation):
+/// its content looked like it lies on its side and `turn_cw` stands it
+/// upright. `applied` = the evidence was strong enough that the planner set
+/// [`Slot::rotate`] to it; otherwise it is only a hint to check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidewaysNote {
+    pub turn_cw: u16,
+    pub applied: bool,
 }
 
 fn is_unrotated(deg: &u16) -> bool {
@@ -550,6 +565,18 @@ impl Slot {
         if self.rotate != 0 {
             s.push_str(&format!(" [turned {}° clockwise]", self.rotate));
         }
+        match self.sideways {
+            Some(SidewaysNote { applied: true, .. }) => {
+                s.push_str(" [auto-turned: content looked sideways]");
+            }
+            Some(SidewaysNote {
+                turn_cw,
+                applied: false,
+            }) => s.push_str(&format!(
+                " [content may lie on its side: check it, a {turn_cw}° turn would stand it up]"
+            )),
+            None => {}
+        }
         if self.kind == SlotKind::Video {
             match self.motion {
                 Some(m) => s.push_str(&format!(" [motion {m:.3}]")),
@@ -589,6 +616,7 @@ fn video_slot(r: &SearchResult, start: f64, duration: f64, focus_x: Option<f64>)
         duration,
         focus_x,
         rotate: 0,
+        sideways: None,
         score: r.score,
         pinned: false,
         transition_in: Transition::Cut,
@@ -611,6 +639,7 @@ fn photo_slot(r: &SearchResult, library_dir: &Path, duration: f64, scenic: bool)
         duration,
         focus_x: None,
         rotate: 0,
+        sideways: None,
         score: r.score,
         pinned: false,
         transition_in: Transition::Cut,
@@ -2212,6 +2241,7 @@ mod tests {
             duration: 2.0,
             focus_x: None,
             rotate: 0,
+            sideways: None,
             score: 0.3,
             pinned: false,
             transition_in: Transition::Cut,
@@ -2331,6 +2361,7 @@ mod tests {
         assert!(turned.starts_with("transpose=clock,"), "{turned}");
         let centred = Slot {
             rotate: 0,
+            sideways: None,
             focus_x: Some(0.5),
             ..s.clone()
         };
@@ -2358,6 +2389,7 @@ mod tests {
         let half = still_filter(&s, 1080, 1920, Fit::Cover);
         let mirrored = Slot {
             rotate: 0,
+            sideways: None,
             focus_x: Some(0.8),
             ..s.clone()
         };
@@ -2689,6 +2721,7 @@ mod tests {
             duration: 0.5,
             focus_x: None,
             rotate: 0,
+            sideways: None,
             score: 0.0,
             pinned: false,
             transition_in: Transition::Cut,

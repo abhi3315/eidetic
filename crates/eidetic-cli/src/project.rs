@@ -225,6 +225,15 @@ impl ReelProject {
                 "slot {n} turns {}°; rotations are 0, 90, 180 or 270",
                 s.rotate
             );
+            if let Some(note) = s.sideways {
+                ensure!(
+                    matches!(note.turn_cw, 90 | 270) && (!note.applied || s.rotate == note.turn_cw),
+                    "slot {n}'s sideways note (turn {}°, applied {}) does not match its rotation {}°",
+                    note.turn_cw,
+                    note.applied,
+                    s.rotate
+                );
+            }
             let t = s.transition_in.secs();
             ensure!(
                 (0.0..=reel::MAX_TRANSITION_SECS).contains(&t),
@@ -1230,6 +1239,7 @@ async fn finish_slots(
 ) -> Result<()> {
     let signals = load_signals(repo, model_id, &slot_keys(slots)).await?;
     reel::annotate(slots, &signals);
+    stand_upright(repo, model_id, slots).await?;
     let originals: std::collections::HashMap<_, _> = results
         .iter()
         .map(|r| (r.id, r.storage_path.clone()))
@@ -1243,6 +1253,67 @@ async fn finish_slots(
         eprintln!(
             "{repeats} slot(s) are near-duplicates of another shot (not enough distinct \
              candidates); see similar_to in the cut list."
+        );
+    }
+    Ok(())
+}
+
+/// Sideways detection for freshly placed video slots: the stored per-frame
+/// scores of the whole clip are averaged ([`eidetic_ml::orientation`]), not
+/// just the frames inside the slot's span. Single frames are too noisy to
+/// judge alone: on the dogfood library upright clips had single frames
+/// scoring from -0.017 to +0.013 (twice [`eidetic_ml::orientation::TURN_AT`])
+/// while every whole-clip mean separated cleanly, and judging spans alone
+/// produced false hints and lost a turn in real reels. The cost: a clip
+/// whose phone was turned mid-recording is judged as a whole, so a cut from
+/// its other half needs `reel edit --rotate`. A confident
+/// verdict turns the slot, a weaker one leaves a hint in the cut list.
+/// Slots already turned by hand are left alone, and nothing happens for a
+/// model the thresholds are not calibrated for or for unscored clips.
+async fn stand_upright(repo: &AssetsRepo, model_id: &str, slots: &mut [Slot]) -> Result<()> {
+    use eidetic_ml::orientation::{SidewaysScores, calibrated};
+    if !calibrated(model_id) {
+        return Ok(());
+    }
+    let videos: Vec<eidetic_core::AssetId> = slots
+        .iter()
+        .filter(|s| s.kind == reel::SlotKind::Video && s.rotate == 0)
+        .map(|s| s.asset)
+        .collect();
+    let scores = repo
+        .fetch_clip_sideways(model_id, &videos)
+        .await
+        .context("failed to load sideways scores")?;
+    let mut turned = 0usize;
+    for slot in slots
+        .iter_mut()
+        .filter(|s| s.kind == reel::SlotKind::Video && s.rotate == 0)
+    {
+        let frames: Vec<SidewaysScores> = scores
+            .get(&slot.asset)
+            .into_iter()
+            .flatten()
+            .map(|&[as_is, cw, ccw]| SidewaysScores { as_is, cw, ccw })
+            .collect();
+        slot.sideways = SidewaysScores::mean(&frames)
+            .and_then(|m| m.verdict())
+            .map(|v| reel::SidewaysNote {
+                turn_cw: v.turn_cw,
+                applied: v.confident,
+            });
+        if let Some(reel::SidewaysNote {
+            turn_cw,
+            applied: true,
+        }) = slot.sideways
+        {
+            slot.rotate = turn_cw;
+            turned += 1;
+        }
+    }
+    if turned > 0 {
+        eprintln!(
+            "Turned {turned} clip(s) whose content looked sideways; `reel edit --rotate N 0` \
+             undoes one."
         );
     }
     Ok(())
@@ -1667,6 +1738,7 @@ pub async fn apply_ops(proj: &mut ReelProject, ops: &[EditOp], config: &Config) 
             let mut geometry_for = std::collections::HashMap::new();
             geometry_for.insert(hit.id, hit.storage_path.clone());
             probe_geometry(std::slice::from_mut(&mut slot), &geometry_for).await?;
+            stand_upright(repo, model_id, std::slice::from_mut(&mut slot)).await?;
             used.insert(slot.asset);
             eprintln!("slot {}: {} -> {}", i + 1, old.describe(), slot.describe());
             proj.slots[*i] = slot;
@@ -1676,6 +1748,8 @@ pub async fn apply_ops(proj: &mut ReelProject, ops: &[EditOp], config: &Config) 
     // After the swaps, so a batch can bring a shot in and turn it upright.
     for (i, deg) in rotations {
         proj.slots[i].rotate = deg;
+        // A turn by hand settles what detection suggested.
+        proj.slots[i].sideways = None;
     }
 
     // Every slot is re-annotated, pinned ones included: their footage is
@@ -1747,6 +1821,7 @@ mod tests {
             duration: 2.0,
             focus_x: Some(0.4),
             rotate: 0,
+            sideways: None,
             score: 0.31,
             pinned: true,
             transition_in: Transition::Crossfade { secs: 0.5 },
@@ -2200,6 +2275,7 @@ mod tests {
                 duration: 2.0 + i as f64,
                 focus_x: None,
                 rotate: 0,
+                sideways: None,
                 pinned: false,
                 transition_in: Transition::Cut,
                 ..slot()
@@ -2476,6 +2552,204 @@ mod tests {
         assert_eq!(assets(&p), vec![a[3], a[0], a[2]]);
     }
 
+    /// Sideways detection at plan time, against a real temporary library:
+    /// a clip whose averaged scores drop clearly when turned is turned, a
+    /// weak drop only leaves a hint, an upright clip and an unscored one get
+    /// nothing, and photos and slots already turned by hand are left alone.
+    #[tokio::test]
+    async fn stand_upright_turns_confident_clips_and_hints_doubtful_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let repo = AssetsRepo::new(eidetic_db::connect(&config).await.unwrap());
+        // The calibrated model, whatever EIDETIC_MODEL the test runs under.
+        let model_id = eidetic_ml::orientation::CALIBRATED_MODEL;
+        let mut ids = Vec::new();
+        for n in 0..6u8 {
+            let asset = eidetic_db::NewAsset {
+                hash: format!("{n:02x}").repeat(32),
+                original_filename: format!("v{n}"),
+                storage_path: dir.path().join(format!("v{n}")),
+                file_size: 1,
+                mime_type: Some("video/mp4".into()),
+                date_taken: None,
+                latitude: None,
+                longitude: None,
+                camera_make: None,
+                camera_model: None,
+                lens_make: None,
+                lens_model: None,
+                focal_length: None,
+                focal_length_35mm: None,
+                aperture: None,
+                shutter: None,
+                iso: None,
+                orientation: None,
+                altitude: None,
+                gps_direction: None,
+                exif_raw: None,
+                country_code: None,
+                country_name: None,
+                admin1: None,
+                place: None,
+                place_distance_m: None,
+                thumbnails_generated: false,
+                duration_secs: Some(10.0),
+                video_codec: None,
+                pixel_width: None,
+                pixel_height: None,
+            };
+            match repo.insert_asset(asset).await.unwrap() {
+                eidetic_db::InsertOutcome::Inserted(id) => ids.push(id),
+                eidetic_db::InsertOutcome::Existing(_) => panic!("fresh database"),
+            }
+        }
+        // [as_is, cw, ccw] per frame; each clip averages its two frames.
+        let scores: [Option<[[f32; 3]; 2]>; 6] = [
+            // Clearly sideways, upright once turned counter-clockwise.
+            Some([[0.012, 0.014, 0.004], [0.010, 0.012, 0.002]]),
+            // A small drop: a hint, not a turn.
+            Some([[0.004, 0.006, 0.002], [0.004, 0.006, 0.003]]),
+            // Upright: turning makes it look more sideways.
+            Some([[0.001, 0.009, 0.008], [0.002, 0.010, 0.009]]),
+            // Never scored.
+            None,
+            // Clearly sideways, but already turned by hand below.
+            Some([[0.012, 0.004, 0.014], [0.010, 0.002, 0.012]]),
+            // One noisy frame (as upright clips have) in a sideways clip:
+            // the clip as a whole decides, wherever the slot is cut.
+            Some([[0.016, 0.018, 0.002], [0.002, 0.004, 0.0]]),
+        ];
+        for (id, s) in ids.iter().zip(scores) {
+            let frames: Vec<eidetic_db::NewFrame> = [1.0, 5.0]
+                .iter()
+                .enumerate()
+                .map(|(k, &ts)| eidetic_db::NewFrame {
+                    ts_secs: ts,
+                    vector: vec![1.0, 0.0],
+                    motion: None,
+                    sideways: s.map(|f| f[k]),
+                })
+                .collect();
+            repo.store_frame_embeddings(*id, &frames, model_id)
+                .await
+                .unwrap();
+        }
+        let mut slots: Vec<Slot> = ids
+            .iter()
+            .map(|&asset| Slot {
+                asset,
+                kind: SlotKind::Video,
+                ..slot()
+            })
+            .collect();
+        slots[4].rotate = 180;
+        slots[5].start = 4.5;
+        slots[5].duration = 1.0;
+        let mut later = Slot {
+            start: 0.5,
+            ..slots[5].clone()
+        };
+        let mut between = Slot {
+            start: 2.5,
+            ..slots[5].clone()
+        };
+        let mut photo = Slot {
+            asset: ids[0],
+            kind: SlotKind::Photo,
+            ..slot()
+        };
+
+        stand_upright(&repo, model_id, &mut slots).await.unwrap();
+        for s in [&mut later, &mut between] {
+            stand_upright(&repo, model_id, std::slice::from_mut(s))
+                .await
+                .unwrap();
+        }
+        stand_upright(&repo, model_id, std::slice::from_mut(&mut photo))
+            .await
+            .unwrap();
+
+        let note = |turn_cw, applied| Some(reel::SidewaysNote { turn_cw, applied });
+        assert_eq!((slots[0].rotate, slots[0].sideways), (270, note(270, true)));
+        assert_eq!((slots[1].rotate, slots[1].sideways), (0, note(270, false)));
+        assert_eq!((slots[2].rotate, slots[2].sideways), (0, None));
+        assert_eq!((slots[3].rotate, slots[3].sideways), (0, None));
+        assert_eq!(
+            (slots[4].rotate, slots[4].sideways),
+            (180, None),
+            "hand turn kept"
+        );
+        assert_eq!(
+            (photo.rotate, photo.sideways),
+            (0, None),
+            "photos are not checked"
+        );
+        assert_eq!((slots[5].rotate, slots[5].sideways), (270, note(270, true)));
+        for s in [&later, &between] {
+            assert_eq!(
+                (s.rotate, s.sideways),
+                (270, note(270, true)),
+                "same clip, same verdict"
+            );
+        }
+        assert!(
+            slots[0].describe().contains("auto-turned"),
+            "{}",
+            slots[0].describe()
+        );
+        assert!(slots[1].describe().contains("may lie on its side"));
+    }
+
+    /// A hand-edited note that does not match the slot is refused: an
+    /// "auto-turned" claim on an unturned slot would mislead the agent.
+    #[test]
+    fn validate_refuses_a_sideways_note_that_contradicts_the_slot() {
+        let mut p = four();
+        p.slots[0].sideways = Some(reel::SidewaysNote {
+            turn_cw: 270,
+            applied: true,
+        });
+        assert!(
+            p.validate()
+                .unwrap_err()
+                .to_string()
+                .contains("sideways note")
+        );
+        p.slots[0].rotate = 270;
+        p.validate().unwrap();
+        p.slots[0].sideways = Some(reel::SidewaysNote {
+            turn_cw: 45,
+            applied: false,
+        });
+        assert!(p.validate().is_err());
+    }
+
+    /// Turning a slot by hand settles detection's note, auto or hint.
+    #[tokio::test]
+    async fn rotating_by_hand_clears_the_sideways_note() {
+        let mut p = four();
+        p.slots[0].rotate = 270;
+        p.slots[0].sideways = Some(reel::SidewaysNote {
+            turn_cw: 270,
+            applied: true,
+        });
+        p.slots[1].sideways = Some(reel::SidewaysNote {
+            turn_cw: 90,
+            applied: false,
+        });
+        apply(
+            &mut p,
+            serde_json::json!([
+                {"op": "rotate", "slot": 1, "degrees": 0},
+                {"op": "rotate", "slot": 2, "degrees": 90},
+            ]),
+        )
+        .await
+        .unwrap();
+        assert_eq!((p.slots[0].rotate, p.slots[0].sideways), (0, None));
+        assert_eq!((p.slots[1].rotate, p.slots[1].sideways), (90, None));
+    }
+
     /// Retiming a video slot moves its midpoint — the moment its motion
     /// and similar_to are read at. Against a real temporary SQLite library
     /// (video V: beach at 2s, forest at 20s; photo P: the beach again), a
@@ -2534,6 +2808,7 @@ mod tests {
             ts_secs: ts,
             vector,
             motion: Some(motion),
+            sideways: None,
         };
         repo.store_frame_embeddings(
             video,
