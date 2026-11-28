@@ -777,15 +777,12 @@ pub async fn plan_projects(spec: &ReelSpec, config: &Config) -> Result<Vec<ReelP
         .context("failed to connect to database")?;
     let repo = AssetsRepo::new(pool);
 
-    // Over-fetch: the plan trims to the target duration and drops the weak
-    // tail, so more candidates only ever improve the cut.
-    let candidates = (spec.duration / 2.0).ceil() as u32 + 10;
     let results = repo
         .search(
             &spec.prompt,
             query_emb.as_slice(),
             model_id,
-            candidates,
+            reel::candidate_pool(spec.duration),
             &eidetic_db::SearchFilters::default(),
         )
         .await
@@ -798,11 +795,7 @@ pub async fn plan_projects(spec: &ReelSpec, config: &Config) -> Result<Vec<ReelP
         let library_dir = config.paths.library_dir.clone();
         let floor = spec.min_sharpness;
         tokio::task::spawn_blocking(move || {
-            let gated: Vec<_> = results
-                .iter()
-                .filter(|r| reel::sharp_enough(r, &library_dir, floor))
-                .cloned()
-                .collect();
+            let gated = reel::sharp_hits(&results, &library_dir, floor);
             if gated.is_empty() && !results.is_empty() {
                 eprintln!("sharpness gate would drop every candidate; keeping them all");
                 results

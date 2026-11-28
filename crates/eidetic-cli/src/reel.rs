@@ -65,6 +65,36 @@ pub fn sharp_enough(r: &SearchResult, library_dir: &Path, floor: f64) -> bool {
     }
 }
 
+/// The hits of `results` that pass [`sharp_enough`], in their order. Each
+/// check decodes a frame (an ffmpeg run for video moments), and a plan
+/// checks its whole [`candidate_pool`], so the checks run on all cores.
+pub fn sharp_hits(results: &[SearchResult], library_dir: &Path, floor: f64) -> Vec<SearchResult> {
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let chunk = results.len().div_ceil(workers).max(1);
+    let keep: Vec<bool> = std::thread::scope(|scope| {
+        let handles: Vec<_> = results
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || {
+                    part.iter()
+                        .map(|r| sharp_enough(r, library_dir, floor))
+                        .collect::<Vec<bool>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    });
+    results
+        .iter()
+        .zip(keep)
+        .filter(|(_, k)| *k)
+        .map(|(r, _)| r.clone())
+        .collect()
+}
+
 /// One slot of the cut list — the unit `reel edit` (and later an agent)
 /// inspects and mutates, so it carries identity (`asset`) and provenance
 /// (`score`) alongside what ffmpeg needs.
@@ -671,6 +701,20 @@ fn motion_norm(pool: &[SearchResult], signals: &Signals) -> Vec<f64> {
             _ => 0.0,
         })
         .collect()
+}
+
+/// How many search hits to plan a `target_secs` reel from. The plan trims
+/// to the target duration and [`strong_prefix`] drops the weak tail, so
+/// over-fetching never lowers the cut's floor; what it buys is alternates.
+/// A beat-synced reel cuts about once a bar (2 s at 120 BPM in 4/4,
+/// twice that often in high-energy sections), and the diversity penalty in [`pick`] can only skip a
+/// near-duplicate when something else is left: with one hit per slot plus
+/// a few spare (the old `secs / 2 + 10`), a 30 s trip reel on a real
+/// 325-asset library repeated the same river scene in 9 of 20 slots; at
+/// this size it repeated none and its weakest slot scored 0.141 against
+/// 0.148.
+pub fn candidate_pool(target_secs: f64) -> u32 {
+    ((target_secs.max(0.0) * 1.5).ceil() as u32).saturating_add(10)
 }
 
 /// The prefix of (score-sorted) `results` that clears the weak-tail rules:
@@ -1562,6 +1606,54 @@ mod tests {
             latitude: None,
             longitude: None,
         }
+    }
+
+    /// The parallel gate drops exactly the soft hits and keeps the rest in
+    /// search order, however the hits fall across workers.
+    #[test]
+    fn sharp_hits_keeps_sharp_hits_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let sharp = dir.path().join("sharp.png");
+        let flat = dir.path().join("flat.png");
+        image::RgbImage::from_fn(64, 64, |x, y| {
+            if (x / 4 + y / 4) % 2 == 0 {
+                image::Rgb([255, 255, 255])
+            } else {
+                image::Rgb([0, 0, 0])
+            }
+        })
+        .save(&sharp)
+        .unwrap();
+        image::RgbImage::from_pixel(64, 64, image::Rgb([128, 128, 128]))
+            .save(&flat)
+            .unwrap();
+        let hits: Vec<SearchResult> = (0..23)
+            .map(|i| SearchResult {
+                storage_path: if i % 3 == 0 {
+                    flat.clone()
+                } else {
+                    sharp.clone()
+                },
+                ..hit(1.0 - i as f32 / 100.0, None, None)
+            })
+            .collect();
+        let kept = sharp_hits(&hits, dir.path(), MIN_SHARPNESS);
+        let want: Vec<AssetId> = hits
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| i % 3 != 0)
+            .map(|(_, h)| h.id)
+            .collect();
+        assert_eq!(kept.iter().map(|h| h.id).collect::<Vec<_>>(), want);
+        assert!(sharp_hits(&[], dir.path(), MIN_SHARPNESS).is_empty());
+    }
+
+    #[test]
+    fn candidate_pool_grows_with_the_reel_and_never_overflows() {
+        assert_eq!(candidate_pool(30.0), 55);
+        assert_eq!(candidate_pool(0.0), 10);
+        assert_eq!(candidate_pool(-5.0), 10);
+        assert_eq!(candidate_pool(1e12), u32::MAX);
     }
 
     #[test]
