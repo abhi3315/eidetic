@@ -876,11 +876,16 @@ async fn recipe_bytes(v: &Value) -> anyhow::Result<Vec<u8>> {
     Ok(match v {
         Value::String(path) => {
             let path = PathBuf::from(path);
-            blocking(move || {
+            // A path on a dead mount must not hang the tool.
+            let read = blocking(move || {
                 project::read_bounded(&path, crate::recipe::MAX_BYTES, "recipe file")
                     .with_context(|| format!("failed to read recipe {}", path.display()))
-            })
-            .await?
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(10), read)
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("reading the recipe file took over 10 s; nothing was planned")
+                })??
         }
         Value::Object(_) => serde_json::to_vec(v).context("serialize the recipe")?,
         _ => anyhow::bail!("recipe: give the recipe object itself, or a recipe file's path"),
@@ -920,7 +925,7 @@ fn cut_list_json(proj: &ReelProject, project_path: &Path) -> Value {
         "project": project_path,
         "output": proj.output,
         "prompt": proj.prompt,
-        "recipe": proj.recipe.as_ref().map(|r| json!({"name": r.recipe.name, "params": r.params})),
+        "recipe": proj.recipe.as_ref().map(|r| json!({"name": r["recipe"]["name"], "params": r["params"]})),
         "size": format!("{}x{}", proj.width, proj.height),
         "seconds": round2(proj.total_secs()),
         "audio": proj.audio,

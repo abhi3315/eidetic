@@ -1430,6 +1430,16 @@ async fn main() -> anyhow::Result<()> {
             variations,
             dry_run,
         } => {
+            // clap excuses `requires` here once the prompt is present, so
+            // check by hand: parameters without a recipe would vanish.
+            anyhow::ensure!(
+                params.is_empty() || recipe.is_some(),
+                "--param fills a recipe's templates; pass --recipe with it"
+            );
+            anyhow::ensure!(
+                duration.is_finite() && duration > 0.0 && duration <= 3600.0,
+                "--duration {duration} is outside 0..3600 seconds"
+            );
             let recipe = match &recipe {
                 Some(path) => Some(project::RecipeUse {
                     recipe: load_recipe(path)?,

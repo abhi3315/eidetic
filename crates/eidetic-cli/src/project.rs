@@ -108,9 +108,11 @@ pub struct ReelProject {
     pub output: PathBuf,
     pub slots: Vec<Slot>,
     /// The recipe the cut was planned from, with the parameters it was
-    /// given: provenance, never re-read to render (the slots are the cut).
+    /// given (a [`RecipeUse`] as JSON): provenance, never re-read to render
+    /// (the slots are the cut). Kept as plain JSON so a project planned from
+    /// a recipe with fields this build does not know still loads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub recipe: Option<RecipeUse>,
+    pub recipe: Option<serde_json::Value>,
 }
 
 /// A recipe and the parameter values a plan filled it with.
@@ -1222,7 +1224,12 @@ async fn plan_recipe(spec: &ReelSpec, use_: &RecipeUse, config: &Config) -> Resu
             let sharp = tokio::task::spawn_blocking(move || reel::sharp_hits(&all, &lib, floor))
                 .await
                 .context("sharpness thread panicked")?;
-            if !sharp.is_empty() {
+            if sharp.is_empty() {
+                eprintln!(
+                    "sharpness gate would drop every candidate of section {:?}; keeping them all",
+                    s.role
+                );
+            } else {
                 merged = sharp;
             }
         }
@@ -1271,6 +1278,17 @@ async fn plan_recipe(spec: &ReelSpec, use_: &RecipeUse, config: &Config) -> Resu
         focus: &focus,
         signals: &signals,
     });
+    let borrowed = slots
+        .iter()
+        .zip(&section_of)
+        .filter(|(slot, k)| !pools[**k].iter().any(|r| r.id == slot.asset))
+        .count();
+    if borrowed > 0 {
+        eprintln!(
+            "{borrowed} shot(s) came from another section's pool: their own section ran out \
+             of distinct matches."
+        );
+    }
     finish_slots(&repo, model_id, &mut slots, &union).await?;
     anyhow::ensure!(
         !slots.is_empty(),
@@ -1307,7 +1325,7 @@ async fn plan_recipe(spec: &ReelSpec, use_: &RecipeUse, config: &Config) -> Resu
         &spec.output,
         slots,
     );
-    project.recipe = Some(use_.clone());
+    project.recipe = Some(serde_json::to_value(use_).context("record the recipe")?);
     Ok(project)
 }
 
@@ -2946,6 +2964,20 @@ mod tests {
             slots[0].describe()
         );
         assert!(slots[1].describe().contains("may lie on its side"));
+    }
+
+    /// The recipe a project records is provenance: a project planned from a
+    /// recipe with fields this build does not know (a newer build's optional
+    /// ones) still loads and renders.
+    #[test]
+    fn a_recipe_with_unknown_fields_does_not_stop_a_project_loading() {
+        let mut v = serde_json::to_value(four()).unwrap();
+        v["recipe"] = serde_json::json!({
+            "recipe": {"recipe": 1, "name": "Future", "sections": [], "tempo_curve": "ease"},
+            "params": {"place": "x"}
+        });
+        let p = ReelProject::parse(Path::new("p.json"), &serde_json::to_vec(&v).unwrap()).unwrap();
+        assert_eq!(p.recipe.unwrap()["recipe"]["name"], "Future");
     }
 
     /// A hand-edited note that does not match the slot is refused: an

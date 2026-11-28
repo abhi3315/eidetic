@@ -67,6 +67,8 @@ code and checked by a test so the two cannot drift.
 1. The reel's spans come from the music (bar-quantized with Beat This, beats
    otherwise) or, without music or a stable tempo, fixed three-second shots.
 2. Each span gets a role by position and energy, then the section for that role.
+   Validation lists every problem a check finds by its JSON path; malformed
+   JSON, an unknown field or a wrong type is reported first, on its own.
 3. Each section searches its queries (with its `kind` and `person` filters) into
    its own pool, sharp shots only unless that would leave it nothing.
 4. Spans are filled best-first: each drop's hero span, then the first span (the
@@ -74,11 +76,13 @@ code and checked by a test so the two cannot drift.
    its section's pool plus the section's motion and face leanings. One diversity
    rule covers the whole reel: no moment twice, and near-duplicate scenes only
    when nothing else is left. A section whose pool runs dry borrows the best
-   unused shot of any pool, and the planner says so.
+   unused shot of any pool; the planner reports how many shots were borrowed.
 5. Sideways detection, motion, geometry and repeat annotations are added exactly
    as for a prompt-planned reel.
 
-Recipes are not planned with `--variations` or a narration track yet.
+Recipes are refused with `--variations` for now. Against a track with no
+stable tempo (narration, or music the beat tracker cannot follow) a recipe is
+cut in fixed three-second shots; voiceover mode is not used for recipes.
 
 ## Compatibility
 

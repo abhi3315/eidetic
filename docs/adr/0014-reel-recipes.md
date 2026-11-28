@@ -31,8 +31,10 @@ on the landscape, motion on the drop, close on faces.
    (heroes, hook, closer) and per-section leanings. `plan_synced` is the
    one-pool case of it (calm and hot spans share the pool), so prompt reels and
    recipe reels cannot drift apart.
-4. **Strict validation, every problem at once.** Unknown version, unknown
-   field, empty or oversize text, duplicate roles, undeclared or unused
+4. **Strict validation.** Structural errors (malformed JSON, an unknown
+   field, a wrong type) are reported first, one at a time, as serde finds
+   them; every check after that is reported at once. Unknown version, empty
+   or oversize text, duplicate roles, undeclared or unused
    parameters, unbalanced braces, bad transitions, and contradictions (a
    photo-only section preferring motion) are reported with their JSON path.
    `eidetic reel check-recipe` and the MCP `validate_recipe` tool run it without
@@ -45,12 +47,14 @@ on the landscape, motion on the drop, close on faces.
 **Good:** a recipe adapts to any library and any track, because the beat grid
 supplies the structure, which is the gap in template editors that demand exact
 clip counts. A section that finds nothing borrows rather than failing, and the
-planner says so. The starter pack doubles as the format's test of expressiveness.
+planner reports how many shots it borrowed. The starter pack doubles as the
+format's test of expressiveness.
 
 **Bad / accepted:** roles are positional, so a track whose energy peaks in its
 last 15% gives that peak to the closing section. Faces are "detected faces",
 not a named person, unless `person` is set. Recipes are not planned with
-`--variations` or narration yet. Section scores from different queries are
+`--variations` yet, and against narration (no stable tempo) they are cut in
+fixed-length shots rather than in voiceover mode. Section scores from different queries are
 compared on SigLIP's raw scale within a pool.
 
 ## Alternatives considered

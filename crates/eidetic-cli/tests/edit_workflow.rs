@@ -2538,6 +2538,26 @@ fn check_recipe_cli_validates_without_a_model_or_library() {
     ]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("is not a valid recipe"));
+    // Parameters without a recipe would silently vanish: refused.
+    let out = run(&[
+        "reel".as_ref(),
+        "a prompt".as_ref(),
+        "--param".as_ref(),
+        "place=x".as_ref(),
+        "--dry-run".as_ref(),
+    ]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("pass --recipe"));
+    let out = run(&[
+        "reel".as_ref(),
+        "--recipe".as_ref(),
+        repo_recipe("squad.json").as_os_str(),
+        "--duration".as_ref(),
+        "inf".as_ref(),
+        "--dry-run".as_ref(),
+    ]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--duration"));
     // A prompt and a recipe together are refused by the parser.
     let out = run(&[
         "reel".as_ref(),
