@@ -2753,11 +2753,21 @@ fn a_reel_whose_music_starts_mid_track_renders_from_there() {
         top < -60.0,
         "started at the top it opens on silence: {top} dB"
     );
-    // A start past the track's end, or negative, never renders.
+    // A negative start is refused when the project loads; a start past
+    // the track's end (ffmpeg would write a reel with no audio at all and
+    // succeed) is refused when it renders. Neither replaces the reel.
+    let before = std::fs::read(&output).unwrap();
     v["audio_start"] = json!(-1.0);
     std::fs::write(&project, serde_json::to_vec(&v).unwrap()).unwrap();
     let err = mcp
         .call("render", json!({"project": arg(&project)}))
         .unwrap_err();
     assert!(err.contains("music starts at"), "{err}");
+    v["audio_start"] = json!(9.0);
+    std::fs::write(&project, serde_json::to_vec(&v).unwrap()).unwrap();
+    let err = mcp
+        .call("render", json!({"project": arg(&project)}))
+        .unwrap_err();
+    assert!(err.contains("which is only 8.0s long"), "{err}");
+    assert_eq!(std::fs::read(&output).unwrap(), before);
 }

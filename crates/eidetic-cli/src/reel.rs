@@ -1381,20 +1381,30 @@ pub fn plan_synced(
 /// having and most of the reel on the drop.
 pub const DROP_AT: f64 = 0.3;
 
+/// Track kept past the reel's end when the music start is chosen.
+pub const MUSIC_SLACK: f64 = 4.0;
+
+/// The shortest high-energy section [`music_start`] aims a reel at.
+pub fn substantial_drop(reel_secs: f64) -> f64 {
+    8.0f64.min(reel_secs * DROP_AT)
+}
+
 /// Where in the track a `reel_secs` reel should start its music: on the
 /// bar line that puts the first substantial high-energy section (at least
 /// 8 s, or 30% of the reel if that is shorter) about [`DROP_AT`] of the way
 /// in. Most songs spend their first half minute on an intro, so a reel cut
 /// from 0:00 often never reaches the drop (the dogfood track's first long
-/// one starts at 26 s). 0 when the track has no such section, when the
-/// drop is already early enough, or when starting later would run out of
-/// track. With Ellis grids the "bar line" is the every-4th-beat guess.
+/// one starts at 26 s). 0 when the track has no such section or the drop
+/// is already early enough. The start is never so late that less than the
+/// reel plus [`MUSIC_SLACK`] of track remains, so an edit that lengthens
+/// the reel keeps its music and its fade-out. With Ellis grids the "bar
+/// line" is the every-4th-beat guess.
 pub fn music_start(grid: &BeatGrid, reel_secs: f64, track_secs: f64) -> f64 {
-    let substantial = 8.0f64.min(reel_secs * DROP_AT);
+    let substantial = substantial_drop(reel_secs);
     let Some(&(drop, _)) = grid.high_energy.iter().find(|(a, b)| b - a >= substantial) else {
         return 0.0;
     };
-    let latest = (track_secs - reel_secs).max(0.0);
+    let latest = (track_secs - reel_secs - MUSIC_SLACK).max(0.0);
     let want = (drop - reel_secs * DROP_AT).min(latest);
     if want <= MIN_SPAN {
         return 0.0;
@@ -2144,7 +2154,7 @@ mod tests {
         // Wanted 26 - 9 = 17 s; the bar line at or before it is 16 s.
         assert_eq!(start, 16.0);
         assert!(g.downbeats.iter().any(|&i| g.beats[i] == start));
-        let shifted = g.from(start);
+        let shifted = g.starting_at(start);
         assert!(shifted.is_high_energy(30.0 * DROP_AT + 1.0));
 
         // No substantial drop, an early one, or no room: from the top.
@@ -2154,8 +2164,9 @@ mod tests {
         assert_eq!(music_start(&g, 30.0, 120.0), 0.0, "already lands in time");
         g.high_energy = vec![(26.0, 60.0)];
         assert_eq!(music_start(&g, 30.0, 30.0), 0.0, "no track left to skip");
-        // Never so late that the track runs out before the reel does.
-        assert!(music_start(&g, 30.0, 40.0) <= 10.0);
+        // Never so late that less than the reel plus the slack remains.
+        let s = music_start(&g, 30.0, 40.0);
+        assert!(s + 30.0 + MUSIC_SLACK <= 40.0, "{s}");
     }
 
     #[test]

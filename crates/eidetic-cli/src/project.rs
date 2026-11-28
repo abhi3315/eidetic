@@ -14,7 +14,11 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// Bumped when the schema changes incompatibly; loaders refuse newer files.
-const VERSION: u32 = 1;
+/// The newest project format this build reads. Version 2 adds
+/// `audio_start`; a project is written as version 2 only when it uses it,
+/// so older builds keep reading every project that means the same to them
+/// and refuse the ones they would mis-sync.
+const VERSION: u32 = 2;
 
 /// Refuse a render output that is not an `.mp4` path, so a render an agent
 /// asks for can never replace a file that is not a video.
@@ -299,7 +303,9 @@ impl ReelProject {
     /// The parent directory is not synced: this protects against interrupted
     /// writes, but does not guarantee persistence of the rename after power loss.
     pub fn save(&self, path: &Path) -> Result<()> {
-        let json = serde_json::to_vec_pretty(self).context("serialize project")?;
+        let mut value = serde_json::to_value(self).context("serialize project")?;
+        value["version"] = serde_json::json!(if self.audio_start != 0.0 { 2 } else { 1 });
+        let json = serde_json::to_vec_pretty(&value).context("serialize project")?;
         write_atomically(path, &json, ".eidetic-project-", "project file", false)
     }
 
@@ -316,7 +322,7 @@ impl ReelProject {
     ) -> Self {
         let now = Utc::now();
         ReelProject {
-            version: VERSION,
+            version: 1,
             id: Some(ProjectId::generate()),
             created: now,
             modified: now,
@@ -873,7 +879,13 @@ async fn analyze_track(
             Some(g) => {
                 let s = reel::music_start(g, duration.min(audio_len), audio_len);
                 if s > 0.0 {
-                    let drop = g.from(s).high_energy.first().map_or(0.0, |(a, _)| *a);
+                    let substantial = reel::substantial_drop(duration.min(audio_len));
+                    let drop = g
+                        .starting_at(s)
+                        .high_energy
+                        .iter()
+                        .find(|(a, b)| b - a >= substantial)
+                        .map_or(0.0, |(a, _)| *a);
                     eprintln!(
                         "Music starts {s:.1}s into the track, so its drop lands {drop:.1}s into \
                          the reel (--audio-start 0 starts at the top)."
@@ -891,7 +903,7 @@ async fn analyze_track(
         pcm
     };
     Ok(TrackAnalysis {
-        grid: grid.map(|g| if start > 0.0 { g.from(start) } else { g }),
+        grid: grid.map(|g| if start > 0.0 { g.starting_at(start) } else { g }),
         total: duration.min(audio_len - start),
         pcm,
         start,
@@ -1450,6 +1462,32 @@ pub async fn render_project(proj: &ReelProject, target: &RenderTarget) -> Result
             "the project's audio track has moved: {}",
             track.display()
         );
+        // ffmpeg seeking past the end writes a reel with no audio at all
+        // and exits 0; check against the track's real length instead.
+        let probe_path = track.clone();
+        let length = tokio::task::spawn_blocking(move || eidetic_ingest::video::probe(&probe_path))
+            .await
+            .context("probe thread panicked")?
+            .ok()
+            .flatten()
+            .and_then(|p| p.duration_secs);
+        if let Some(length) = length {
+            anyhow::ensure!(
+                proj.audio_start < length - 0.5,
+                "the project's music starts {:.1}s into {}, which is only {length:.1}s long",
+                proj.audio_start,
+                track.display()
+            );
+            let left = length - proj.audio_start;
+            if left < proj.total_secs() {
+                eprintln!(
+                    "The music runs out {:.1}s before the reel ends (starting {:.1}s in leaves \
+                     {left:.1}s of track); the end is silent.",
+                    proj.total_secs() - left,
+                    proj.audio_start
+                );
+            }
+        }
     }
     let slots = proj.slots.clone();
     let output = target.path.clone();
@@ -2181,7 +2219,7 @@ mod tests {
         assert!(path.ends_with("reel.eidetic.json"));
         p.save(&path).unwrap();
         let back = ReelProject::load(&path).unwrap();
-        assert_eq!(back.version, VERSION);
+        assert_eq!(back.version, 1, "nothing here needs format 2");
         assert_eq!(back.prompt, "sunset");
         assert_eq!(back.slots.len(), 1);
         assert_eq!(back.slots[0].asset, p.slots[0].asset);
@@ -2435,7 +2473,7 @@ mod tests {
     fn refuses_files_from_the_future() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("p.eidetic.json");
-        let mut p = ReelProject::new(
+        let p = ReelProject::new(
             "x".into(),
             (1920, 1080),
             "pad".into(),
@@ -2444,8 +2482,9 @@ mod tests {
             Path::new("/tmp/x.mp4"),
             vec![],
         );
-        p.version = VERSION + 1;
-        p.save(&path).unwrap();
+        let mut v = serde_json::to_value(&p).unwrap();
+        v["version"] = serde_json::json!(VERSION + 1);
+        std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
         let err = ReelProject::load(&path).unwrap_err().to_string();
         assert!(err.contains("version"), "{err}");
     }
@@ -3045,6 +3084,26 @@ mod tests {
         });
         let p = ReelProject::parse(Path::new("p.json"), &serde_json::to_vec(&v).unwrap()).unwrap();
         assert_eq!(p.recipe.unwrap()["recipe"]["name"], "Future");
+    }
+
+    /// A project is written as version 2 only when it starts its music
+    /// mid-track, so an older build refuses exactly the projects it would
+    /// play out of sync and keeps reading the rest.
+    #[test]
+    fn only_a_mid_track_start_writes_format_version_2() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.eidetic.json");
+        let read = |path: &Path| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let mut p = four();
+        p.save(&path).unwrap();
+        assert_eq!(read(&path)["version"], 1);
+        assert!(read(&path).get("audio_start").is_none());
+        p.audio_start = 16.7;
+        p.save(&path).unwrap();
+        assert_eq!(read(&path)["version"], 2);
+        assert_eq!(ReelProject::load(&path).unwrap().audio_start, 16.7);
     }
 
     /// A hand-edited note that does not match the slot is refused: an

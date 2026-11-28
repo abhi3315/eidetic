@@ -120,7 +120,7 @@ impl BeatGrid {
     /// it are dropped, the rest (and the high-energy sections, clipped) move
     /// earlier by `start`, and bar starts keep pointing at the same beats.
     /// What a reel whose music starts mid-track is synced to.
-    pub fn from(&self, start: f64) -> BeatGrid {
+    pub fn starting_at(&self, start: f64) -> BeatGrid {
         let first = self.beats.partition_point(|&b| b < start);
         BeatGrid {
             bpm: self.bpm,
@@ -494,7 +494,7 @@ mod tests {
             model: None,
             fallback: None,
         };
-        let h = g.from(4.0);
+        let h = g.starting_at(4.0);
         assert_eq!(h.beats.first(), Some(&0.0));
         assert_eq!(h.beats.len(), 12);
         // Bars at beats 8, 12, 16 of the track: indices 0, 4, 8 now, still
@@ -503,7 +503,7 @@ mod tests {
         assert_eq!(h.beats[h.downbeats[1]], g.beats[12] - 4.0);
         // The first section is gone; the second is clipped to the start.
         assert_eq!(h.high_energy, vec![(0.0, 2.0)]);
-        assert_eq!(g.from(0.0).beats, g.beats);
+        assert_eq!(g.starting_at(0.0).beats, g.beats);
     }
 
     /// Synthetic click track: decaying noise bursts at a fixed BPM over a

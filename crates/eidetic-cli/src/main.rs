@@ -188,8 +188,8 @@ enum Command {
         /// default), which starts on the bar line that puts the track's first
         /// long high-energy section about a third of the way into the reel —
         /// most songs spend their first half minute on an intro. 0 = the top.
-        #[arg(long, value_name = "SECS|auto", default_value = "auto", value_parser = parse_audio_start)]
-        audio_start: AudioStart,
+        #[arg(long, value_name = "SECS|auto", requires = "audio", value_parser = parse_audio_start)]
+        audio_start: Option<AudioStart>,
 
         /// Vertical 1080x1920 — the Instagram/Shorts format. Overrides
         /// --size. Framing defaults to auto: see --frame.
@@ -1481,7 +1481,7 @@ async fn main() -> anyhow::Result<()> {
             let spec = project::ReelSpec {
                 prompt,
                 recipe,
-                audio_start: audio_start.0,
+                audio_start: audio_start.and_then(|a| a.0),
                 duration,
                 output,
                 width: w,

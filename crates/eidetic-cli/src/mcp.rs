@@ -360,7 +360,7 @@ impl EideticMcp {
     }
 
     #[tool(
-        description = "Analyse a music file: BPM, beat grid, bar starts, and high-energy sections (choruses/drops — where the hero shots belong). provenance.downbeats says whether bars were inferred by the Beat This model or are the Ellis tracker's every-4th-beat guess; fallback explains why a requested model was not used. No stable tempo means the track is speech or ambience."
+        description = "Analyse a music file: BPM, beat grid, bar starts, and high-energy sections (choruses/drops — where the hero shots belong). provenance.downbeats says whether bars were inferred by the Beat This model or are the Ellis tracker's every-4th-beat guess; fallback explains why a requested model was not used. No stable tempo means the track is speech or ambience. Times are TRACK time; a reel whose music starts mid-track (audio_start in its cut list) is on reel time = track time - audio_start."
     )]
     async fn beats(
         &self,
@@ -825,6 +825,10 @@ impl EideticMcp {
             (None, Some(prompt)) => prompt,
             (None, None) => anyhow::bail!("pass a prompt (what the reel is about) or a recipe"),
         };
+        anyhow::ensure!(
+            p.audio_start.is_none() || p.audio.is_some(),
+            "audio_start says where the music starts; pass audio with it"
+        );
         if let Some(r) = &recipe {
             // Missing or unknown parameters fail before any model loads.
             crate::recipe::plan(&r.recipe, &r.params)?;
