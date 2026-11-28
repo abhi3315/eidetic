@@ -12,12 +12,14 @@
 //!
 //! Measured on the real 325-asset trip library (92 videos, 8 of them
 //! sideways) plus every upright clip turned a quarter as a synthetic
-//! positive, averaging three frames per clip: at a margin of [`TURN_AT`]
-//! no upright clip of the 84 was flagged, 5 of the 8 real sideways clips
-//! and about 70% of the synthetic ones were caught, and 2 of 92 positives
-//! picked the wrong direction. At [`HINT_AT`] all 8 real ones are flagged,
-//! along with 2 upright clips. Single photos are not scored: one frame gave
-//! 10-20% false positives.
+//! positive. Calibrating on three frames per clip, at a margin of
+//! [`TURN_AT`] no upright clip of the 84 was flagged, about 70% of the
+//! synthetic positives were caught, and 2 of 92 picked the wrong direction.
+//! Through the real embed pipeline (every sampled frame, 3-5 per clip) the
+//! 8 real sideways clips were the top 8 by margin, all in the right
+//! direction: 6 above [`TURN_AT`], the other 2 above [`HINT_AT`] along with
+//! 2 upright clips. Single photos are not scored: one frame gave 10-20%
+//! false positives.
 //!
 //! The prompts and thresholds are calibrated for one model only; scores
 //! from another model mean nothing on this scale, so [`calibrated`] gates
@@ -36,12 +38,13 @@ pub const SIDEWAYS_PROMPTS: [&str; 5] = [
 pub const UPRIGHT_PROMPTS: [&str; 2] = ["an upright photo", "a normal photo"];
 
 /// The one model the thresholds below were measured with.
-const CALIBRATED_MODEL: &str = "siglip2-base-patch16-256@d1114256522a37ffa257a0a58017348ab0058db2";
+pub const CALIBRATED_MODEL: &str =
+    "siglip2-base-patch16-256@d1114256522a37ffa257a0a58017348ab0058db2";
 
 /// Margin at or above which a clip is turned automatically.
 pub const TURN_AT: f32 = 0.006;
 
-/// Margin at or above which a clip is flagged as possibly sideways.
+/// Margin above which a clip is flagged as possibly sideways.
 pub const HINT_AT: f32 = 0.0;
 
 /// Whether `model_id`'s scores can be read with [`TURN_AT`] / [`HINT_AT`].
@@ -87,7 +90,15 @@ impl SidewaysScores {
             .then_some(m)
     }
 
-    /// The turn these scores call for, if the drop clears [`HINT_AT`].
+    /// The scores as a database row stores them (as is, cw, ccw); None when
+    /// any is not finite, which is stored as "not scored" rather than
+    /// refused, so a bad score never fails the frame it belongs to.
+    pub fn row(&self) -> Option<[f32; 3]> {
+        let r = [self.as_is, self.cw, self.ccw];
+        r.iter().all(|x| x.is_finite()).then_some(r)
+    }
+
+    /// The turn these scores call for, if the drop is above [`HINT_AT`].
     /// Ties go to no verdict: an equal score either way is no evidence.
     pub fn verdict(&self) -> Option<Verdict> {
         let (turn_cw, turned) = if self.cw < self.ccw {
@@ -174,6 +185,13 @@ mod tests {
         assert_eq!(m, s(0.5, 1.5, 2.5));
         assert!(SidewaysScores::mean(&[]).is_none());
         assert!(SidewaysScores::mean(&[s(f32::NAN, 0.0, 0.0)]).is_none());
+    }
+
+    #[test]
+    fn a_non_finite_score_is_no_row() {
+        assert_eq!(s(0.1, 0.2, 0.3).row(), Some([0.1, 0.2, 0.3]));
+        assert_eq!(s(0.1, f32::NAN, 0.3).row(), None);
+        assert_eq!(s(f32::INFINITY, 0.2, 0.3).row(), None);
     }
 
     #[test]

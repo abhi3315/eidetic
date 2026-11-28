@@ -684,11 +684,18 @@ async fn main() -> anyhow::Result<()> {
                                         .flatten();
                                         // Same rule: an unscored frame is
                                         // NULL, never a failed frame.
-                                        let sideways = embedder
+                                        let sideways = match embedder
                                             .sideways_scores(&frame, &v)
-                                            .ok()
-                                            .flatten()
-                                            .map(|s| [s.as_is, s.cw, s.ccw]);
+                                        {
+                                            Ok(s) => s.and_then(|s| s.row()),
+                                            Err(e) => {
+                                                tracing::warn!(
+                                                    "sideways scoring failed at {ts:.1}s of {}: {e}",
+                                                    path.display()
+                                                );
+                                                None
+                                            }
+                                        };
                                         Ok((v, motion, sideways))
                                     });
                                 match result {
@@ -2225,20 +2232,20 @@ async fn backfill_sideways_scores(
         let path = video.storage_path.clone();
         let timestamps = video.timestamps.clone();
         let (back, results) = tokio::task::spawn_blocking(move || {
-            let results: Vec<(f64, Option<[f32; 3]>)> = timestamps
-                .into_iter()
-                .map(|ts| {
-                    let scores = eidetic_ingest::video::extract_frame(&path, ts)
-                        .ok()
-                        .flatten()
-                        .and_then(|frame| {
-                            let v = embedder.embed_image(&frame).ok()?;
-                            embedder.sideways_scores(&frame, &v).ok().flatten()
-                        })
-                        .map(|s| [s.as_is, s.cw, s.ccw]);
-                    (ts, scores)
-                })
-                .collect();
+            let mut results: Vec<(f64, Option<[f32; 3]>)> = Vec::new();
+            for ts in timestamps {
+                let frame = match eidetic_ingest::video::extract_frame(&path, ts) {
+                    // A wedged decoder would wait out the same deadline at
+                    // every remaining moment; those stay unscored.
+                    Err(eidetic_ingest::Error::SubprocessTimeout { .. }) => break,
+                    other => other.ok().flatten(),
+                };
+                let scores = frame.and_then(|frame| {
+                    let v = embedder.embed_image(&frame).ok()?;
+                    embedder.sideways_scores(&frame, &v).ok().flatten()?.row()
+                });
+                results.push((ts, scores));
+            }
             (embedder, results)
         })
         .await
@@ -2261,7 +2268,10 @@ async fn backfill_sideways_scores(
             results.len()
         );
     }
-    println!("Done. Scored {scored} moment(s); {unscorable} could not be decoded.");
+    println!(
+        "Done. Scored {scored} moment(s); {unscorable} could not be decoded or scored and stay \
+         listed for the next run."
+    );
     Ok(())
 }
 

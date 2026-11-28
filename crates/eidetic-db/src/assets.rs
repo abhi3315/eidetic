@@ -726,15 +726,17 @@ impl AssetsRepo {
         Ok(())
     }
 
-    /// Each listed video's per-frame sideways scores from `model_id`'s rows
-    /// (frames scored by another model, or not at all, are left out); a
-    /// video with none is absent from the map.
+    /// Each listed video's per-frame sideways scores from `model_id`'s rows,
+    /// with the frame's timestamp, ascending (frames scored by another
+    /// model, or not at all, are left out); a video with none is absent from
+    /// the map.
+    #[allow(clippy::type_complexity)]
     pub async fn fetch_clip_sideways(
         &self,
         model_id: &str,
         ids: &[AssetId],
-    ) -> crate::Result<std::collections::HashMap<AssetId, Vec<[f32; 3]>>> {
-        let mut out: std::collections::HashMap<AssetId, Vec<[f32; 3]>> =
+    ) -> crate::Result<std::collections::HashMap<AssetId, Vec<(f64, [f32; 3])>>> {
+        let mut out: std::collections::HashMap<AssetId, Vec<(f64, [f32; 3])>> =
             std::collections::HashMap::new();
         if ids.is_empty() {
             return Ok(out);
@@ -743,21 +745,21 @@ impl AssetsRepo {
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "SELECT asset_id, sideways_as_is, sideways_cw, sideways_ccw FROM frame_embeddings \
+            "SELECT asset_id, ts_secs, sideways_as_is, sideways_cw, sideways_ccw FROM frame_embeddings \
              WHERE model_id = ? AND sideways_as_is IS NOT NULL AND sideways_cw IS NOT NULL \
              AND sideways_ccw IS NOT NULL AND asset_id IN ({placeholders}) \
              ORDER BY asset_id, ts_secs"
         );
         // Safe: constant text plus `?` placeholders; every value goes through `.bind`.
-        let mut q =
-            sqlx::query_as::<_, (String, f64, f64, f64)>(sqlx::AssertSqlSafe(sql)).bind(model_id);
+        let mut q = sqlx::query_as::<_, (String, f64, f64, f64, f64)>(sqlx::AssertSqlSafe(sql))
+            .bind(model_id);
         for id in ids {
             q = q.bind(id_text(*id));
         }
-        for (id, a, b, c) in q.fetch_all(&self.pool).await.map_err(crate::Error::Query)? {
+        for (id, ts, a, b, c) in q.fetch_all(&self.pool).await.map_err(crate::Error::Query)? {
             out.entry(parse_id(&id))
                 .or_default()
-                .push([a as f32, b as f32, c as f32]);
+                .push((ts, [a as f32, b as f32, c as f32]));
         }
         Ok(out)
     }
