@@ -846,6 +846,19 @@ pub fn strong_prefix(results: &[SearchResult]) -> &[SearchResult] {
     &results[..n]
 }
 
+/// How far variation `v` (0-based, of `n`) rotates a pool of `len` strong
+/// hits: none for the first, then evenly through the pool's first half, so
+/// each variation leads with clearly different shots while staying among
+/// the better half. A one-place rotation barely changed a real 27-shot
+/// recipe cut (24 of 27 shots shared): the pick that variation promotes is
+/// often the one the first already made.
+pub fn variation_offset(len: usize, v: usize, n: usize) -> usize {
+    if len == 0 || n == 0 {
+        return 0;
+    }
+    ((v * len) / (2 * n)).max(v) % len
+}
+
 /// Re-style a variation's joints (goals-v0.8.md phase 0.5): style 0 keeps
 /// the planned austere joints, 1 dissolves every joint (soft), 2 turns the
 /// section crossfades into whips (punchy). Styles cycle for higher counts.
@@ -2236,6 +2249,17 @@ mod tests {
         // Never so late that less than the reel plus the slack remains.
         let s = music_start(&g, 30.0, 40.0);
         assert!(s + 30.0 + MUSIC_SLACK <= 40.0, "{s}");
+    }
+
+    #[test]
+    fn variations_rotate_evenly_through_the_better_half() {
+        // 50 strong hits, 3 variations: from the top, rank 9, rank 17.
+        let offsets: Vec<usize> = (0..3).map(|v| variation_offset(50, v, 3)).collect();
+        assert_eq!(offsets, vec![0, 8, 16]);
+        // Small pools still move, and never past their end.
+        assert_eq!(variation_offset(2, 1, 3), 1);
+        assert_eq!(variation_offset(2, 2, 3), 0, "wraps");
+        assert_eq!(variation_offset(0, 1, 3), 0);
     }
 
     #[test]

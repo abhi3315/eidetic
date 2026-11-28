@@ -81,9 +81,13 @@ code and checked by a test so the two cannot drift.
 5. Sideways detection, motion, geometry and repeat annotations are added exactly
    as for a prompt-planned reel.
 
-Recipes are refused with `--variations` for now. Against a track with no
-stable tempo (narration, or music the beat tracker cannot follow) a recipe is
-cut in fixed three-second shots; voiceover mode is not used for recipes.
+With `--variations N` (MCP `variations`), variation 1 is the recipe's own cut
+and each later one rotates every section's pool so it opens and peaks on
+different shots, with the joint style cycled, rendered as half-resolution
+previews to pick from, as for prompt reels. Against a track with no stable
+tempo (narration, or music the beat tracker cannot follow) a recipe is cut in
+fixed three-second shots; voiceover mode is not used for recipes: a recipe
+describes shots by role in the music, and narration has no drops or bars.
 
 ## Compatibility
 
