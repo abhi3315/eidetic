@@ -75,7 +75,20 @@ eidetic search "birthday cake" --limit 5 --fields score,date,path
 
 # 4. See what's in the library
 eidetic stats
+
+# 5. Cut a reel: a starter recipe, your music, phone format
+#    (faces: `eidetic faces`; Beat This bars: a --features downbeats build and
+#    EIDETIC_BEAT_TRACKER=beat-this once to fetch its model)
+eidetic reel --recipe recipes/trip-montage.json --audio song.mp3 --portrait -o trip.mp4
+
+# 6. Fix what you see, then re-render (slot numbers are the printed cut list)
+eidetic reel edit trip.eidetic.json --swap 4 "the waterfall" --rotate 7 -90 --look warm
 ```
+
+The reel planner starts the music where its first long drop lands about a
+third of the way in, turns clips whose content lies on its side, and never
+repeats a scene while it has another. Every reel is a project file you can
+keep editing, by hand or through an agent (`eidetic mcp`).
 
 ## Configuration
 
