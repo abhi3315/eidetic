@@ -922,11 +922,7 @@ async fn analyze_track(
 /// `<output>.vN.mp4`.
 pub async fn plan_projects(spec: &ReelSpec, config: &Config) -> Result<Vec<ReelProject>> {
     if let Some(recipe) = &spec.recipe {
-        anyhow::ensure!(
-            spec.variations <= 1,
-            "variations are not planned from recipes yet; plan once and edit the cut"
-        );
-        return Ok(vec![plan_recipe(spec, recipe, config).await?]);
+        return plan_recipe(spec, recipe, config).await;
     }
     let models_dir = config.paths.models_cache.clone();
     let prompt = spec.prompt.clone();
@@ -1104,7 +1100,8 @@ pub async fn plan_projects(spec: &ReelSpec, config: &Config) -> Result<Vec<ReelP
         for (v, output) in (1..).zip(spec.outputs()) {
             let mut pool = strong.clone();
             if !pool.is_empty() {
-                let k = (v - 1) % pool.len();
+                let k =
+                    reel::variation_offset(pool.len(), (v - 1) as usize, spec.variations as usize);
                 pool.rotate_left(k);
             }
             let mut slots = match &grid {
@@ -1200,7 +1197,11 @@ pub async fn plan_projects(spec: &ReelSpec, config: &Config) -> Result<Vec<ReelP
 /// then the opening and closing shots, then the rest — with one diversity
 /// rule across the whole reel. A narration track (no stable tempo) gets the
 /// fixed-length cut: recipes are planned against music or silence.
-async fn plan_recipe(spec: &ReelSpec, use_: &RecipeUse, config: &Config) -> Result<ReelProject> {
+async fn plan_recipe(
+    spec: &ReelSpec,
+    use_: &RecipeUse,
+    config: &Config,
+) -> Result<Vec<ReelProject>> {
     use crate::recipe::Kind;
     let sections = crate::recipe::plan(&use_.recipe, &use_.params)?;
 
@@ -1348,69 +1349,104 @@ async fn plan_recipe(spec: &ReelSpec, use_: &RecipeUse, config: &Config) -> Resu
             transition: s.transition,
         })
         .collect();
-    let pool_refs: Vec<&[SearchResult]> = pools.iter().map(Vec::as_slice).collect();
-    let mut slots = reel::plan_sections(&reel::SectionPlan {
-        spans: &spans,
-        section: &section_of,
-        pools: &pool_refs,
-        prefs: &prefs,
-        priority: &priority,
-        library_dir: &config.paths.library_dir,
-        scenes: &scenes,
-        focus: &focus,
-        signals: &signals,
-    });
-    let borrowed = slots
-        .iter()
-        .zip(&section_of)
-        .filter(|(slot, k)| !pools[**k].iter().any(|r| r.id == slot.asset))
-        .count();
-    if borrowed > 0 {
-        eprintln!(
-            "{borrowed} shot(s) came from another section's pool: their own section ran out \
-             of distinct matches."
-        );
-    }
-    finish_slots(&repo, model_id, &mut slots, &union).await?;
-    anyhow::ensure!(
-        !slots.is_empty(),
-        "nothing in the library matches the recipe {:?} confidently enough for a reel",
-        use_.recipe.name
-    );
-    if slots.len() < spans.len() {
-        eprintln!(
-            "The library had {} distinct shot(s) for {} span(s); the reel runs {:.1}s.",
-            slots.len(),
-            spans.len(),
-            reel::total_secs(&slots)
-        );
-    }
-    let mut t = 0.0;
-    let mut summary: Vec<String> = Vec::new();
-    for (i, slot) in slots.iter().enumerate() {
-        let role = sections[section_of[i]].role;
-        let label = format!("{role:?}").to_lowercase();
-        match summary.last_mut() {
-            Some(last) if last.starts_with(&label) => {}
-            _ => summary.push(format!("{label} from {t:.1}s")),
+    // --variations: variation 1 is the recipe's own cut; each later one
+    // rotates every section's strong pool so it opens and peaks on different
+    // shots, and cycles the joint style (see reel::restyle), exactly as
+    // prompt variations do with their one pool.
+    let mut projects = Vec::new();
+    for (v, output) in spec.outputs().into_iter().enumerate() {
+        let rotated: Vec<Vec<SearchResult>> = pools
+            .iter()
+            .map(|pool| {
+                let mut strong = reel::strong_prefix(pool).to_vec();
+                if !strong.is_empty() {
+                    let k = reel::variation_offset(strong.len(), v, spec.variations as usize);
+                    strong.rotate_left(k);
+                }
+                strong
+            })
+            .collect();
+        let pool_refs: Vec<&[SearchResult]> = if v == 0 {
+            pools.iter().map(Vec::as_slice).collect()
+        } else {
+            rotated.iter().map(Vec::as_slice).collect()
+        };
+        let mut slots = reel::plan_sections(&reel::SectionPlan {
+            spans: &spans,
+            section: &section_of,
+            pools: &pool_refs,
+            prefs: &prefs,
+            priority: &priority,
+            library_dir: &config.paths.library_dir,
+            scenes: &scenes,
+            focus: &focus,
+            signals: &signals,
+        });
+        if v > 0 {
+            reel::restyle(&mut slots, v);
         }
-        t += slot.duration;
-    }
-    eprintln!("Recipe {:?}: {}", use_.recipe.name, summary.join(", "));
+        let borrowed = slots
+            .iter()
+            .zip(&section_of)
+            .filter(|(slot, k)| !pools[**k].iter().any(|r| r.id == slot.asset))
+            .count();
+        if borrowed > 0 {
+            eprintln!(
+                "{borrowed} shot(s) came from another section's pool: their own section ran \
+                 out of distinct matches."
+            );
+        }
+        finish_slots(&repo, model_id, &mut slots, &union).await?;
+        anyhow::ensure!(
+            !slots.is_empty(),
+            "nothing in the library matches the recipe {:?} confidently enough for a reel",
+            use_.recipe.name
+        );
+        if slots.len() < spans.len() {
+            eprintln!(
+                "The library had {} distinct shot(s) for {} span(s); the reel runs {:.1}s.",
+                slots.len(),
+                spans.len(),
+                reel::total_secs(&slots)
+            );
+        }
+        let mut t = 0.0;
+        let mut summary: Vec<String> = Vec::new();
+        for (i, slot) in slots.iter().enumerate() {
+            let role = sections[section_of[i]].role;
+            let label = format!("{role:?}").to_lowercase();
+            match summary.last_mut() {
+                Some(last) if last.starts_with(&label) => {}
+                _ => summary.push(format!("{label} from {t:.1}s")),
+            }
+            t += slot.duration;
+        }
+        let which = if spec.variations > 1 {
+            format!(" (variation {})", v + 1)
+        } else {
+            String::new()
+        };
+        eprintln!(
+            "Recipe {:?}{which}: {}",
+            use_.recipe.name,
+            summary.join(", ")
+        );
 
-    let mut project = ReelProject::new(
-        spec.prompt.clone(),
-        (spec.width, spec.height),
-        spec.frame.clone(),
-        spec.audio.clone(),
-        grid,
-        &spec.output,
-        slots,
-    );
-    project.recipe = Some(serde_json::to_value(use_).context("record the recipe")?);
-    project.audio_start = audio_start;
-    project.look = spec.look.or(use_.recipe.look).unwrap_or_default();
-    Ok(project)
+        let mut project = ReelProject::new(
+            spec.prompt.clone(),
+            (spec.width, spec.height),
+            spec.frame.clone(),
+            spec.audio.clone(),
+            grid.clone(),
+            &output,
+            slots,
+        );
+        project.recipe = Some(serde_json::to_value(use_).context("record the recipe")?);
+        project.audio_start = audio_start;
+        project.look = spec.look.or(use_.recipe.look).unwrap_or_default();
+        projects.push(project);
+    }
+    Ok(projects)
 }
 
 /// Re-checks a render's destination; an error stops the render from

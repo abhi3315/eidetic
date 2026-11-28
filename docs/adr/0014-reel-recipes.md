@@ -52,10 +52,12 @@ format's test of expressiveness.
 
 **Bad / accepted:** roles are positional, so a track whose energy peaks in its
 last 15% gives that peak to the closing section. Faces are "detected faces",
-not a named person, unless `person` is set. Recipes are not planned with
-`--variations` yet, and against narration (no stable tempo) they are cut in
-fixed-length shots rather than in voiceover mode. Section scores from different queries are
-compared on SigLIP's raw scale within a pool.
+not a named person, unless `person` is set. Against narration (no stable
+tempo) recipes are cut in fixed-length shots rather than in voiceover mode:
+their roles are parts of the music, and narration has none. Section scores
+from different queries are compared on SigLIP's raw scale within a pool.
+Variations (`--variations N`) rotate each section's pool, as prompt
+variations rotate their one pool.
 
 ## Alternatives considered
 
