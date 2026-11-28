@@ -1,0 +1,150 @@
+{
+  "$defs": {
+    "Kind": {
+      "enum": [
+        "any",
+        "photo",
+        "video"
+      ],
+      "type": "string"
+    },
+    "Lean": {
+      "enum": [
+        "any",
+        "prefer",
+        "avoid"
+      ],
+      "type": "string"
+    },
+    "Param": {
+      "additionalProperties": false,
+      "properties": {
+        "default": {
+          "description": "Used when planning supplies no value. Without one the value is\nrequired.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "description": "What the value means, e.g. \"where the trip went\".",
+          "type": "string"
+        }
+      },
+      "required": [
+        "description"
+      ],
+      "type": "object"
+    },
+    "Role": {
+      "description": "The part of a reel a section fills. Opening is about the first 15% of\nthe reel, closing about the last 15%; drop is the music's high-energy\nsections in between (none without music); calm is everything else. A\nrole the recipe leaves out is filled by its calm section, or the first\nsection it has.",
+      "enum": [
+        "opening",
+        "calm",
+        "drop",
+        "closing"
+      ],
+      "type": "string"
+    },
+    "Section": {
+      "additionalProperties": false,
+      "properties": {
+        "faces": {
+          "$ref": "#/$defs/Lean",
+          "description": "Prefer or avoid shots with faces in them (default: either)."
+        },
+        "kind": {
+          "$ref": "#/$defs/Kind",
+          "description": "Photos only, videos only, or either (default)."
+        },
+        "motion": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Lean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Prefer moving footage (default for the drop role) or not."
+        },
+        "person": {
+          "description": "Only shots containing this named person (a template; see\n`eidetic persons`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "queries": {
+          "description": "Search query templates; the section's shots are the best hits of\nall of them together.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "role": {
+          "$ref": "#/$defs/Role",
+          "description": "Which part of the reel this section fills."
+        },
+        "transition": {
+          "description": "The joint between shots inside this section; see the recipe-wide\n`transition`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "role",
+        "queries"
+      ],
+      "type": "object"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "description": {
+      "description": "What the recipe is for and what it looks like.",
+      "type": "string"
+    },
+    "name": {
+      "description": "Short name, e.g. \"Trip montage\".",
+      "type": "string"
+    },
+    "params": {
+      "additionalProperties": {
+        "$ref": "#/$defs/Param"
+      },
+      "description": "Named values the query templates use as `{name}`, supplied when\nplanning (or taken from `default`).",
+      "type": "object"
+    },
+    "recipe": {
+      "description": "Format version: 1.",
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "sections": {
+      "description": "One to four sections, each a different role.",
+      "items": {
+        "$ref": "#/$defs/Section"
+      },
+      "type": "array"
+    },
+    "transition": {
+      "description": "The joint between shots inside a section unless the section sets its\nown: cut, crossfade, dip, slide or whip, optionally `:secs`. Default\ncut. Joints between sections are always a short crossfade.",
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "recipe",
+    "name",
+    "sections"
+  ],
+  "title": "Recipe",
+  "type": "object"
+}

@@ -1,0 +1,25 @@
+{
+  "recipe": 1,
+  "name": "Day to night",
+  "description": "One day from first light to city lights: morning at the start, daytime on the calm parts, golden hour on the drops, the night at the end.",
+  "transition": "crossfade:0.4",
+  "sections": [
+    {
+      "role": "opening",
+      "queries": ["early morning light over hills", "a sunrise", "morning mist"]
+    },
+    {
+      "role": "calm",
+      "queries": ["a bright sunny day outdoors", "a blue sky over the landscape", "people out during the day"]
+    },
+    {
+      "role": "drop",
+      "queries": ["golden hour light", "a sunset sky", "the sun going down behind mountains"],
+      "transition": "cut"
+    },
+    {
+      "role": "closing",
+      "queries": ["city lights at night", "a night view from a hill", "a street at night"]
+    }
+  ]
+}

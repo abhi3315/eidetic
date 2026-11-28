@@ -1,0 +1,27 @@
+{
+  "recipe": 1,
+  "name": "Waterfall day",
+  "description": "A day by the water: the walk in, clear pools and rocks while the music is quiet, rushing water and splashing on the drops, resting by the falls at the end.",
+  "transition": "cut",
+  "sections": [
+    {
+      "role": "opening",
+      "queries": ["a waterfall in a forest", "a trail through the woods towards a waterfall"]
+    },
+    {
+      "role": "calm",
+      "queries": ["clear water in a mountain stream", "rocks around a pool of water", "moss covered rocks by a stream"],
+      "transition": "crossfade:0.3"
+    },
+    {
+      "role": "drop",
+      "queries": ["water rushing down a waterfall", "people splashing in a pool under a waterfall", "swimming in a stream"],
+      "motion": "prefer"
+    },
+    {
+      "role": "closing",
+      "queries": ["someone relaxing by the water", "friends sitting by a waterfall"],
+      "faces": "prefer"
+    }
+  ]
+}

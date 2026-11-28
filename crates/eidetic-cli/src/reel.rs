@@ -1340,15 +1340,71 @@ pub fn plan_synced(
     signals: &Signals,
 ) -> Vec<Slot> {
     let spans = beat_spans(grid, total_secs);
-    let strong = strong_prefix(results);
+    let hot = hot_spans(&spans, grid);
+    // One pool, two sections: calm spans and hot ones (motion-weighted).
+    let calm = SectionPrefs {
+        motion: Lean::Any,
+        faces: Lean::Any,
+        transition: Transition::Cut,
+    };
+    let section: Vec<usize> = hot.iter().map(|&h| usize::from(h)).collect();
+    plan_sections(&SectionPlan {
+        spans: &spans,
+        section: &section,
+        pools: &[results, results],
+        prefs: &[
+            calm,
+            SectionPrefs {
+                motion: Lean::Prefer,
+                ..calm
+            },
+        ],
+        priority: &hero_spans(&spans, &hot, grid),
+        library_dir,
+        scenes,
+        focus,
+        signals,
+    })
+}
 
-    let n = spans.len().min(strong.len());
-    let hot: Vec<bool> = spans
+/// Spans of `secs` each over `total_secs`, for a reel without a beat grid;
+/// a remainder too short to hold a shot joins the last span.
+pub fn fixed_spans(total_secs: f64, secs: f64) -> Vec<Span> {
+    let mut spans = Vec::new();
+    let mut t = 0.0;
+    while t < total_secs - 1e-9 {
+        let mut end = (t + secs).min(total_secs);
+        if total_secs - end < MIN_SPAN {
+            end = total_secs;
+        }
+        spans.push(Span {
+            start: t,
+            end,
+            on_downbeat: false,
+        });
+        t = end;
+    }
+    spans
+}
+
+/// How long each shot holds in a reel without music.
+pub const UNSYNCED_SHOT_SECS: f64 = PHOTO_CLIP_SECS;
+
+/// Which spans lie in a high-energy section of the music (by midpoint).
+pub fn hot_spans(spans: &[Span], grid: &BeatGrid) -> Vec<bool> {
+    spans
         .iter()
         .map(|s| grid.is_high_energy((s.start + s.end) / 2.0))
-        .collect();
-    // Which span is filled when: each section's hero span first (so the
-    // drops get the best hits), then the rest in timeline order.
+        .collect()
+}
+
+/// The hero span of each run of hot spans: where a drop's best shot goes.
+/// A run is "hot" by span midpoints, so its first span can start before the
+/// section does (a bar straddling the drop). With real bars the hero goes
+/// on the first bar line *inside* the section — possibly the span right
+/// after the run, when the section ends before that bar's midpoint.
+pub fn hero_spans(spans: &[Span], hot: &[bool], grid: &BeatGrid) -> Vec<usize> {
+    let n = spans.len();
     let mut heroes = Vec::new();
     let mut i = 0;
     while i < n {
@@ -1357,11 +1413,6 @@ pub fn plan_synced(
             continue;
         }
         let run_end = (i..n).find(|&j| !hot[j]).unwrap_or(n);
-        // A run is "hot" by span midpoints, so its first span can start
-        // before the section does (a bar straddling the drop). With real
-        // bars the hero goes on the first bar line *inside* the section —
-        // possibly the span right after the run, when the section ends
-        // before that bar's midpoint.
         let hero = if grid.downbeats_inferred() {
             let starts_hot = |j: &usize| grid.is_high_energy(spans[*j].start);
             (i..(run_end + 1).min(n))
@@ -1375,46 +1426,134 @@ pub fn plan_synced(
         heroes.push(hero);
         i = run_end;
     }
-    let fill_order: Vec<usize> = heroes
+    heroes
+}
+
+/// Prefer, avoid, or not care (recipe sections lean on faces and motion).
+pub use crate::recipe::Lean;
+
+/// How much a section's face preference moves a candidate, on the same
+/// scale as [`MOTION_WEIGHT`]: a shot with faces in a section that prefers
+/// them gains this over an equal-scoring one without.
+pub const FACE_WEIGHT: f64 = 0.2;
+
+/// What a section asks of the shots that fill its spans.
+#[derive(Debug, Clone, Copy)]
+pub struct SectionPrefs {
+    /// Lean towards moving footage or stills ([`MOTION_WEIGHT`]).
+    pub motion: Lean,
+    /// Lean towards or away from shots with faces ([`FACE_WEIGHT`]).
+    pub faces: Lean,
+    /// The joint between two shots of this section. Joints between
+    /// sections are always a [`SECTION_FADE_SECS`] crossfade.
+    pub transition: Transition,
+}
+
+/// Everything [`plan_sections`] plans from.
+pub struct SectionPlan<'a> {
+    /// The music spans, in timeline order.
+    pub spans: &'a [Span],
+    /// Which section fills each span.
+    pub section: &'a [usize],
+    /// Each section's search hits, best first. Sections may share a pool.
+    pub pools: &'a [&'a [SearchResult]],
+    pub prefs: &'a [SectionPrefs],
+    /// Spans filled before all others, in this order (the drops' heroes,
+    /// the hook): they get the first pick of their pools. The rest follow
+    /// in timeline order.
+    pub priority: &'a [usize],
+    pub library_dir: &'a Path,
+    pub scenes: &'a HashMap<AssetId, Vec<f64>>,
+    pub focus: &'a HashMap<AssetId, f64>,
+    pub signals: &'a Signals,
+}
+
+/// The sectioned planner behind [`plan_synced`] and recipes: every span is
+/// filled from its section's pool (after [`strong_prefix`]), valued by rank
+/// plus the section's motion and face leanings, with one diversity rule
+/// across the whole reel ([`pick`]: no moment twice, repeats only under
+/// scarcity). A section whose pool runs dry takes the best unused shot of
+/// any pool. The reel stops early only when the pools together hold fewer
+/// distinct moments than there are spans.
+pub fn plan_sections(p: &SectionPlan<'_>) -> Vec<Slot> {
+    let strong: Vec<&[SearchResult]> = p.pools.iter().map(|r| strong_prefix(r)).collect();
+    let base: Vec<Vec<f64>> = strong.iter().map(|s| rank_values(s)).collect();
+    let motion: Vec<Vec<f64>> = strong.iter().map(|s| motion_norm(s, p.signals)).collect();
+    let mut distinct: Vec<MomentRef> = Vec::new();
+    for r in strong.iter().flat_map(|s| s.iter()) {
+        let m = MomentRef::of_hit(r);
+        if !distinct.contains(&m) {
+            distinct.push(m);
+        }
+    }
+    let n = p.spans.len().min(distinct.len());
+    let fill_order: Vec<usize> = p
+        .priority
         .iter()
         .copied()
-        .chain((0..n).filter(|i| !heroes.contains(i)))
-        .collect();
-    let base = rank_values(strong);
-    let motion = motion_norm(strong, signals);
-    let mut used = vec![false; strong.len()];
-    let mut chosen = Vec::with_capacity(n);
-    let mut hit_for_span = vec![0usize; n];
+        .filter(|&i| i < n)
+        .chain((0..n).filter(|i| !p.priority.contains(i)))
+        .fold(Vec::new(), |mut order, i| {
+            if !order.contains(&i) {
+                order.push(i);
+            }
+            order
+        });
+
+    let mut chosen: Vec<MomentRef> = Vec::with_capacity(n);
+    let mut hit_for_span: Vec<Option<&SearchResult>> = vec![None; n];
     for i in fill_order {
-        let value = |j: usize| {
-            let bonus = if hot[i] {
-                MOTION_WEIGHT * motion[j]
-            } else {
-                0.0
+        let k = p.section[i];
+        let prefs = p.prefs[k];
+        let value = |pool: usize, j: usize| {
+            let r = &strong[pool][j];
+            let mut v = base[pool][j];
+            v += match prefs.motion {
+                Lean::Prefer => MOTION_WEIGHT * motion[pool][j],
+                Lean::Avoid => -MOTION_WEIGHT * motion[pool][j],
+                Lean::Any => 0.0,
             };
-            base[j] + bonus
+            let has_faces = p.focus.contains_key(&r.id);
+            v += match (prefs.faces, has_faces) {
+                (Lean::Prefer, true) => FACE_WEIGHT,
+                (Lean::Avoid, true) => -FACE_WEIGHT,
+                _ => 0.0,
+            };
+            v
         };
-        let j = pick(strong, &used, &chosen, signals, value)
-            .expect("n <= strong.len(), so a hit is left for every span");
-        used[j] = true;
-        chosen.push(MomentRef::of_hit(&strong[j]));
-        hit_for_span[i] = j;
+        // The section's own pool first; then every pool, its own included.
+        let from = |pool: usize| {
+            let used: Vec<bool> = strong[pool]
+                .iter()
+                .map(|r| chosen.contains(&MomentRef::of_hit(r)))
+                .collect();
+            pick(strong[pool], &used, &chosen, p.signals, |j| value(pool, j))
+                .map(|j| &strong[pool][j])
+        };
+        let hit = from(k)
+            .or_else(|| (0..strong.len()).find_map(from))
+            .expect("n <= distinct moments, so one is left for every span");
+        chosen.push(MomentRef::of_hit(hit));
+        hit_for_span[i] = Some(hit);
     }
 
-    let mut slots = Vec::new();
+    let mut slots = Vec::with_capacity(n);
     let mut total = 0.0;
-    for (i, s) in spans.iter().enumerate().take(n) {
-        let span = s.end - total;
-        let slot = fill_span(&strong[hit_for_span[i]], span, library_dir, scenes, focus);
+    for (i, s) in p.spans.iter().enumerate().take(n) {
+        let hit = hit_for_span[i].expect("every span below n was filled");
+        let slot = fill_span(hit, s.end - total, p.library_dir, p.scenes, p.focus);
         total += slot.duration;
         slots.push(slot);
     }
-    for i in 1..slots.len() {
-        if hot[i - 1] != hot[i] {
-            slots[i].transition_in = Transition::Crossfade {
+    for (i, slot) in slots.iter_mut().enumerate().skip(1) {
+        let (a, b) = (p.section[i - 1], p.section[i]);
+        slot.transition_in = if a != b {
+            Transition::Crossfade {
                 secs: SECTION_FADE_SECS,
-            };
-        }
+            }
+        } else {
+            p.prefs[b].transition
+        };
     }
     slots
 }
@@ -1831,6 +1970,132 @@ mod tests {
         let (start, len) = clip_bounds(10.0, Some(60.0), &[9.8, 10.4]);
         assert!((start - 9.8).abs() < 1e-9);
         assert!((len - 0.6).abs() < 1e-9);
+    }
+
+    // -- plan_sections (recipes) --------------------------------------------
+
+    fn spans(n: usize, secs: f64) -> Vec<Span> {
+        (0..n)
+            .map(|i| Span {
+                start: i as f64 * secs,
+                end: (i + 1) as f64 * secs,
+                on_downbeat: false,
+            })
+            .collect()
+    }
+
+    fn prefs(faces: Lean, transition: Transition) -> SectionPrefs {
+        SectionPrefs {
+            motion: Lean::Any,
+            faces,
+            transition,
+        }
+    }
+
+    /// Each span draws from its own section's pool, joints inside a section
+    /// use its transition and joints between sections are a crossfade, and
+    /// the priority span gets the first pick of its pool.
+    #[test]
+    fn plan_sections_fills_each_span_from_its_sections_pool() {
+        let a: Vec<SearchResult> = (0..3)
+            .map(|i| hit(0.5 - i as f32 * 0.01, None, None))
+            .collect();
+        let b: Vec<SearchResult> = (0..3)
+            .map(|i| hit(0.4 - i as f32 * 0.01, None, None))
+            .collect();
+        let sp = spans(4, 2.0);
+        let section = [0, 0, 1, 1];
+        let slots = plan_sections(&SectionPlan {
+            spans: &sp,
+            section: &section,
+            pools: &[&a, &b],
+            prefs: &[
+                prefs(Lean::Any, Transition::Cut),
+                prefs(Lean::Any, Transition::Whip { secs: 0.2 }),
+            ],
+            priority: &[1],
+            library_dir: &lib(),
+            scenes: &HashMap::new(),
+            focus: &HashMap::new(),
+            signals: &Signals::default(),
+        });
+        let ids: Vec<AssetId> = slots.iter().map(|s| s.asset).collect();
+        // Span 1 picked first, so it holds pool A's best hit.
+        assert_eq!(ids, vec![a[1].id, a[0].id, b[0].id, b[1].id]);
+        assert_eq!(slots[1].transition_in, Transition::Cut);
+        assert!(matches!(
+            slots[2].transition_in,
+            Transition::Crossfade { .. }
+        ));
+        assert!(matches!(slots[3].transition_in, Transition::Whip { .. }));
+        assert!((total_secs(&slots) - 8.0).abs() < 1e-9);
+    }
+
+    /// A section leaning towards faces takes the shot with faces over a
+    /// slightly better scoring one without; one avoiding faces does the
+    /// opposite.
+    #[test]
+    fn plan_sections_leans_on_faces() {
+        let pool = vec![hit(0.50, None, None), hit(0.48, None, None)];
+        let focus = HashMap::from([(pool[1].id, 0.5)]);
+        let sp = spans(1, 2.0);
+        let pick = |faces| {
+            plan_sections(&SectionPlan {
+                spans: &sp,
+                section: &[0],
+                pools: &[&pool],
+                prefs: &[prefs(faces, Transition::Cut)],
+                priority: &[],
+                library_dir: &lib(),
+                scenes: &HashMap::new(),
+                focus: &focus,
+                signals: &Signals::default(),
+            })[0]
+                .asset
+        };
+        assert_eq!(pick(Lean::Prefer), pool[1].id);
+        assert_eq!(pick(Lean::Any), pool[0].id);
+        assert_eq!(pick(Lean::Avoid), pool[0].id);
+    }
+
+    /// A section whose pool runs dry borrows the best unused shot of any
+    /// pool; nothing is used twice, and the reel only stops early when the
+    /// pools together run out.
+    #[test]
+    fn plan_sections_borrows_when_a_pool_runs_dry_and_never_repeats() {
+        let a = vec![hit(0.5, None, None), hit(0.45, None, None)];
+        let shared = a[0].clone();
+        let b = vec![shared];
+        let sp = spans(4, 2.0);
+        let slots = plan_sections(&SectionPlan {
+            spans: &sp,
+            section: &[1, 1, 1, 1],
+            pools: &[&a, &b],
+            prefs: &[prefs(Lean::Any, Transition::Cut); 2],
+            priority: &[],
+            library_dir: &lib(),
+            scenes: &HashMap::new(),
+            focus: &HashMap::new(),
+            signals: &Signals::default(),
+        });
+        // Two distinct moments across both pools: two slots.
+        let ids: Vec<AssetId> = slots.iter().map(|s| s.asset).collect();
+        assert_eq!(ids, vec![a[0].id, a[1].id]);
+    }
+
+    #[test]
+    fn fixed_spans_cover_the_reel_without_a_sliver() {
+        let bounds = |total| {
+            fixed_spans(total, 3.0)
+                .iter()
+                .map(|s| (s.start, s.end))
+                .collect::<Vec<_>>()
+        };
+        // A 0.5 s remainder joins the last shot; a 1 s one is its own.
+        assert_eq!(bounds(9.5), vec![(0.0, 3.0), (3.0, 6.0), (6.0, 9.5)]);
+        assert_eq!(bounds(10.0).last(), Some(&(9.0, 10.0)));
+        assert_eq!(fixed_spans(2.0, 3.0).len(), 1);
+        assert!(fixed_spans(0.0, 3.0).is_empty());
     }
 
     fn grid_120bpm(secs: f64) -> BeatGrid {
