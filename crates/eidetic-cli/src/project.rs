@@ -795,11 +795,7 @@ pub async fn plan_projects(spec: &ReelSpec, config: &Config) -> Result<Vec<ReelP
         let library_dir = config.paths.library_dir.clone();
         let floor = spec.min_sharpness;
         tokio::task::spawn_blocking(move || {
-            let gated: Vec<_> = results
-                .iter()
-                .filter(|r| reel::sharp_enough(r, &library_dir, floor))
-                .cloned()
-                .collect();
+            let gated = reel::sharp_hits(&results, &library_dir, floor);
             if gated.is_empty() && !results.is_empty() {
                 eprintln!("sharpness gate would drop every candidate; keeping them all");
                 results
