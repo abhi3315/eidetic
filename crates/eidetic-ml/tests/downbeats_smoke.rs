@@ -4,8 +4,12 @@
 //! from `EIDETIC_BEAT_THIS_MODELS` (a directory holding
 //! `mel_spectrogram.onnx` + `beat_this_small.onnx`), falling back to the
 //! repo-local `tmp/beat-this-support/`. With neither present it skips and
-//! says so. The files are digest-checked by the same `load` production
-//! uses, so a wrong file fails here instead of passing vacuously.
+//! says so — unless `EIDETIC_REQUIRE_BEAT_THIS=1` (CI's downbeats job), which
+//! instead fetches the pinned files through the production download path
+//! (`Fetch::Download`: the same URLs and SHA-256 checks) and fails if that
+//! cannot be done, so the job can never pass on a skip. The files are
+//! digest-checked by the same `load` production uses, so a wrong file fails
+//! here instead of passing vacuously.
 #![cfg(feature = "downbeats")]
 
 use eidetic_ml::downbeats::{self, BeatThisTracker, Fetch, SAMPLE_RATE};
@@ -53,22 +57,30 @@ fn synthetic_track() -> Vec<f32> {
 
 #[test]
 fn beat_this_infers_beats_and_downbeats_from_synthetic_audio() {
-    let Some(src) = supplied_models() else {
-        eprintln!(
-            "SKIPPED: no Beat This model files (set EIDETIC_BEAT_THIS_MODELS or provide \
-             tmp/beat-this-support/); this test never downloads"
-        );
-        return;
-    };
+    let required = std::env::var_os("EIDETIC_REQUIRE_BEAT_THIS").is_some_and(|v| v == "1");
     let models = tempfile::tempdir().unwrap();
-    let cache = downbeats::cache_dir(models.path());
-    std::fs::create_dir_all(&cache).unwrap();
-    for name in ["mel_spectrogram.onnx", "beat_this_small.onnx"] {
-        std::fs::copy(src.join(name), cache.join(name)).unwrap();
-    }
+    let fetch = match supplied_models() {
+        Some(src) => {
+            let cache = downbeats::cache_dir(models.path());
+            std::fs::create_dir_all(&cache).unwrap();
+            for name in ["mel_spectrogram.onnx", "beat_this_small.onnx"] {
+                std::fs::copy(src.join(name), cache.join(name)).unwrap();
+            }
+            Fetch::CachedOnly
+        }
+        None if required => Fetch::Download,
+        None => {
+            eprintln!(
+                "SKIPPED: no Beat This model files (set EIDETIC_BEAT_THIS_MODELS or provide \
+                 tmp/beat-this-support/); set EIDETIC_REQUIRE_BEAT_THIS=1 to fetch the \
+                 pinned files instead of skipping"
+            );
+            return;
+        }
+    };
 
-    let mut tracker =
-        BeatThisTracker::load(models.path(), Fetch::CachedOnly).expect("supplied models verify");
+    let mut tracker = BeatThisTracker::load(models.path(), fetch)
+        .expect("the pinned Beat This models load and verify");
     let out = tracker.analyze(&synthetic_track()).expect("inference runs");
     eprintln!("beats ({}): {:?}", out.beats.len(), out.beats);
     eprintln!("downbeats ({}): {:?}", out.downbeats.len(), out.downbeats);
