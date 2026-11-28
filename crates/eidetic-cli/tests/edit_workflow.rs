@@ -2663,3 +2663,111 @@ fn validate_recipe_and_create_reel_take_recipes_over_mcp() {
     assert!(!dir.join("trip.eidetic.json").exists());
     assert_no_model_touched(dir);
 }
+
+/// Mean volume (dB) of `secs` of a file's audio from `from`, by ffmpeg's
+/// volumedetect.
+fn mean_volume(path: &Path, from: f64, secs: f64) -> f64 {
+    let out = std::process::Command::new(eidetic_ingest::video::ffmpeg().unwrap())
+        .args([
+            "-v",
+            "info",
+            "-ss",
+            &from.to_string(),
+            "-t",
+            &secs.to_string(),
+            "-i",
+        ])
+        .arg(path)
+        .args(["-af", "volumedetect", "-f", "null", "-"])
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    let line = log
+        .lines()
+        .find(|l| l.contains("mean_volume:"))
+        .unwrap_or_else(|| panic!("no volumedetect output: {log}"));
+    line.split("mean_volume:")
+        .nth(1)
+        .unwrap()
+        .trim()
+        .trim_end_matches(" dB")
+        .parse()
+        .unwrap()
+}
+
+/// A project whose music starts mid-track renders that part of the track:
+/// a track silent for its first 3 s and loud after, started at 3 s, is
+/// loud from the reel's first moment; started at the top it is silent.
+#[test]
+fn a_reel_whose_music_starts_mid_track_renders_from_there() {
+    if eidetic_ingest::video::ffmpeg().is_none() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let home = scratch();
+    let dir = home.path();
+    let arg = |p: &Path| p.to_str().unwrap().to_string();
+    let still = dir.join("still.png");
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=blue:s=64x36",
+        "-frames:v",
+        "1",
+        &arg(&still),
+    ]);
+    let track = dir.join("track.wav");
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=r=44100:cl=mono:d=3",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=44100:duration=5",
+        "-filter_complex",
+        "[0][1]concat=n=2:v=0:a=1",
+        &arg(&track),
+    ]);
+    let project = write_project(dir, (64, 36), "cover", &[photo(&still, 2.0)]);
+    let mut v = saved(&project);
+    v["audio"] = json!(track);
+    let mut mcp = Mcp::start(dir);
+    let output = dir.join("reel.mp4");
+    let mut render_at = |mcp: &mut Mcp, start: f64| {
+        v["audio_start"] = json!(start);
+        std::fs::write(&project, serde_json::to_vec(&v).unwrap()).unwrap();
+        mcp.call("render", json!({"project": arg(&project)}))
+            .unwrap();
+        mean_volume(&output, 0.2, 1.0)
+    };
+    let mid = render_at(&mut mcp, 3.0);
+    assert!(
+        mid > -30.0,
+        "started at 3 s the reel opens on the tone: {mid} dB"
+    );
+    let top = render_at(&mut mcp, 0.0);
+    assert!(
+        top < -60.0,
+        "started at the top it opens on silence: {top} dB"
+    );
+    // A negative start is refused when the project loads; a start past
+    // the track's end (ffmpeg would write a reel with no audio at all and
+    // succeed) is refused when it renders. Neither replaces the reel.
+    let before = std::fs::read(&output).unwrap();
+    v["audio_start"] = json!(-1.0);
+    std::fs::write(&project, serde_json::to_vec(&v).unwrap()).unwrap();
+    let err = mcp
+        .call("render", json!({"project": arg(&project)}))
+        .unwrap_err();
+    assert!(err.contains("music starts at"), "{err}");
+    v["audio_start"] = json!(9.0);
+    std::fs::write(&project, serde_json::to_vec(&v).unwrap()).unwrap();
+    let err = mcp
+        .call("render", json!({"project": arg(&project)}))
+        .unwrap_err();
+    assert!(err.contains("which is only 8.0s long"), "{err}");
+    assert_eq!(std::fs::read(&output).unwrap(), before);
+}

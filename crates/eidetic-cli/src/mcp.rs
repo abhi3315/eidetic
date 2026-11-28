@@ -161,6 +161,11 @@ struct CreateReelParams {
     /// Music track to cut to: beats are detected and cuts land on them.
     /// A speech track (voiceover) drives shots from the narration instead.
     audio: Option<String>,
+    /// Seconds into the track where the reel's music starts. Default:
+    /// automatic — the bar line that puts the track's first long
+    /// high-energy section about a third of the way into the reel (0 when
+    /// it has none). Pass 0 to start at the top.
+    audio_start: Option<f64>,
     /// Vertical 1080x1920 (Instagram/Shorts). Default false = 1920x1080.
     portrait: Option<bool>,
     /// Framing: auto (faces followed with a cover-crop, scenic shots over
@@ -355,7 +360,7 @@ impl EideticMcp {
     }
 
     #[tool(
-        description = "Analyse a music file: BPM, beat grid, bar starts, and high-energy sections (choruses/drops — where the hero shots belong). provenance.downbeats says whether bars were inferred by the Beat This model or are the Ellis tracker's every-4th-beat guess; fallback explains why a requested model was not used. No stable tempo means the track is speech or ambience."
+        description = "Analyse a music file: BPM, beat grid, bar starts, and high-energy sections (choruses/drops — where the hero shots belong). provenance.downbeats says whether bars were inferred by the Beat This model or are the Ellis tracker's every-4th-beat guess; fallback explains why a requested model was not used. No stable tempo means the track is speech or ambience. Times are TRACK time; a reel whose music starts mid-track (audio_start in its cut list) is on reel time = track time - audio_start."
     )]
     async fn beats(
         &self,
@@ -820,6 +825,10 @@ impl EideticMcp {
             (None, Some(prompt)) => prompt,
             (None, None) => anyhow::bail!("pass a prompt (what the reel is about) or a recipe"),
         };
+        anyhow::ensure!(
+            p.audio_start.is_none() || p.audio.is_some(),
+            "audio_start says where the music starts; pass audio with it"
+        );
         if let Some(r) = &recipe {
             // Missing or unknown parameters fail before any model loads.
             crate::recipe::plan(&r.recipe, &r.params)?;
@@ -827,6 +836,7 @@ impl EideticMcp {
         let spec = ReelSpec {
             prompt,
             recipe,
+            audio_start: p.audio_start,
             duration: p.duration.unwrap_or(30.0).clamp(3.0, 600.0),
             output,
             width: w,
@@ -929,6 +939,7 @@ fn cut_list_json(proj: &ReelProject, project_path: &Path) -> Value {
         "size": format!("{}x{}", proj.width, proj.height),
         "seconds": round2(proj.total_secs()),
         "audio": proj.audio,
+        "audio_start": round2(proj.audio_start),
         "bpm": proj.grid.as_ref().map(|g| round2(g.bpm)),
         "beat_grid": proj.grid.as_ref().map(grid_provenance),
         "signals": SIGNALS_NOTE,

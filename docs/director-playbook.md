@@ -14,7 +14,14 @@ not invented.
 1. **Scout before you cut.** `library_stats` for scale, `search_library`
    with 2–3 phrasings of the user's idea, `list_persons` if people are
    named. With music: `beats` on the track first — BPM, duration, and the
-   high-energy sections decide everything else. Check
+   high-energy sections decide everything else. `create_reel` starts the
+   music where its first long drop lands about a third of the way in
+   (`audio_start` in the cut list; pass `audio_start: 0` for the top, or
+   your own seconds when the user wants a particular part of the song).
+   **Two clocks:** `beats` reports *track* time, the cut list and the
+   project's grid *reel* time; reel time = track time − `audio_start`, so a
+   drop `beats` puts at 26 s sits at 9.3 s in a reel whose music starts at
+   16.7 s. Check
    `provenance.downbeats`: `inferred` means the bar lines came from the
    Beat This model and the planner cuts on them; `heuristic-every-4th-beat`
    means they are a guess, so don't tell the user a cut is "on the one".
