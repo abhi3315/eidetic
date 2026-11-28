@@ -1100,8 +1100,7 @@ pub async fn plan_projects(spec: &ReelSpec, config: &Config) -> Result<Vec<ReelP
         for (v, output) in (1..).zip(spec.outputs()) {
             let mut pool = strong.clone();
             if !pool.is_empty() {
-                let k =
-                    reel::variation_offset(pool.len(), (v - 1) as usize, spec.variations as usize);
+                let k = reel::variation_offset(pool.len(), v - 1, spec.variations as usize);
                 pool.rotate_left(k);
             }
             let mut slots = match &grid {
