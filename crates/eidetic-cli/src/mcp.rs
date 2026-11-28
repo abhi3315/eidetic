@@ -412,7 +412,7 @@ impl EideticMcp {
         description = "Mutate a reel project: swap a slot for a fresh search, drop, pin/unpin, retime, set transitions (cut/crossfade/dip/slide/whip, e.g. \"crossfade:0.8\"), rotate, reorder. \
             Index basis: every slot number in one call — reorder included — is the 1-based \"n\" from the cut list BEFORE the call; a drop does not renumber later ops. \
             Ops apply in a fixed order regardless of how they are listed: pin/unpin, retime, transition, swap, rotate, drop, reorder. \
-            rotate turns a slot's picture clockwise by degrees (90, 180, 270, or -90 counter-clockwise; 0 undoes): use it when a clip's content lies on its side although its metadata is upright (sky at the left or right edge on a preview sheet) instead of swapping the shot away; it applies after swaps, so it turns the shot a swap in the same call brings in. \
+            rotate turns a slot's picture clockwise by degrees (90, 180, 270, or -90 counter-clockwise; 0 undoes): use it when a clip's content lies on its side although its metadata is upright (sky at the left or right edge on a preview sheet) instead of swapping the shot away; it applies after swaps, so it turns the shot a swap in the same call brings in, and a swap in a later call resets the turn with the footage. \
             A reorder lists every slot not dropped in this call exactly once (4 slots, drop 2 → order [4,1,3]). \
             Pinned slots refuse swap and drop; pinning in the same call already protects, unpinning in the same call already releases. \
             A transition belongs to its shot and moves with it on reorder; the shot that ends up first has no joint, so its transition is ignored. \
@@ -841,7 +841,7 @@ fn cut_list_json(proj: &ReelProject, project_path: &Path) -> Value {
                 o.insert("height".into(), json!(g.height));
                 o.insert("rotation_cw".into(), json!(g.rotation_cw));
                 o.insert("rotation_applied".into(), json!(g.rotation_applied));
-                if g.may_render_sideways() {
+                if g.may_render_sideways() && s.rotate == 0 {
                     o.insert("may_render_sideways".into(), json!(true));
                 }
             }

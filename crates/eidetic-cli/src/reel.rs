@@ -535,7 +535,8 @@ impl Slot {
                     None => "no rotation metadata".to_string(),
                 };
                 s.push_str(&format!(" [{}x{}, {rotation}]", g.width, g.height));
-                if g.may_render_sideways() {
+                // A turned slot was fixed by hand; the warning is answered.
+                if g.may_render_sideways() && self.rotate == 0 {
                     s.push_str(" [rotation not applied by the render: may come out sideways]");
                 }
             }
@@ -1497,11 +1498,12 @@ pub fn photo_source(r: &SearchResult, library_dir: &Path) -> PathBuf {
 pub(crate) fn still_filter(slot: &Slot, w: u32, h: u32, fit: Fit) -> String {
     // The face focus is a fraction of the source's width: a half turn
     // mirrors it, a quarter turn moves it onto the other axis, where the
-    // horizontal crop window cannot follow it.
+    // horizontal crop window cannot follow it — so it centres, still
+    // framed as a face shot (Auto covers faces, blur-fills scenery).
     let focus = match slot.rotate {
         0 => slot.focus_x,
         180 => slot.focus_x.map(|fx| 1.0 - fx),
-        _ => None,
+        _ => slot.focus_x.map(|_| 0.5),
     };
     let framed = match slot.kind {
         SlotKind::Video => match focus {
@@ -2235,11 +2237,27 @@ mod tests {
         s.rotate = 90;
         let turned = still_filter(&s, 1080, 1920, Fit::Cover);
         assert!(turned.starts_with("transpose=clock,"), "{turned}");
-        let unfocused = Slot {
-            focus_x: None,
+        let centred = Slot {
+            rotate: 0,
+            focus_x: Some(0.5),
             ..s.clone()
         };
-        assert_eq!(turned, still_filter(&unfocused, 1080, 1920, Fit::Cover));
+        assert_eq!(
+            turned,
+            format!(
+                "transpose=clock,{}",
+                still_filter(&centred, 1080, 1920, Fit::Cover)
+            ),
+            "a quarter turn centres the face crop instead of steering it"
+        );
+        // Auto still frames a face shot as one (cover), not as scenery.
+        assert_eq!(
+            still_filter(&s, 1080, 1920, Fit::Auto),
+            format!(
+                "transpose=clock,{}",
+                still_filter(&centred, 1080, 1920, Fit::Auto)
+            )
+        );
 
         s.rotate = 270;
         assert!(still_filter(&s, 1080, 1920, Fit::Cover).starts_with("transpose=cclock,"));
@@ -2260,6 +2278,26 @@ mod tests {
         );
         assert!(
             s.describe().contains("[turned 180° clockwise]"),
+            "{}",
+            s.describe()
+        );
+    }
+
+    /// Turning a slot answers the metadata warning: the cut list stops
+    /// telling an agent to fix what it already fixed.
+    #[test]
+    fn a_turned_slot_no_longer_warns_it_may_render_sideways() {
+        let mut s = video_at(AssetId::new(), 0.0);
+        s.geometry = Some(Geometry {
+            width: 4000,
+            height: 3000,
+            rotation_cw: Some(90),
+            rotation_applied: false,
+        });
+        assert!(s.describe().contains("may come out sideways"));
+        s.rotate = 90;
+        assert!(
+            !s.describe().contains("may come out sideways"),
             "{}",
             s.describe()
         );

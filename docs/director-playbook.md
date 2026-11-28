@@ -40,7 +40,8 @@ not invented.
      (sky on the left or right edge). Metadata cannot show this; a
      preview sheet or the human can. Fix it with `rotate` (`degrees` 90
      clockwise, -90 counter-clockwise) rather than swapping a good shot
-     away; rotate after a swap in the same batch turns the new shot.
+     away; rotate after a swap in the same batch turns the new shot, and
+     a later swap of that slot resets the turn with the footage.
    - A transition belongs to its shot and moves with it on reorder. To
      put a joint into a position the reorder *creates*, use two calls:
      `reorder [3, 1, 2]`, then `transition` slot 2 against the cut list
