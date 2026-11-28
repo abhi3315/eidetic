@@ -1,0 +1,29 @@
+{
+  "recipe": 1,
+  "name": "Trip montage",
+  "description": "A travel reel: open wide on the landscape, wander through the place on the calm parts, cut to the action on the drops, close on the people you went with.",
+  "transition": "cut",
+  "sections": [
+    {
+      "role": "opening",
+      "queries": ["a wide scenic landscape vista", "a view over a valley from a high viewpoint", "arriving somewhere new on a journey"],
+      "faces": "avoid"
+    },
+    {
+      "role": "calm",
+      "queries": ["exploring a scenic place", "a river flowing between mountains", "walking along a trail with a view", "an old town street"],
+      "transition": "crossfade:0.3"
+    },
+    {
+      "role": "drop",
+      "queries": ["an exciting outdoor adventure", "people jumping into water", "riding along a winding road", "friends cheering"],
+      "kind": "video",
+      "motion": "prefer"
+    },
+    {
+      "role": "closing",
+      "queries": ["friends smiling together for a group photo", "a sunset over the hills", "a happy selfie"],
+      "faces": "prefer"
+    }
+  ]
+}

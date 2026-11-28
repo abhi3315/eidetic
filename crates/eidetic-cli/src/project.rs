@@ -107,6 +107,18 @@ pub struct ReelProject {
     /// Where the last render was written.
     pub output: PathBuf,
     pub slots: Vec<Slot>,
+    /// The recipe the cut was planned from, with the parameters it was
+    /// given: provenance, never re-read to render (the slots are the cut).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<RecipeUse>,
+}
+
+/// A recipe and the parameter values a plan filled it with.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecipeUse {
+    pub recipe: crate::recipe::Recipe,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub params: std::collections::BTreeMap<String, String>,
 }
 
 impl ReelProject {
@@ -301,6 +313,7 @@ impl ReelProject {
             grid,
             output: absolute(output),
             slots,
+            recipe: None,
         }
     }
 
@@ -746,7 +759,10 @@ use eidetic_db::{AssetsRepo, SearchResult};
 
 /// Everything `eidetic reel` (or an agent) specifies about a reel.
 pub struct ReelSpec {
+    /// The search prompt; a recipe's name when `recipe` is set.
     pub prompt: String,
+    /// Plan from a recipe's sections instead of the one prompt.
+    pub recipe: Option<RecipeUse>,
     pub duration: f64,
     pub output: PathBuf,
     pub width: u32,
@@ -770,11 +786,72 @@ impl ReelSpec {
     }
 }
 
+/// A music (or narration) track decoded and beat-tracked: its beat grid
+/// (None = no stable tempo), the reel length it allows (the wanted duration,
+/// capped at the track's), and the samples, shared for transcription.
+struct TrackAnalysis {
+    grid: Option<eidetic_ingest::beats::BeatGrid>,
+    total: f64,
+    pcm: std::sync::Arc<Vec<f32>>,
+}
+
+async fn analyze_track(track: &Path, duration: f64, config: &Config) -> Result<TrackAnalysis> {
+    anyhow::ensure!(track.exists(), "audio file not found: {}", track.display());
+    let track_clone = track.to_path_buf();
+    let pcm =
+        tokio::task::spawn_blocking(move || eidetic_ingest::video::extract_audio_pcm(&track_clone))
+            .await
+            .context("audio thread panicked")?
+            .context("failed to decode the audio track")?
+            .ok_or_else(|| anyhow::anyhow!("ffmpeg is required for audio-driven reels"))?;
+    let audio_len = pcm.len() as f64 / eidetic_ingest::beats::SAMPLE_RATE;
+    // Beat tracking and transcription read the same samples; share them.
+    let pcm = std::sync::Arc::new(pcm);
+    let pcm_for_beats = std::sync::Arc::clone(&pcm);
+    let (track_for_beats, models_dir) = (track.to_path_buf(), config.paths.models_cache.clone());
+    let grid = tokio::task::spawn_blocking(move || {
+        detect_beats(
+            TrackerChoice::from_env()?,
+            &track_for_beats,
+            &pcm_for_beats,
+            &models_dir,
+        )
+    })
+    .await
+    .context("beat thread panicked")??;
+    if let Some(g) = &grid {
+        eprintln!(
+            "Beat grid: {:.1} BPM, {} beats, {} {} bar(s), {} high-energy section(s)",
+            g.bpm,
+            g.beats.len(),
+            g.downbeats.len(),
+            if g.downbeats_inferred() {
+                "inferred"
+            } else {
+                "heuristic"
+            },
+            g.high_energy.len()
+        );
+    }
+    Ok(TrackAnalysis {
+        grid,
+        total: duration.min(audio_len),
+        pcm,
+    })
+}
+
 /// Plan project(s) for a spec — search, gate, beat/voiceover analysis, shot
 /// assignment — without rendering anything. One project normally; several
 /// with variations (rotated shot pools, cycled joint styles), named
 /// `<output>.vN.mp4`.
 pub async fn plan_projects(spec: &ReelSpec, config: &Config) -> Result<Vec<ReelProject>> {
+    if let Some(recipe) = &spec.recipe {
+        anyhow::ensure!(
+            spec.variations <= 1,
+            "variations are not planned from recipes yet; plan once and edit the cut"
+        );
+        return Ok(vec![plan_recipe(spec, recipe, config).await?]);
+    }
     let models_dir = config.paths.models_cache.clone();
     let prompt = spec.prompt.clone();
     let (model_id, query_emb) =
@@ -834,44 +911,13 @@ pub async fn plan_projects(spec: &ReelSpec, config: &Config) -> Result<Vec<ReelP
     let mut voiceover_segments: Option<Vec<(f64, f64, String)>> = None;
     let mut total = spec.duration;
     if let Some(track) = &spec.audio {
-        anyhow::ensure!(track.exists(), "audio file not found: {}", track.display());
-        let track_clone = track.clone();
-        let pcm = tokio::task::spawn_blocking(move || {
-            eidetic_ingest::video::extract_audio_pcm(&track_clone)
-        })
-        .await
-        .context("audio thread panicked")?
-        .context("failed to decode the audio track")?
-        .ok_or_else(|| anyhow::anyhow!("ffmpeg is required for audio-driven reels"))?;
-        let audio_len = pcm.len() as f64 / eidetic_ingest::beats::SAMPLE_RATE;
-        total = spec.duration.min(audio_len);
-        // Beat tracking and transcription read the same samples; share them.
-        let pcm = std::sync::Arc::new(pcm);
-        let pcm_for_beats = std::sync::Arc::clone(&pcm);
-        let (track_for_beats, models_dir) = (track.clone(), config.paths.models_cache.clone());
-        grid = tokio::task::spawn_blocking(move || {
-            detect_beats(
-                TrackerChoice::from_env()?,
-                &track_for_beats,
-                &pcm_for_beats,
-                &models_dir,
-            )
-        })
-        .await
-        .context("beat thread panicked")??;
+        let analysis = analyze_track(track, spec.duration, config).await?;
+        total = analysis.total;
+        grid = analysis.grid;
+        #[allow(unused_variables)]
+        let pcm = analysis.pcm;
         match &grid {
-            Some(g) => eprintln!(
-                "Beat grid: {:.1} BPM, {} beats, {} {} bar(s), {} high-energy section(s)",
-                g.bpm,
-                g.beats.len(),
-                g.downbeats.len(),
-                if g.downbeats_inferred() {
-                    "inferred"
-                } else {
-                    "heuristic"
-                },
-                g.high_energy.len()
-            ),
+            Some(_) => {}
             None => {
                 // Not music — maybe narration. With a speech build, Whisper
                 // decides: spoken words drive the shot list (voiceover
@@ -1061,6 +1107,208 @@ pub async fn plan_projects(spec: &ReelSpec, config: &Config) -> Result<Vec<ReelP
         &spec.output,
         slots,
     )])
+}
+
+/// Plan one project from a recipe (see [`crate::recipe`]): the reel's spans
+/// (beats with music, fixed-length cuts without) are divided among the
+/// recipe's sections, each section searches its own queries into its own
+/// pool, and [`reel::plan_sections`] fills the spans — the drops' heroes,
+/// then the opening and closing shots, then the rest — with one diversity
+/// rule across the whole reel. A narration track (no stable tempo) gets the
+/// fixed-length cut: recipes are planned against music or silence.
+async fn plan_recipe(spec: &ReelSpec, use_: &RecipeUse, config: &Config) -> Result<ReelProject> {
+    use crate::recipe::Kind;
+    let sections = crate::recipe::plan(&use_.recipe, &use_.params)?;
+
+    let (grid, total) = match &spec.audio {
+        Some(track) => {
+            let a = analyze_track(track, spec.duration, config).await?;
+            if a.grid.is_none() {
+                eprintln!(
+                    "No stable tempo in {}; the recipe is cut in fixed-length shots.",
+                    track.display()
+                );
+            }
+            (a.grid, a.total)
+        }
+        None => (None, spec.duration),
+    };
+    let spans = match &grid {
+        Some(g) => reel::beat_spans(g, total),
+        None => reel::fixed_spans(total, reel::UNSYNCED_SHOT_SECS),
+    };
+    anyhow::ensure!(
+        !spans.is_empty(),
+        "a {total:.1}s reel has no room for a shot"
+    );
+    let hot = match &grid {
+        Some(g) => reel::hot_spans(&spans, g),
+        None => vec![false; spans.len()],
+    };
+    let starts: Vec<f64> = spans.iter().map(|s| s.start).collect();
+    let section_of = crate::recipe::assign(&sections, &starts, &hot, total);
+
+    // Every query of every section that fills a span, embedded in one load.
+    let wanted: Vec<usize> = (0..sections.len())
+        .filter(|k| section_of.contains(k))
+        .collect();
+    let queries: Vec<String> = wanted
+        .iter()
+        .flat_map(|&k| sections[k].queries.iter().cloned())
+        .collect();
+    let models_dir = config.paths.models_cache.clone();
+    let to_embed = queries.clone();
+    let (model_id, embeddings) = tokio::task::spawn_blocking(
+        move || -> eidetic_ml::Result<(&'static str, Vec<Vec<f32>>)> {
+            let mut e = eidetic_ml::SiglipEmbedder::load(&models_dir)?;
+            let v = to_embed
+                .iter()
+                .map(|q| e.embed_text(q))
+                .collect::<eidetic_ml::Result<_>>()?;
+            Ok((e.model_id(), v))
+        },
+    )
+    .await
+    .context("embedder thread panicked")?
+    .context("failed to embed the recipe's queries")?;
+    let repo = AssetsRepo::new(
+        eidetic_db::connect(config)
+            .await
+            .context("failed to connect to database")?,
+    );
+
+    // One pool per section: its queries' hits merged (an asset found by
+    // several keeps its best score and moment), best first, sharp ones only
+    // unless that would leave the section nothing.
+    let mut pools: Vec<Vec<SearchResult>> = vec![Vec::new(); sections.len()];
+    let mut next = embeddings.iter();
+    for &k in &wanted {
+        let s = &sections[k];
+        let secs: f64 = spans
+            .iter()
+            .zip(&section_of)
+            .filter(|(_, sk)| **sk == k)
+            .map(|(sp, _)| sp.end - sp.start)
+            .sum();
+        let per_query = reel::candidate_pool(secs).div_ceil(s.queries.len() as u32) + 5;
+        let filters = eidetic_db::SearchFilters {
+            person: s.person.clone(),
+            kind: match s.kind {
+                Kind::Any => None,
+                Kind::Photo => Some("image".into()),
+                Kind::Video => Some("video".into()),
+            },
+            ..Default::default()
+        };
+        let mut merged: Vec<SearchResult> = Vec::new();
+        for q in &s.queries {
+            let emb = next.next().expect("one embedding per query");
+            for hit in repo
+                .search(q, emb, model_id, per_query, &filters)
+                .await
+                .with_context(|| format!("search failed for {q:?}"))?
+            {
+                match merged.iter_mut().find(|m| m.id == hit.id) {
+                    Some(m) if m.score >= hit.score => {}
+                    Some(m) => *m = hit,
+                    None => merged.push(hit),
+                }
+            }
+        }
+        merged.sort_by(|a, b| b.score.total_cmp(&a.score));
+        if spec.min_sharpness > 0.0 && !merged.is_empty() {
+            let (lib, floor) = (config.paths.library_dir.clone(), spec.min_sharpness);
+            let all = merged.clone();
+            let sharp = tokio::task::spawn_blocking(move || reel::sharp_hits(&all, &lib, floor))
+                .await
+                .context("sharpness thread panicked")?;
+            if !sharp.is_empty() {
+                merged = sharp;
+            }
+        }
+        if merged.is_empty() {
+            eprintln!(
+                "Recipe section {:?} found nothing for {:?}; other sections' shots fill it.",
+                s.role, s.queries
+            );
+        }
+        pools[k] = merged;
+    }
+
+    let union: Vec<SearchResult> = pools.iter().flatten().cloned().collect();
+    anyhow::ensure!(
+        !union.is_empty(),
+        "nothing in the library matches the recipe {:?}",
+        use_.recipe.name
+    );
+    let scenes = fetch_scenes(&repo, &union).await?;
+    let signals = load_signals(&repo, model_id, &result_keys(&union)).await?;
+    let focus = framing_focus(config, &repo, &union).await?;
+
+    // First picks: each drop's hero, then the hook, then the last shot.
+    let mut priority = match &grid {
+        Some(g) => reel::hero_spans(&spans, &hot, g),
+        None => Vec::new(),
+    };
+    priority.extend([0, spans.len() - 1]);
+    let prefs: Vec<reel::SectionPrefs> = sections
+        .iter()
+        .map(|s| reel::SectionPrefs {
+            motion: s.motion,
+            faces: s.faces,
+            transition: s.transition,
+        })
+        .collect();
+    let pool_refs: Vec<&[SearchResult]> = pools.iter().map(Vec::as_slice).collect();
+    let mut slots = reel::plan_sections(&reel::SectionPlan {
+        spans: &spans,
+        section: &section_of,
+        pools: &pool_refs,
+        prefs: &prefs,
+        priority: &priority,
+        library_dir: &config.paths.library_dir,
+        scenes: &scenes,
+        focus: &focus,
+        signals: &signals,
+    });
+    finish_slots(&repo, model_id, &mut slots, &union).await?;
+    anyhow::ensure!(
+        !slots.is_empty(),
+        "nothing in the library matches the recipe {:?} confidently enough for a reel",
+        use_.recipe.name
+    );
+    if slots.len() < spans.len() {
+        eprintln!(
+            "The library had {} distinct shot(s) for {} span(s); the reel runs {:.1}s.",
+            slots.len(),
+            spans.len(),
+            reel::total_secs(&slots)
+        );
+    }
+    let mut t = 0.0;
+    let mut summary: Vec<String> = Vec::new();
+    for (i, slot) in slots.iter().enumerate() {
+        let role = sections[section_of[i]].role;
+        let label = format!("{role:?}").to_lowercase();
+        match summary.last_mut() {
+            Some(last) if last.starts_with(&label) => {}
+            _ => summary.push(format!("{label} from {t:.1}s")),
+        }
+        t += slot.duration;
+    }
+    eprintln!("Recipe {:?}: {}", use_.recipe.name, summary.join(", "));
+
+    let mut project = ReelProject::new(
+        spec.prompt.clone(),
+        (spec.width, spec.height),
+        spec.frame.clone(),
+        spec.audio.clone(),
+        grid,
+        &spec.output,
+        slots,
+    );
+    project.recipe = Some(use_.clone());
+    Ok(project)
 }
 
 /// Re-checks a render's destination; an error stops the render from

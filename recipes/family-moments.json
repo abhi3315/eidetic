@@ -1,0 +1,29 @@
+{
+  "recipe": 1,
+  "name": "Family moments",
+  "description": "A family reel: everyone together at the start, everyday moments while it is calm, kids running and play on the drops, a hug or a group picture to finish.",
+  "transition": "cut",
+  "sections": [
+    {
+      "role": "opening",
+      "queries": ["a family together", "a family photo outdoors"],
+      "faces": "prefer"
+    },
+    {
+      "role": "calm",
+      "queries": ["a family meal together", "grandparents with children", "a child smiling"],
+      "faces": "prefer",
+      "transition": "crossfade:0.3"
+    },
+    {
+      "role": "drop",
+      "queries": ["children running and laughing", "kids playing", "a child on a swing"],
+      "motion": "prefer"
+    },
+    {
+      "role": "closing",
+      "queries": ["a family hug", "everyone together smiling at the camera"],
+      "faces": "prefer"
+    }
+  ]
+}

@@ -146,8 +146,15 @@ struct BeatsParams {
 
 #[derive(Deserialize, JsonSchema)]
 struct CreateReelParams {
-    /// What the reel is about, e.g. "our trip to the mountains".
-    prompt: String,
+    /// What the reel is about, e.g. "our trip to the mountains". Leave it out
+    /// when planning from a recipe.
+    prompt: Option<String>,
+    /// Plan from a reel recipe instead of one prompt: the recipe object
+    /// itself, or the path of a recipe JSON file (e.g.
+    /// "recipes/trip-montage.json"). Check one with validate_recipe first.
+    recipe: Option<Value>,
+    /// Values for the recipe's parameters, e.g. {"place": "Rishikesh"}.
+    params: Option<std::collections::BTreeMap<String, String>>,
     /// Target length in seconds (default 30; with audio, capped at the
     /// track length).
     duration: Option<f64>,
@@ -165,6 +172,14 @@ struct CreateReelParams {
     /// Output path for the future render (default reel-<timestamp>.mp4 in
     /// the working directory). The project file sits next to it.
     output: Option<String>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+struct ValidateRecipeParams {
+    /// The recipe object itself, or the path of a recipe JSON file.
+    recipe: Value,
+    /// Parameter values to fill the queries in with, as create_reel would.
+    params: Option<std::collections::BTreeMap<String, String>>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -398,7 +413,59 @@ impl EideticMcp {
     }
 
     #[tool(
-        description = "Plan a reel from a prompt: search, quality-gate, beat-sync (with audio), assign shots (high-energy spans prefer measured motion; near-duplicate scenes are held back). Writes a project file per plan and returns the cut list(s) — nothing is rendered yet; each slot carries motion, similar_to and geometry fields explained in the cut list's signals note. Iterate with edit_reel, then call render. \
+        description = "Check a reel recipe without planning anything: no model loads and the library is not opened. \
+            A recipe is a JSON object describing a reel's intent, never its clips: {\"recipe\": 1, \"name\", \"description\", \"params\": {name: {\"description\", \"default\"}}, \"transition\", \"sections\": [{\"role\": opening|calm|drop|closing, \"queries\": [templates using {param}], \"kind\": any|photo|video, \"faces\": any|prefer|avoid, \"motion\": any|prefer|avoid, \"person\": a named person, \"transition\"}]}. \
+            Opening is about the first 15% of the reel and closing the last 15%; drop is the music's high-energy sections; calm the rest (a missing role is filled by calm, else the first section). \
+            Returns valid: true with the sections' queries filled in from params (or the defaults), or valid: false with every problem named by where it is (e.g. sections[1].queries[0]). \
+            recipe is the object itself or the path of a recipe file (the repo ships recipes/*.json)."
+    )]
+    async fn validate_recipe(
+        &self,
+        Parameters(p): Parameters<ValidateRecipeParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        reply(
+            async {
+                let r = match crate::recipe::parse(&recipe_bytes(&p.recipe).await?) {
+                    Ok(r) => r,
+                    Err(errors) => return Ok(json!({"valid": false, "errors": errors})),
+                };
+                let given = p.params.unwrap_or_default();
+                let params: serde_json::Map<String, Value> = r
+                    .params
+                    .iter()
+                    .map(|(name, d)| {
+                        let value = given.get(name).or(d.default.as_ref());
+                        (
+                            name.clone(),
+                            json!({"description": d.description, "value": value}),
+                        )
+                    })
+                    .collect();
+                Ok(match crate::recipe::plan(&r, &given) {
+                    Ok(sections) => json!({
+                        "valid": true,
+                        "name": r.name,
+                        "params": params,
+                        "sections": sections.iter().map(|s| json!({
+                            "role": s.role,
+                            "queries": s.queries,
+                        })).collect::<Vec<_>>(),
+                    }),
+                    // The recipe is fine; planning it needs more values.
+                    Err(e) => json!({
+                        "valid": true,
+                        "name": r.name,
+                        "params": params,
+                        "needs": e.to_string(),
+                    }),
+                })
+            }
+            .await,
+        )
+    }
+
+    #[tool(
+        description = "Plan a reel from a prompt (or a recipe: see validate_recipe): search, quality-gate, beat-sync (with audio), assign shots (high-energy spans prefer measured motion; near-duplicate scenes are held back). Writes a project file per plan and returns the cut list(s) — nothing is rendered yet; each slot carries motion, similar_to and geometry fields explained in the cut list's signals note. Iterate with edit_reel, then call render. \
             The output, its preview, its .otio and the project file must not exist yet, must not be reached through a symbolic link, and must lie outside the library directory; each project gets an id that its renders and exports carry, so later calls can replace those files and nothing else."
     )]
     async fn create_reel(
@@ -732,8 +799,34 @@ impl EideticMcp {
         // through the project id. The CLI keeps full freedom — the operator
         // is trusted; the agent is not.
         project::ensure_mp4(&output)?;
+        let recipe = match &p.recipe {
+            Some(v) => Some(project::RecipeUse {
+                recipe: recipe_from(v).await?,
+                params: p.params.clone().unwrap_or_default(),
+            }),
+            None => {
+                anyhow::ensure!(
+                    p.params.is_none(),
+                    "params fill a recipe's templates; pass a recipe with them"
+                );
+                None
+            }
+        };
+        let prompt = match (&recipe, p.prompt) {
+            (Some(_), Some(_)) => anyhow::bail!(
+                "pass a prompt or a recipe, not both: a recipe's sections carry their own queries"
+            ),
+            (Some(r), None) => r.recipe.name.clone(),
+            (None, Some(prompt)) => prompt,
+            (None, None) => anyhow::bail!("pass a prompt (what the reel is about) or a recipe"),
+        };
+        if let Some(r) = &recipe {
+            // Missing or unknown parameters fail before any model loads.
+            crate::recipe::plan(&r.recipe, &r.params)?;
+        }
         let spec = ReelSpec {
-            prompt: p.prompt,
+            prompt,
+            recipe,
             duration: p.duration.unwrap_or(30.0).clamp(3.0, 600.0),
             output,
             width: w,
@@ -771,6 +864,29 @@ impl EideticMcp {
     }
 }
 
+/// A recipe given to a tool: inline (a JSON object) or by path (a string).
+/// Bounded like every file the tools read; every problem is listed.
+async fn recipe_from(v: &Value) -> anyhow::Result<crate::recipe::Recipe> {
+    crate::recipe::parse(&recipe_bytes(v).await?)
+        .map_err(|errors| anyhow::anyhow!("not a valid recipe:\n  {}", errors.join("\n  ")))
+}
+
+async fn recipe_bytes(v: &Value) -> anyhow::Result<Vec<u8>> {
+    use anyhow::Context;
+    Ok(match v {
+        Value::String(path) => {
+            let path = PathBuf::from(path);
+            blocking(move || {
+                project::read_bounded(&path, crate::recipe::MAX_BYTES, "recipe file")
+                    .with_context(|| format!("failed to read recipe {}", path.display()))
+            })
+            .await?
+        }
+        Value::Object(_) => serde_json::to_vec(v).context("serialize the recipe")?,
+        _ => anyhow::bail!("recipe: give the recipe object itself, or a recipe file's path"),
+    })
+}
+
 /// Refuse to plan a reel at `output` unless every path its project will
 /// write is free: the render, its preview, the .otio export_otio derives
 /// from it, and the project file. Never clobber an existing project, which
@@ -804,6 +920,7 @@ fn cut_list_json(proj: &ReelProject, project_path: &Path) -> Value {
         "project": project_path,
         "output": proj.output,
         "prompt": proj.prompt,
+        "recipe": proj.recipe.as_ref().map(|r| json!({"name": r.recipe.name, "params": r.params})),
         "size": format!("{}x{}", proj.width, proj.height),
         "seconds": round2(proj.total_secs()),
         "audio": proj.audio,

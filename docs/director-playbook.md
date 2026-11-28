@@ -19,6 +19,11 @@ not invented.
    Beat This model and the planner cuts on them; `heuristic-every-4th-beat`
    means they are a guess, so don't tell the user a cut is "on the one".
 2. **`create_reel`** plans and saves a project file without rendering.
+   For a reel with a shape (open wide, action on the drop, close on
+   faces), plan from a recipe instead of one prompt: pick one from
+   `recipes/` or write one, check it with `validate_recipe`, and pass it
+   as `recipe` (with `params`). Each part of the music then searches its
+   own queries; audit and edit the cut exactly as below.
    Iteration on the cut list is free; renders are not. Don't render yet.
 3. **Audit every slot** in the returned cut list:
    - A slot scoring far below its neighbours is filler the planner

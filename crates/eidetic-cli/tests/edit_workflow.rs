@@ -2470,3 +2470,176 @@ fn reel_edit_cli_still_overwrites_its_own_untagged_output() {
     assert_eq!(size_of(&output), (160, 90));
     assert!(dir.join("reel.otio").is_file());
 }
+
+// -- recipes ----------------------------------------------------------------
+
+fn repo_recipe(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../recipes")
+        .join(name)
+}
+
+/// `reel check-recipe` validates every starter recipe and lists every
+/// problem of a broken one by its path, touching no model and no library;
+/// `reel --recipe` refuses a broken recipe the same way before planning.
+#[test]
+fn check_recipe_cli_validates_without_a_model_or_library() {
+    let home = scratch();
+    let dir = home.path();
+    let run = |args: &[&std::ffi::OsStr]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_eidetic"));
+        cmd.args(args);
+        hermetic(&mut cmd, dir);
+        cmd.output().expect("run eidetic")
+    };
+    for entry in std::fs::read_dir(repo_recipe("")).unwrap() {
+        let path = entry.unwrap().path();
+        let out = run(&["reel".as_ref(), "check-recipe".as_ref(), path.as_os_str()]);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "{}: {}",
+            path.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(stdout.contains("valid recipe"), "{stdout}");
+    }
+
+    let bad = dir.join("bad.json");
+    std::fs::write(
+        &bad,
+        serde_json::to_vec(&json!({
+            "recipe": 1,
+            "name": "Bad",
+            "sections": [
+                {"role": "drop", "queries": ["{who} jumping"], "kind": "photo", "motion": "prefer"},
+                {"role": "drop", "queries": ["more"]}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let out = run(&["reel".as_ref(), "check-recipe".as_ref(), bad.as_os_str()]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    for want in [
+        "sections[0].queries[0]: uses {who}",
+        "sections[0].motion: prefers motion but takes photos only",
+        "sections[1].role: a second Drop section",
+    ] {
+        assert!(stderr.contains(want), "missing {want:?}: {stderr}");
+    }
+    let out = run(&[
+        "reel".as_ref(),
+        "--recipe".as_ref(),
+        bad.as_os_str(),
+        "-o".as_ref(),
+        dir.join("x.mp4").as_os_str(),
+    ]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("is not a valid recipe"));
+    // A prompt and a recipe together are refused by the parser.
+    let out = run(&[
+        "reel".as_ref(),
+        "a prompt".as_ref(),
+        "--recipe".as_ref(),
+        repo_recipe("squad.json").as_os_str(),
+    ]);
+    assert!(!out.status.success());
+    assert_no_model_touched(dir);
+    assert!(!dir.join("eidetic.db").exists(), "the library was opened");
+}
+
+/// Over MCP: validate_recipe reports a valid recipe's filled-in queries
+/// (inline or by path) and every problem of a broken one as data, and
+/// create_reel refuses a broken recipe, a missing parameter, or a prompt
+/// with a recipe before any model loads or any file is claimed.
+#[test]
+fn validate_recipe_and_create_reel_take_recipes_over_mcp() {
+    let home = scratch();
+    let dir = home.path();
+    let mut mcp = Mcp::start(dir);
+    assert!(tool_names(&mut mcp).contains(&"validate_recipe".to_string()));
+
+    let inline = json!({
+        "recipe": 1,
+        "name": "Trip",
+        "params": {"place": {"description": "where"}},
+        "sections": [{"role": "opening", "queries": ["a wide view of {place}"]}]
+    });
+    let out = mcp
+        .call(
+            "validate_recipe",
+            json!({"recipe": inline, "params": {"place": "Rishikesh"}}),
+        )
+        .unwrap();
+    assert_eq!(out["valid"], json!(true), "{out}");
+    assert_eq!(
+        out["sections"][0]["queries"][0],
+        json!("a wide view of Rishikesh")
+    );
+    // Valid, but planning it needs the parameter.
+    let out = mcp
+        .call("validate_recipe", json!({"recipe": inline}))
+        .unwrap();
+    assert_eq!(out["valid"], json!(true));
+    assert!(out["needs"].as_str().unwrap().contains("place"), "{out}");
+
+    let path = repo_recipe("trip-montage.json");
+    let out = mcp
+        .call("validate_recipe", json!({"recipe": path}))
+        .unwrap();
+    assert_eq!(out["valid"], json!(true), "{out}");
+    assert_eq!(out["sections"].as_array().unwrap().len(), 4);
+
+    let out = mcp
+        .call(
+            "validate_recipe",
+            json!({"recipe": {"recipe": 1, "name": "x", "sections": [], "macro": true}}),
+        )
+        .unwrap();
+    assert_eq!(out["valid"], json!(false));
+    assert!(
+        out["errors"][0]
+            .as_str()
+            .unwrap()
+            .contains("unknown field `macro`"),
+        "{out}"
+    );
+    let out = mcp
+        .call(
+            "validate_recipe",
+            json!({"recipe": {"recipe": 7, "name": "x", "sections": []}}),
+        )
+        .unwrap();
+    assert!(
+        out["errors"][0].as_str().unwrap().contains("version 7"),
+        "{out}"
+    );
+
+    let output = dir.join("trip.mp4");
+    for (args, want) in [
+        (
+            json!({"recipe": {"recipe": 1, "name": "x", "sections": []}, "output": output}),
+            "sections: one to 4",
+        ),
+        (
+            json!({"recipe": inline, "output": output}),
+            "needs a value for \"place\"",
+        ),
+        (
+            json!({"prompt": "rafting", "recipe": inline, "params": {"place": "x"}, "output": output}),
+            "not both",
+        ),
+        (
+            json!({"params": {"place": "x"}, "output": output}),
+            "pass a recipe",
+        ),
+    ] {
+        let err = mcp.call("create_reel", args.clone()).unwrap_err();
+        assert!(err.contains(want), "{args}: {err}");
+    }
+    assert!(!output.exists());
+    assert!(!dir.join("trip.eidetic.json").exists());
+    assert_no_model_touched(dir);
+}

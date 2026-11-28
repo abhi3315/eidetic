@@ -4,6 +4,7 @@ mod mcp;
 mod otio;
 mod preview;
 mod project;
+mod recipe;
 mod reel;
 
 use anyhow::Context;
@@ -151,9 +152,20 @@ enum Command {
         #[command(subcommand)]
         action: Option<ReelAction>,
 
-        /// What the reel is about, e.g. "sunset at the beach".
-        #[arg(required = true)]
+        /// What the reel is about, e.g. "sunset at the beach". Not used with
+        /// --recipe, whose sections carry their own queries.
+        #[arg(required_unless_present = "recipe", conflicts_with = "recipe")]
         prompt: Option<String>,
+
+        /// Plan from a reel recipe (a JSON file, e.g. recipes/trip-montage.json):
+        /// its sections choose the opening, calm, drop and closing shots.
+        /// See docs/recipes/README.md.
+        #[arg(long, value_name = "FILE")]
+        recipe: Option<PathBuf>,
+
+        /// A recipe parameter: --param place=Rishikesh. Repeatable.
+        #[arg(long = "param", value_name = "NAME=VALUE", requires = "recipe")]
+        params: Vec<String>,
 
         /// Target length in seconds.
         #[arg(long, default_value = "30")]
@@ -248,7 +260,18 @@ enum Command {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)] // parsed once per run
 enum ReelAction {
+    /// Check a reel recipe without planning anything: no model, no library.
+    /// Prints its sections (with --param values filled in) or every problem
+    /// found, by where it is in the file.
+    CheckRecipe {
+        /// The recipe file.
+        recipe: PathBuf,
+        /// A parameter value to fill in: --param place=Rishikesh. Repeatable.
+        #[arg(long = "param", value_name = "NAME=VALUE")]
+        params: Vec<String>,
+    },
     /// Edit a reel project file and re-render it. All slot numbers refer
     /// to the cut list as last printed (1-based); when several ops are
     /// combined in one call they are resolved against that same numbering,
@@ -1350,6 +1373,13 @@ async fn main() -> anyhow::Result<()> {
         }
 
         Command::Reel {
+            action: Some(ReelAction::CheckRecipe { recipe, params }),
+            ..
+        } => {
+            check_recipe(&recipe, &params)?;
+        }
+
+        Command::Reel {
             action:
                 Some(ReelAction::Edit {
                     project,
@@ -1387,6 +1417,8 @@ async fn main() -> anyhow::Result<()> {
         Command::Reel {
             action: None,
             prompt,
+            recipe,
+            params,
             duration,
             output,
             size,
@@ -1398,7 +1430,18 @@ async fn main() -> anyhow::Result<()> {
             variations,
             dry_run,
         } => {
-            let prompt = prompt.expect("clap enforces a prompt when no reel subcommand is given");
+            let recipe = match &recipe {
+                Some(path) => Some(project::RecipeUse {
+                    recipe: load_recipe(path)?,
+                    params: recipe::parse_params(&params)?,
+                }),
+                None => None,
+            };
+            let prompt = match (&recipe, prompt) {
+                (Some(r), _) => r.recipe.name.clone(),
+                (None, Some(p)) => p,
+                (None, None) => unreachable!("clap requires a prompt or a recipe"),
+            };
             let (w, h) = size
                 .split_once('x')
                 .and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)))
@@ -1419,6 +1462,7 @@ async fn main() -> anyhow::Result<()> {
             let config = Config::from_env()?;
             let spec = project::ReelSpec {
                 prompt,
+                recipe,
                 duration,
                 output,
                 width: w,
@@ -2079,6 +2123,51 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    Ok(())
+}
+
+/// Read and check a recipe file the operator named, listing every problem.
+fn load_recipe(path: &std::path::Path) -> anyhow::Result<recipe::Recipe> {
+    use anyhow::Context;
+    let bytes = project::read_bounded(path, recipe::MAX_BYTES, "recipe file")
+        .with_context(|| format!("failed to read recipe {}", path.display()))?;
+    recipe::parse(&bytes).map_err(|errors| {
+        anyhow::anyhow!(
+            "{} is not a valid recipe:\n  {}",
+            path.display(),
+            errors.join("\n  ")
+        )
+    })
+}
+
+/// `eidetic reel check-recipe`: validate, and show what the sections would
+/// search for. Loads no model and opens no library.
+fn check_recipe(path: &std::path::Path, params: &[String]) -> anyhow::Result<()> {
+    let r = load_recipe(path)?;
+    let given = recipe::parse_params(params)?;
+    println!(
+        "{}: valid recipe {:?} (format {})",
+        path.display(),
+        r.name,
+        r.recipe
+    );
+    for (name, p) in &r.params {
+        let value = given.get(name).or(p.default.as_ref());
+        println!(
+            "  param {name}: {} [{}]",
+            p.description,
+            value.map_or("required".to_string(), |v| format!("= {v:?}"))
+        );
+    }
+    // Fill in what is known; a missing value is reported, not fatal here.
+    match recipe::plan(&r, &given) {
+        Ok(sections) => {
+            for s in sections {
+                println!("  {:?}: {}", s.role, s.queries.join(" | "));
+            }
+        }
+        Err(e) => println!("  (queries not filled in: {e})"),
+    }
     Ok(())
 }
 
