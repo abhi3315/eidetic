@@ -3,25 +3,41 @@
   "name": "City walk",
   "description": "Walking a town or city: its streets and lanes, crowds and traffic when the music lifts, ending somewhere to sit down.",
   "transition": "cut",
+  "look": "film",
   "sections": [
     {
       "role": "opening",
-      "queries": ["a busy street in a town", "the view down a city street"],
+      "queries": [
+        "a busy street in a town",
+        "the view down a city street"
+      ],
       "faces": "avoid"
     },
     {
       "role": "calm",
-      "queries": ["walking through narrow lanes", "market stalls", "old buildings in a town", "a temple or a shrine"]
+      "queries": [
+        "walking through narrow lanes",
+        "market stalls",
+        "old buildings in a town",
+        "a temple or a shrine"
+      ]
     },
     {
       "role": "drop",
-      "queries": ["crowds moving through a street", "traffic on a busy road", "a lively market"],
+      "queries": [
+        "crowds moving through a street",
+        "traffic on a busy road",
+        "a lively market"
+      ],
       "kind": "video",
       "motion": "prefer"
     },
     {
       "role": "closing",
-      "queries": ["sitting at a cafe", "a street in the evening light"]
+      "queries": [
+        "sitting at a cafe",
+        "a street in the evening light"
+      ]
     }
   ]
 }

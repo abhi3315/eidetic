@@ -75,6 +75,10 @@ pub fn timeline(project: &ReelProject) -> Result<Vec<u8>> {
     }
 
     let mut metadata = json!({ "generator": concat!("eidetic ", env!("CARGO_PKG_VERSION")) });
+    // No standard OTIO grade; name the look so a colourist can match it.
+    if !project.look.is_natural() {
+        metadata["eidetic"] = json!({ "look": project.look });
+    }
     if let Some(id) = project.id {
         metadata[PROJECT_KEY] = json!(id);
     }

@@ -3,21 +3,33 @@
   "name": "Slow nature",
   "description": "A quiet reel for a calm track: long dissolves between still landscapes, no fast cuts even when the music lifts, people kept out of frame.",
   "transition": "crossfade:0.8",
+  "look": "film",
   "sections": [
     {
       "role": "opening",
-      "queries": ["misty mountains", "clouds over a valley"],
+      "queries": [
+        "misty mountains",
+        "clouds over a valley"
+      ],
       "faces": "avoid"
     },
     {
       "role": "calm",
-      "queries": ["a quiet forest", "a still lake", "green hills", "a river in a valley"],
+      "queries": [
+        "a quiet forest",
+        "a still lake",
+        "green hills",
+        "a river in a valley"
+      ],
       "faces": "avoid",
       "motion": "avoid"
     },
     {
       "role": "closing",
-      "queries": ["a sunset over the landscape", "the last light over the hills"],
+      "queries": [
+        "a sunset over the landscape",
+        "the last light over the hills"
+      ],
       "faces": "avoid"
     }
   ]

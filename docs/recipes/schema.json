@@ -16,6 +16,41 @@
       ],
       "type": "string"
     },
+    "Look": {
+      "description": "One colour grade over every shot of a reel, so clips from different\nphones and cameras read as one piece. Core ffmpeg filters only (eq,\ncolorbalance, curves, hue), applied after the framing; deliberately mild.",
+      "oneOf": [
+        {
+          "const": "natural",
+          "description": "No grade: the footage as shot.",
+          "type": "string"
+        },
+        {
+          "const": "vivid",
+          "description": "A little more contrast and colour.",
+          "type": "string"
+        },
+        {
+          "const": "warm",
+          "description": "Warmer whites, a touch more colour: sunsets, skin, golden hour.",
+          "type": "string"
+        },
+        {
+          "const": "cool",
+          "description": "Cooler, bluer: water, snow, overcast hills.",
+          "type": "string"
+        },
+        {
+          "const": "film",
+          "description": "Lifted blacks, softened highlights, muted colour.",
+          "type": "string"
+        },
+        {
+          "const": "mono",
+          "description": "Black and white with a little extra contrast.",
+          "type": "string"
+        }
+      ]
+    },
     "Param": {
       "additionalProperties": false,
       "properties": {
@@ -107,6 +142,17 @@
     "description": {
       "description": "What the recipe is for and what it looks like.",
       "type": "string"
+    },
+    "look": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Look"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "One colour grade over the whole reel: natural, vivid, warm, cool,\nfilm or mono (default natural). A look given when planning wins."
     },
     "name": {
       "description": "Short name, e.g. \"Trip montage\".",

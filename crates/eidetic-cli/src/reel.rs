@@ -191,6 +191,54 @@ fn rotation_prefix(deg: u16) -> &'static str {
     }
 }
 
+/// One colour grade over every shot of a reel, so clips from different
+/// phones and cameras read as one piece. Core ffmpeg filters only (eq,
+/// colorbalance, curves, hue), applied after the framing; deliberately mild.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Look {
+    /// No grade: the footage as shot.
+    #[default]
+    Natural,
+    /// A little more contrast and colour.
+    Vivid,
+    /// Warmer whites, a touch more colour: sunsets, skin, golden hour.
+    Warm,
+    /// Cooler, bluer: water, snow, overcast hills.
+    Cool,
+    /// Lifted blacks, softened highlights, muted colour.
+    Film,
+    /// Black and white with a little extra contrast.
+    Mono,
+}
+
+impl Look {
+    pub const NAMES: &'static str = "natural, vivid, warm, cool, film, mono";
+
+    pub fn parse(s: &str) -> Result<Look> {
+        serde_json::from_value(serde_json::Value::String(s.to_string()))
+            .map_err(|_| anyhow::anyhow!("unknown look {s:?}; valid: {}", Look::NAMES))
+    }
+
+    /// The ffmpeg filters for this look, or None for natural.
+    pub fn filter(self) -> Option<&'static str> {
+        match self {
+            Look::Natural => None,
+            Look::Vivid => Some("eq=contrast=1.06:saturation=1.25"),
+            Look::Warm => Some("colorbalance=rs=0.06:bs=-0.06:rm=0.04:bm=-0.04,eq=saturation=1.08"),
+            Look::Cool => Some("colorbalance=rs=-0.05:bs=0.06:rm=-0.03:bm=0.04"),
+            Look::Film => Some("eq=contrast=1.08:saturation=0.82,curves=all='0/0.06 1/0.94'"),
+            Look::Mono => Some("hue=s=0,eq=contrast=1.1"),
+        }
+    }
+
+    pub fn is_natural(&self) -> bool {
+        *self == Look::Natural
+    }
+}
+
 /// Names a slot independently of its position, so annotations survive
 /// reorders and drops: the asset plus the in-point it is cut from.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -891,12 +939,14 @@ pub struct Publish<'a> {
 /// have succeeded: the final encode lands in a staging directory beside it
 /// and is renamed into place, so a failed render leaves any previous file
 /// at `output` intact and, on ordinary errors, no partial file behind.
+#[allow(clippy::too_many_arguments)]
 pub fn render(
     slots: &[Slot],
     output: &Path,
     width: u32,
     height: u32,
     fit: Fit,
+    look: Look,
     audio: Option<Music<'_>>,
     publish: &Publish<'_>,
 ) -> Result<()> {
@@ -939,6 +989,12 @@ pub fn render(
             ),
             SlotKind::Video | SlotKind::PhotoScenic => still_filter(slot, width, height, fit),
         };
+        // The grade works on the framed picture; RGB-only filters (curves,
+        // colorbalance) are converted back to 4:2:0 just below.
+        if let Some(grade) = look.filter() {
+            vf.push(',');
+            vf.push_str(grade);
+        }
         // Real phone footage carries non-square sample aspect ratios; the
         // concat/xfade filters refuse inputs whose SARs differ, so every
         // segment is squared here (found dogfooding on real trip media —
@@ -2792,6 +2848,21 @@ mod tests {
     }
 
     #[test]
+    fn looks_parse_by_name_and_only_natural_has_no_filter() {
+        for name in Look::NAMES.split(", ") {
+            let look = Look::parse(name).unwrap();
+            assert_eq!(serde_json::to_value(look).unwrap(), name);
+            assert_eq!(look.filter().is_none(), look == Look::Natural, "{name}");
+        }
+        assert!(
+            Look::parse("sepia")
+                .unwrap_err()
+                .to_string()
+                .contains("valid:")
+        );
+    }
+
+    #[test]
     fn parse_rotation_normalises_quarter_turns() {
         assert_eq!(parse_rotation(0).unwrap(), 0);
         assert_eq!(parse_rotation(-90).unwrap(), 270);
@@ -3122,7 +3193,17 @@ mod tests {
             photo_slot(photo.clone()),
             photo_slot(media.path().join("missing.png")),
         ];
-        let err = render(&slots, &output, 64, 36, Fit::Blur, None, &untagged).unwrap_err();
+        let err = render(
+            &slots,
+            &output,
+            64,
+            36,
+            Fit::Blur,
+            Look::Natural,
+            None,
+            &untagged,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("segment 2"), "{err:#}");
         assert_eq!(std::fs::read(&output).unwrap(), b"previous reel");
         assert_eq!(names(out_dir.path()), vec!["reel.mp4"]);
@@ -3152,6 +3233,7 @@ mod tests {
             64,
             36,
             Fit::Blur,
+            Look::Natural,
             Some(Music {
                 track: &track,
                 start: 0.0,
@@ -3170,13 +3252,33 @@ mod tests {
             tag: None,
             check: Some(&refuse),
         };
-        let err = render(&slots, &output, 64, 36, Fit::Blur, None, &vetoed).unwrap_err();
+        let err = render(
+            &slots,
+            &output,
+            64,
+            36,
+            Fit::Blur,
+            Look::Natural,
+            None,
+            &vetoed,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("not yours"), "{err:#}");
         assert_eq!(std::fs::read(&output).unwrap(), b"previous reel");
         assert_eq!(names(out_dir.path()), vec!["reel.mp4"]);
 
         // Success publishes a real video over it, again without litter.
-        render(&slots, &output, 64, 36, Fit::Blur, None, &untagged).unwrap();
+        render(
+            &slots,
+            &output,
+            64,
+            36,
+            Fit::Blur,
+            Look::Natural,
+            None,
+            &untagged,
+        )
+        .unwrap();
         let probe = eidetic_ingest::video::probe(&output)
             .unwrap()
             .expect("ffprobe ships with ffmpeg");
@@ -3233,6 +3335,7 @@ mod tests {
                 64,
                 36,
                 Fit::Blur,
+                Look::Natural,
                 audio.map(|track| Music {
                     track: track.as_path(),
                     start: 0.0,

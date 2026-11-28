@@ -89,6 +89,11 @@ not invented.
 
 ## Editing conventions
 
+- **One look for the whole reel.** Phone clips rarely match; `look` grades
+  every shot the same way (`warm` for sunsets and skin, `cool` for water
+  and snow, `vivid` for colour, `film` for a softer feel, `mono` for
+  black and white). Choose it once, on the preview sheet, which shows it.
+
 - **Hook first.** The opening slot decides whether anyone watches slot
   two. Lead with a strong, legible shot — a face, an action, a vista; not
   a establishing shot that "builds up".

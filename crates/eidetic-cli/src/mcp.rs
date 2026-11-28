@@ -166,6 +166,10 @@ struct CreateReelParams {
     /// high-energy section about a third of the way into the reel (0 when
     /// it has none). Pass 0 to start at the top.
     audio_start: Option<f64>,
+    /// One colour grade over every shot (default natural, or the recipe's
+    /// look): natural, vivid, warm, cool, film, mono. Change it later with
+    /// the look op of edit_reel.
+    look: Option<reel::Look>,
     /// Vertical 1080x1920 (Instagram/Shorts). Default false = 1920x1080.
     portrait: Option<bool>,
     /// Framing: auto (faces followed with a cover-crop, scenic shots over
@@ -484,6 +488,7 @@ impl EideticMcp {
         description = "Mutate a reel project: swap a slot for a fresh search, drop, pin/unpin, retime, set transitions (cut/crossfade/dip/slide/whip, e.g. \"crossfade:0.8\"), rotate, reorder. \
             Index basis: every slot number in one call — reorder included — is the 1-based \"n\" from the cut list BEFORE the call; a drop does not renumber later ops. \
             Ops apply in a fixed order regardless of how they are listed: pin/unpin, retime, transition, swap, rotate, drop, reorder. \
+            look grades the whole reel (natural, vivid, warm, cool, film, mono; {\"op\":\"look\",\"look\":\"warm\"}, no slot). \
             rotate turns a slot's picture clockwise by degrees (90, 180, 270, or -90 counter-clockwise; 0 undoes): use it when a clip's content lies on its side although its metadata is upright (sky at the left or right edge on a preview sheet) instead of swapping the shot away; it applies after swaps, so it turns the shot a swap in the same call brings in, and a swap in a later call resets the turn with the footage. \
             A reorder lists every slot not dropped in this call exactly once (4 slots, drop 2 → order [4,1,3]). \
             Pinned slots refuse swap and drop; pinning in the same call already protects, unpinning in the same call already releases. \
@@ -837,6 +842,7 @@ impl EideticMcp {
             prompt,
             recipe,
             audio_start: p.audio_start,
+            look: p.look,
             duration: p.duration.unwrap_or(30.0).clamp(3.0, 600.0),
             output,
             width: w,
@@ -940,6 +946,7 @@ fn cut_list_json(proj: &ReelProject, project_path: &Path) -> Value {
         "seconds": round2(proj.total_secs()),
         "audio": proj.audio,
         "audio_start": round2(proj.audio_start),
+        "look": proj.look,
         "bpm": proj.grid.as_ref().map(|g| round2(g.bpm)),
         "beat_grid": proj.grid.as_ref().map(grid_provenance),
         "signals": SIGNALS_NOTE,

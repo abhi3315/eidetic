@@ -108,6 +108,9 @@ pub struct ReelProject {
     /// The stored grid is already on the reel's timeline.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub audio_start: f64,
+    /// One colour grade over every shot (natural = none).
+    #[serde(default, skip_serializing_if = "reel::Look::is_natural")]
+    pub look: reel::Look,
     /// The beat grid the cuts were synced to, kept so edits can reason
     /// about the music without re-decoding it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -332,6 +335,7 @@ impl ReelProject {
             frame,
             audio: audio.map(|a| absolute(&a)),
             audio_start: 0.0,
+            look: reel::Look::Natural,
             grid,
             output: absolute(output),
             slots,
@@ -788,6 +792,8 @@ pub struct ReelSpec {
     /// Where the music starts in `audio`; None = choose automatically
     /// ([`reel::music_start`]).
     pub audio_start: Option<f64>,
+    /// The grade; None = the recipe's look, else natural.
+    pub look: Option<reel::Look>,
     pub duration: f64,
     pub output: PathBuf,
     pub width: u32,
@@ -1130,6 +1136,7 @@ pub async fn plan_projects(spec: &ReelSpec, config: &Config) -> Result<Vec<ReelP
                 slots,
             );
             project.audio_start = audio_start;
+            project.look = spec.look.unwrap_or_default();
             projects.push(project);
         }
         return Ok(projects);
@@ -1182,6 +1189,7 @@ pub async fn plan_projects(spec: &ReelSpec, config: &Config) -> Result<Vec<ReelP
         slots,
     );
     project.audio_start = audio_start;
+    project.look = spec.look.unwrap_or_default();
     Ok(vec![project])
 }
 
@@ -1401,6 +1409,7 @@ async fn plan_recipe(spec: &ReelSpec, use_: &RecipeUse, config: &Config) -> Resu
     );
     project.recipe = Some(serde_json::to_value(use_).context("record the recipe")?);
     project.audio_start = audio_start;
+    project.look = spec.look.or(use_.recipe.look).unwrap_or_default();
     Ok(project)
 }
 
@@ -1491,7 +1500,7 @@ pub async fn render_project(proj: &ReelProject, target: &RenderTarget) -> Result
     }
     let slots = proj.slots.clone();
     let output = target.path.clone();
-    let (audio, audio_start) = (proj.audio.clone(), proj.audio_start);
+    let (audio, audio_start, look) = (proj.audio.clone(), proj.audio_start, proj.look);
     let tag = proj.id.map(ProjectId::render_tag);
     let check = target.before_publish.clone();
     tokio::task::spawn_blocking(move || {
@@ -1503,7 +1512,7 @@ pub async fn render_project(proj: &ReelProject, target: &RenderTarget) -> Result
             track,
             start: audio_start,
         });
-        reel::render(&slots, &output, w, h, fit, music, &publish)
+        reel::render(&slots, &output, w, h, fit, look, music, &publish)
     })
     .await
     .context("render thread panicked")?
@@ -1822,6 +1831,11 @@ pub enum EditOp {
     Drop {
         slot: usize,
     },
+    /// Grade the whole reel: natural (none), vivid, warm, cool, film or
+    /// mono. Project-wide, so it takes no slot. At most one per batch.
+    Look {
+        look: reel::Look,
+    },
     /// The new order, as original slot numbers: must list every slot not
     /// dropped in this batch exactly once (e.g. drop 2 of 4, then order
     /// [4, 1, 3]). At most one per batch.
@@ -1926,6 +1940,7 @@ pub async fn apply_ops(proj: &mut ReelProject, ops: &[EditOp], config: &Config) 
     let mut swaps: Vec<(usize, String)> = Vec::new();
     let mut drops: HashSet<usize> = HashSet::new();
     let mut reorder: Option<Vec<usize>> = None;
+    let mut look: Option<reel::Look> = None;
     for op in ops {
         match op {
             EditOp::Pin { slot } => pins.push(idx(*slot)?),
@@ -1946,6 +1961,10 @@ pub async fn apply_ops(proj: &mut ReelProject, ops: &[EditOp], config: &Config) 
             EditOp::Swap { slot, query } => swaps.push((idx(*slot)?, query.clone())),
             EditOp::Drop { slot } => {
                 drops.insert(idx(*slot)?);
+            }
+            EditOp::Look { look: l } => {
+                anyhow::ensure!(look.is_none(), "at most one look per edit");
+                look = Some(*l);
             }
             EditOp::Reorder { order } => {
                 anyhow::ensure!(reorder.is_none(), "at most one reorder per edit");
@@ -2173,6 +2192,9 @@ pub async fn apply_ops(proj: &mut ReelProject, ops: &[EditOp], config: &Config) 
                 .expect("order is a permutation, so each index is taken exactly once")
         })
         .collect();
+    if let Some(look) = look {
+        proj.look = look;
+    }
     proj.modified = Utc::now();
     Ok(())
 }
@@ -3128,6 +3150,39 @@ mod tests {
             applied: false,
         });
         assert!(p.validate().is_err());
+    }
+
+    /// The look op grades the whole project, once per batch, and a natural
+    /// look is left out of the saved file.
+    #[tokio::test]
+    async fn the_look_op_grades_the_project_once_per_batch() {
+        let mut p = four();
+        apply(&mut p, serde_json::json!([{"op": "look", "look": "warm"}]))
+            .await
+            .unwrap();
+        assert_eq!(p.look, reel::Look::Warm);
+        assert_eq!(serde_json::to_value(&p).unwrap()["look"], "warm");
+        let err = apply(
+            &mut p,
+            serde_json::json!([{"op": "look", "look": "mono"}, {"op": "look", "look": "film"}]),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("at most one look"), "{err}");
+        assert_eq!(p.look, reel::Look::Warm, "a refused batch changes nothing");
+        apply(
+            &mut p,
+            serde_json::json!([{"op": "look", "look": "natural"}]),
+        )
+        .await
+        .unwrap();
+        assert!(serde_json::to_value(&p).unwrap().get("look").is_none());
+        assert!(
+            serde_json::from_value::<Vec<EditOp>>(
+                serde_json::json!([{"op": "look", "look": "sepia"}])
+            )
+            .is_err()
+        );
     }
 
     /// Turning a slot by hand settles detection's note, auto or hint.
