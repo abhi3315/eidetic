@@ -3,27 +3,42 @@
   "name": "POV ride",
   "description": "A ride seen from the saddle or the driver's seat: the road ahead from start to finish, faster and tighter on the drops, ending on the view where you stopped.",
   "transition": "cut",
+  "look": "vivid",
   "sections": [
     {
       "role": "opening",
-      "queries": ["the road ahead from a moving vehicle", "setting off on a road trip"],
+      "queries": [
+        "the road ahead from a moving vehicle",
+        "setting off on a road trip"
+      ],
       "kind": "video"
     },
     {
       "role": "calm",
-      "queries": ["driving along a winding mountain road", "a road through a forest seen from a vehicle", "a scooter ride on a quiet road"],
+      "queries": [
+        "driving along a winding mountain road",
+        "a road through a forest seen from a vehicle",
+        "a scooter ride on a quiet road"
+      ],
       "kind": "video",
       "motion": "prefer"
     },
     {
       "role": "drop",
-      "queries": ["riding fast around a bend", "a motorbike ride point of view", "overtaking traffic on a road"],
+      "queries": [
+        "riding fast around a bend",
+        "a motorbike ride point of view",
+        "overtaking traffic on a road"
+      ],
       "kind": "video",
       "motion": "prefer"
     },
     {
       "role": "closing",
-      "queries": ["a scenic roadside viewpoint", "parked at the end of a ride with a view"],
+      "queries": [
+        "a scenic roadside viewpoint",
+        "parked at the end of a ride with a view"
+      ],
       "faces": "avoid"
     }
   ]

@@ -45,6 +45,10 @@ pub struct Recipe {
     /// cut. Joints between sections are always a short crossfade.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition: Option<String>,
+    /// One colour grade over the whole reel: natural, vivid, warm, cool,
+    /// film or mono (default natural). A look given when planning wins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look: Option<crate::reel::Look>,
     /// One to four sections, each a different role.
     pub sections: Vec<Section>,
 }

@@ -234,7 +234,12 @@ pub async fn contact_sheet(proj: &ReelProject, first: usize, library_dir: &Path)
     let grab_all = async {
         for (k, (&(n, slot), tile)) in slots.iter().zip(&tiles).enumerate() {
             let png = work.path().join(format!("tile_{k:03}.png"));
-            let vf = reel::still_filter(slot, tw, th, fit);
+            let mut vf = reel::still_filter(slot, tw, th, fit);
+            // The sheet shows the grade the render applies.
+            if let Some(grade) = proj.look.filter() {
+                vf.push(',');
+                vf.push_str(grade);
+            }
             // The resolved path, so ffmpeg opens exactly what was checked.
             grab_frame(ffmpeg, n, slot, &sources[n - 1], tile.at, &vf, &png).await?;
             let frame = decode_tile(n, &png, (tw, th))?;

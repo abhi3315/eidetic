@@ -2858,5 +2858,68 @@ fn every_render_is_yuv420p_whatever_the_sources_and_joins() {
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         let format = video_format(&dir.join("reel.mp4"));
         assert_eq!(format, "High,yuv420p", "{name}");
+        // RGB-only grades (warm, cool, film) must not drift it to 4:4:4.
+        for look in ["warm", "cool", "film", "mono", "vivid"] {
+            let mut v = saved(&project);
+            v["look"] = json!(look);
+            std::fs::write(&project, serde_json::to_vec(&v).unwrap()).unwrap();
+            mcp.call("render", json!({"project": arg(&project)}))
+                .unwrap_or_else(|e| panic!("{name} {look}: {e}"));
+            let format = video_format(&dir.join("reel.mp4"));
+            assert_eq!(format, "High,yuv420p", "{name} {look}");
+        }
     }
+}
+
+/// The look grades what the render reads, and the preview sheet shows it:
+/// a pure red clip graded mono comes out grey, ungraded it stays red.
+#[test]
+fn the_look_grades_preview_tiles_like_the_render() {
+    if eidetic_ingest::video::ffmpeg().is_none() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let home = scratch();
+    let dir = home.path();
+    let arg = |p: &Path| p.to_str().unwrap().to_string();
+    let lib = library(dir);
+    let red = lib.join("red.mp4");
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=red:s=160x90:r=30:d=1",
+        "-pix_fmt",
+        "yuv420p",
+        &arg(&red),
+    ]);
+    let project = write_project(
+        dir,
+        (320, 180),
+        "pad",
+        &[SlotSpec {
+            source: red,
+            kind: "video",
+            start: 0.0,
+            duration: 1.0,
+            transition_in: json!("cut"),
+        }],
+    );
+    let mut mcp = Mcp::start_with(dir, &["--allow-previews"]);
+    let centre = |mcp: &mut Mcp| {
+        let (_, img) = sheet(&mcp.call_raw("preview_sheet", json!({"project": arg(&project)})));
+        let (x, y) = tile_origin(0);
+        patch(&img, x + 160, y + 90)
+    };
+    assert!(is(centre(&mut mcp), RED));
+    let out = mcp
+        .call(
+            "edit_reel",
+            json!({"project": arg(&project), "ops": [{"op": "look", "look": "mono"}]}),
+        )
+        .unwrap();
+    assert_eq!(out["look"], json!("mono"));
+    let [r, g, b] = centre(&mut mcp);
+    let spread = r.max(g).max(b) - r.min(g).min(b);
+    assert!(spread < 12, "mono tile still coloured: {:?}", [r, g, b]);
 }

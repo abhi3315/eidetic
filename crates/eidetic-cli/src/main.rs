@@ -196,6 +196,11 @@ enum Command {
         #[arg(long)]
         portrait: bool,
 
+        /// One colour grade over every shot: natural (default), vivid, warm,
+        /// cool, film or mono. Overrides a recipe's look.
+        #[arg(long, value_parser = reel::Look::parse)]
+        look: Option<reel::Look>,
+
         /// Framing style: auto (faces → follow them with a cover-crop;
         /// scenic shots → fit over a blurred backdrop), cover, blur, pad.
         #[arg(long, default_value = "auto")]
@@ -327,6 +332,10 @@ enum ReelAction {
         /// shows them upright (filmed with orientation lock on). Repeatable.
         #[arg(long, num_args = 2, value_names = ["SLOT", "DEGREES"], allow_hyphen_values = true)]
         rotate: Vec<String>,
+
+        /// Grade the whole reel: natural, vivid, warm, cool, film or mono.
+        #[arg(long, value_parser = reel::Look::parse)]
+        look: Option<reel::Look>,
 
         /// Reorder the (surviving) slots: a comma-separated permutation
         /// using the printed numbers, e.g. --reorder 3,1,2. With --drop,
@@ -1397,6 +1406,7 @@ async fn main() -> anyhow::Result<()> {
                     retime,
                     transition,
                     rotate,
+                    look,
                     reorder,
                     output,
                     export,
@@ -1413,6 +1423,7 @@ async fn main() -> anyhow::Result<()> {
                 &retime,
                 &transition,
                 &rotate,
+                look,
                 reorder,
                 output,
                 export.as_deref(),
@@ -1431,6 +1442,7 @@ async fn main() -> anyhow::Result<()> {
             size,
             audio,
             audio_start,
+            look,
             portrait,
             frame,
             export,
@@ -1482,6 +1494,7 @@ async fn main() -> anyhow::Result<()> {
                 prompt,
                 recipe,
                 audio_start: audio_start.and_then(|a| a.0),
+                look,
                 duration,
                 output,
                 width: w,
@@ -2219,6 +2232,7 @@ async fn reel_edit(
     retime: &[String],
     transition: &[String],
     rotate: &[String],
+    look: Option<reel::Look>,
     reorder: Option<String>,
     output: Option<PathBuf>,
     export: Option<&str>,
@@ -2270,6 +2284,9 @@ async fn reel_edit(
     }
     for &slot in drop {
         ops.push(EditOp::Drop { slot });
+    }
+    if let Some(look) = look {
+        ops.push(EditOp::Look { look });
     }
     if let Some(spec) = reorder {
         let order = spec

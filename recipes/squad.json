@@ -3,27 +3,43 @@
   "name": "Squad",
   "description": "A reel about the people, not the place: faces first and last, candid moments in between, the loudest moments on the drops.",
   "transition": "cut",
+  "look": "warm",
   "sections": [
     {
       "role": "opening",
-      "queries": ["a group of friends posing together", "friends standing together outdoors"],
+      "queries": [
+        "a group of friends posing together",
+        "friends standing together outdoors"
+      ],
       "faces": "prefer"
     },
     {
       "role": "calm",
-      "queries": ["friends laughing and talking", "a candid photo of friends", "friends walking together"],
+      "queries": [
+        "friends laughing and talking",
+        "a candid photo of friends",
+        "friends walking together"
+      ],
       "faces": "prefer"
     },
     {
       "role": "drop",
-      "queries": ["friends dancing or jumping", "people celebrating", "friends having fun and messing around"],
+      "queries": [
+        "friends dancing or jumping",
+        "people celebrating",
+        "friends having fun and messing around"
+      ],
       "kind": "video",
       "faces": "prefer",
       "motion": "prefer"
     },
     {
       "role": "closing",
-      "queries": ["a group selfie", "friends with their arms around each other", "everyone smiling at the camera"],
+      "queries": [
+        "a group selfie",
+        "friends with their arms around each other",
+        "everyone smiling at the camera"
+      ],
       "faces": "prefer"
     }
   ]
