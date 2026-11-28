@@ -897,7 +897,7 @@ pub fn render(
     width: u32,
     height: u32,
     fit: Fit,
-    audio: Option<&Path>,
+    audio: Option<Music<'_>>,
     publish: &Publish<'_>,
 ) -> Result<()> {
     let Some(ffmpeg) = eidetic_ingest::video::ffmpeg() else {
@@ -1007,23 +1007,25 @@ pub fn render(
         xfade_chain(ffmpeg, &seg_paths, slots, &tag, &silent, join_deadline)?;
     }
 
-    if let Some(track) = audio {
+    if let Some(Music { track, start }) = audio {
         let fade_start = (total - 1.0).max(0.0);
+        // Music cut in mid-track gets a 50 ms fade-in so it does not click.
+        let fades = if start > 0.0 {
+            format!("afade=t=in:st=0:d=0.05,afade=t=out:st={fade_start:.3}:d=1")
+        } else {
+            format!("afade=t=out:st={fade_start:.3}:d=1")
+        };
         let done = subprocess::run(
             Command::new(ffmpeg)
                 .args(["-y", "-v", "error"])
                 .arg("-i")
                 .arg(&silent)
+                .args(["-ss", &format!("{start:.3}")])
                 .arg("-i")
                 .arg(track)
                 .args(["-map", "0:v", "-map", "1:a", "-c:v", "copy"])
                 .args(["-c:a", "aac", "-b:a", "192k"])
-                .args([
-                    "-af",
-                    &format!("afade=t=out:st={fade_start:.3}:d=1"),
-                    "-t",
-                    &format!("{total:.3}"),
-                ])
+                .args(["-af", &fades, "-t", &format!("{total:.3}")])
                 .args(&tag)
                 .arg(&staged),
             // A bad track is the usual reason this pass fails.
@@ -1039,6 +1041,13 @@ pub fn render(
     std::fs::rename(&staged, output)
         .with_context(|| format!("failed to publish the render to {}", output.display()))?;
     Ok(())
+}
+
+/// The music under a render: the track, and where in it the reel starts.
+#[derive(Debug, Clone, Copy)]
+pub struct Music<'a> {
+    pub track: &'a Path,
+    pub start: f64,
 }
 
 /// Lossless join for an all-cuts reel: the concat demuxer with `-c copy`.
@@ -1365,6 +1374,45 @@ pub fn plan_synced(
         focus,
         signals,
     })
+}
+
+/// How far into a reel its first drop should land when the music start is
+/// chosen automatically: a third of the way in leaves a build-up worth
+/// having and most of the reel on the drop.
+pub const DROP_AT: f64 = 0.3;
+
+/// Where in the track a `reel_secs` reel should start its music: on the
+/// bar line that puts the first substantial high-energy section (at least
+/// 8 s, or 30% of the reel if that is shorter) about [`DROP_AT`] of the way
+/// in. Most songs spend their first half minute on an intro, so a reel cut
+/// from 0:00 often never reaches the drop (the dogfood track's first long
+/// one starts at 26 s). 0 when the track has no such section, when the
+/// drop is already early enough, or when starting later would run out of
+/// track. With Ellis grids the "bar line" is the every-4th-beat guess.
+pub fn music_start(grid: &BeatGrid, reel_secs: f64, track_secs: f64) -> f64 {
+    let substantial = 8.0f64.min(reel_secs * DROP_AT);
+    let Some(&(drop, _)) = grid.high_energy.iter().find(|(a, b)| b - a >= substantial) else {
+        return 0.0;
+    };
+    let latest = (track_secs - reel_secs).max(0.0);
+    let want = (drop - reel_secs * DROP_AT).min(latest);
+    if want <= MIN_SPAN {
+        return 0.0;
+    }
+    // The bar line at or before the wanted start, so the cut grid and the
+    // music both begin on a "one"; a beat when bars are unknown.
+    let latest_at_or_before = |times: &mut dyn Iterator<Item = f64>| {
+        times
+            .filter(|&t| t <= want)
+            .fold(None, |m: Option<f64>, t| Some(m.map_or(t, |m| m.max(t))))
+    };
+    let mut bars = grid
+        .downbeats
+        .iter()
+        .filter_map(|&i| grid.beats.get(i).copied());
+    latest_at_or_before(&mut bars)
+        .or_else(|| latest_at_or_before(&mut grid.beats.iter().copied()))
+        .unwrap_or(0.0)
 }
 
 /// Spans of `secs` each over `total_secs`, for a reel without a beat grid;
@@ -2081,6 +2129,33 @@ mod tests {
         // Two distinct moments across both pools: two slots.
         let ids: Vec<AssetId> = slots.iter().map(|s| s.asset).collect();
         assert_eq!(ids, vec![a[0].id, a[1].id]);
+    }
+
+    /// The auto music start puts the first substantial drop about a third
+    /// of the way in, on a bar line, and leaves tracks alone when that is
+    /// not possible or not needed.
+    #[test]
+    fn music_start_lands_the_first_real_drop_a_third_of_the_way_in() {
+        // 0.5 s beats over 120 s, bars every 4 beats (every 2 s).
+        let mut g = grid_120bpm(120.0);
+        // A 4 s burst at 12 s is too short to count; the long drop is at 26 s.
+        g.high_energy = vec![(12.0, 16.0), (26.0, 60.0)];
+        let start = music_start(&g, 30.0, 120.0);
+        // Wanted 26 - 9 = 17 s; the bar line at or before it is 16 s.
+        assert_eq!(start, 16.0);
+        assert!(g.downbeats.iter().any(|&i| g.beats[i] == start));
+        let shifted = g.from(start);
+        assert!(shifted.is_high_energy(30.0 * DROP_AT + 1.0));
+
+        // No substantial drop, an early one, or no room: from the top.
+        g.high_energy = vec![(12.0, 16.0)];
+        assert_eq!(music_start(&g, 30.0, 120.0), 0.0);
+        g.high_energy = vec![(8.0, 40.0)];
+        assert_eq!(music_start(&g, 30.0, 120.0), 0.0, "already lands in time");
+        g.high_energy = vec![(26.0, 60.0)];
+        assert_eq!(music_start(&g, 30.0, 30.0), 0.0, "no track left to skip");
+        // Never so late that the track runs out before the reel does.
+        assert!(music_start(&g, 30.0, 40.0) <= 10.0);
     }
 
     #[test]
@@ -3047,7 +3122,19 @@ mod tests {
         )
         .expect("ffmpeg makes a synthetic 16-channel track");
         let slots = vec![photo_slot(photo.clone()), photo_slot(photo.clone())];
-        let err = render(&slots, &output, 64, 36, Fit::Blur, Some(&track), &untagged).unwrap_err();
+        let err = render(
+            &slots,
+            &output,
+            64,
+            36,
+            Fit::Blur,
+            Some(Music {
+                track: &track,
+                start: 0.0,
+            }),
+            &untagged,
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("audio mux"), "{err:#}");
         assert_eq!(std::fs::read(&output).unwrap(), b"previous reel");
         assert_eq!(names(out_dir.path()), vec!["reel.mp4"]);
@@ -3122,7 +3209,10 @@ mod tests {
                 64,
                 36,
                 Fit::Blur,
-                audio.map(PathBuf::as_path),
+                audio.map(|track| Music {
+                    track: track.as_path(),
+                    start: 0.0,
+                }),
                 &tagged,
             )
             .unwrap();

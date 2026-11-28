@@ -116,6 +116,33 @@ impl From<RawGrid> for BeatGrid {
 }
 
 impl BeatGrid {
+    /// The grid as heard from `start` seconds into the track: beats before
+    /// it are dropped, the rest (and the high-energy sections, clipped) move
+    /// earlier by `start`, and bar starts keep pointing at the same beats.
+    /// What a reel whose music starts mid-track is synced to.
+    pub fn from(&self, start: f64) -> BeatGrid {
+        let first = self.beats.partition_point(|&b| b < start);
+        BeatGrid {
+            bpm: self.bpm,
+            beats: self.beats[first..].iter().map(|b| b - start).collect(),
+            downbeats: self
+                .downbeats
+                .iter()
+                .filter(|&&i| i >= first)
+                .map(|&i| i - first)
+                .collect(),
+            high_energy: self
+                .high_energy
+                .iter()
+                .filter(|(_, b)| *b > start)
+                .map(|(a, b)| ((a - start).max(0.0), b - start))
+                .collect(),
+            tracker: self.tracker,
+            model: self.model.clone(),
+            fallback: self.fallback.clone(),
+        }
+    }
+
     /// Is `t` inside a high-energy section?
     pub fn is_high_energy(&self, t: f64) -> bool {
         self.high_energy.iter().any(|(a, b)| t >= *a && t < *b)
@@ -455,6 +482,29 @@ fn high_energy_spans(pcm: &[f32]) -> Vec<(f64, f64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_grid_from_a_start_moves_beats_bars_and_sections_together() {
+        let g = BeatGrid {
+            bpm: 120.0,
+            beats: (0..20).map(|i| i as f64 * 0.5).collect(),
+            downbeats: vec![0, 4, 8, 12, 16],
+            high_energy: vec![(1.0, 2.0), (3.0, 6.0)],
+            tracker: Tracker::BeatThis,
+            model: None,
+            fallback: None,
+        };
+        let h = g.from(4.0);
+        assert_eq!(h.beats.first(), Some(&0.0));
+        assert_eq!(h.beats.len(), 12);
+        // Bars at beats 8, 12, 16 of the track: indices 0, 4, 8 now, still
+        // on the same beat times shifted by 4 s.
+        assert_eq!(h.downbeats, vec![0, 4, 8]);
+        assert_eq!(h.beats[h.downbeats[1]], g.beats[12] - 4.0);
+        // The first section is gone; the second is clipped to the start.
+        assert_eq!(h.high_energy, vec![(0.0, 2.0)]);
+        assert_eq!(g.from(0.0).beats, g.beats);
+    }
 
     /// Synthetic click track: decaying noise bursts at a fixed BPM over a
     /// quiet noise floor.

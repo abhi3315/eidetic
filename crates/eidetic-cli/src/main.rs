@@ -184,6 +184,13 @@ enum Command {
         #[arg(long)]
         audio: Option<PathBuf>,
 
+        /// Where in --audio the reel's music starts: seconds, or auto (the
+        /// default), which starts on the bar line that puts the track's first
+        /// long high-energy section about a third of the way into the reel —
+        /// most songs spend their first half minute on an intro. 0 = the top.
+        #[arg(long, value_name = "SECS|auto", default_value = "auto", value_parser = parse_audio_start)]
+        audio_start: AudioStart,
+
         /// Vertical 1080x1920 — the Instagram/Shorts format. Overrides
         /// --size. Framing defaults to auto: see --frame.
         #[arg(long)]
@@ -1423,6 +1430,7 @@ async fn main() -> anyhow::Result<()> {
             output,
             size,
             audio,
+            audio_start,
             portrait,
             frame,
             export,
@@ -1473,6 +1481,7 @@ async fn main() -> anyhow::Result<()> {
             let spec = project::ReelSpec {
                 prompt,
                 recipe,
+                audio_start: audio_start.0,
                 duration,
                 output,
                 width: w,
@@ -2134,6 +2143,20 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// `--audio-start`: seconds into the track, or None for automatic.
+#[derive(Debug, Clone, Copy)]
+struct AudioStart(Option<f64>);
+
+fn parse_audio_start(s: &str) -> Result<AudioStart, String> {
+    if s.eq_ignore_ascii_case("auto") {
+        return Ok(AudioStart(None));
+    }
+    match s.parse::<f64>() {
+        Ok(v) if v.is_finite() && v >= 0.0 => Ok(AudioStart(Some(v))),
+        _ => Err(format!("expected seconds (0 or more) or auto, got {s:?}")),
+    }
 }
 
 /// Read and check a recipe file the operator named, listing every problem.

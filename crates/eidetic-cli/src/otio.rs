@@ -62,7 +62,7 @@ pub fn timeline(project: &ReelProject) -> Result<Vec<u8>> {
             "OTIO_SCHEMA": "Clip.2",
             "metadata": {},
             "name": stem(audio),
-            "source_range": time_range(0.0, project.total_secs(), TIMELINE_FPS),
+            "source_range": time_range(project.audio_start, project.total_secs(), TIMELINE_FPS),
             "effects": [],
             "markers": [],
             "enabled": true,

@@ -100,6 +100,10 @@ pub struct ReelProject {
     /// The music (or narration) track laid under the cut.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audio: Option<PathBuf>,
+    /// Seconds into `audio` where the reel's music starts (0 = the top).
+    /// The stored grid is already on the reel's timeline.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub audio_start: f64,
     /// The beat grid the cuts were synced to, kept so edits can reason
     /// about the music without re-decoding it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -113,6 +117,10 @@ pub struct ReelProject {
     /// a recipe with fields this build does not know still loads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipe: Option<serde_json::Value>,
+}
+
+fn is_zero(x: &f64) -> bool {
+    *x == 0.0
 }
 
 /// A recipe and the parameter values a plan filled it with.
@@ -222,6 +230,11 @@ impl ReelProject {
             self.height
         );
         reel::Fit::parse(&self.frame, self.height > self.width)?;
+        ensure!(
+            self.audio_start.is_finite() && self.audio_start >= 0.0,
+            "the project's music starts at {}s; it must be 0 or later",
+            self.audio_start
+        );
         for (i, s) in self.slots.iter().enumerate() {
             let n = i + 1;
             ensure!(
@@ -312,6 +325,7 @@ impl ReelProject {
             height,
             frame,
             audio: audio.map(|a| absolute(&a)),
+            audio_start: 0.0,
             grid,
             output: absolute(output),
             slots,
@@ -765,6 +779,9 @@ pub struct ReelSpec {
     pub prompt: String,
     /// Plan from a recipe's sections instead of the one prompt.
     pub recipe: Option<RecipeUse>,
+    /// Where the music starts in `audio`; None = choose automatically
+    /// ([`reel::music_start`]).
+    pub audio_start: Option<f64>,
     pub duration: f64,
     pub output: PathBuf,
     pub width: u32,
@@ -795,9 +812,18 @@ struct TrackAnalysis {
     grid: Option<eidetic_ingest::beats::BeatGrid>,
     total: f64,
     pcm: std::sync::Arc<Vec<f32>>,
+    /// Where in the track the reel starts; the grid and `pcm` start there.
+    start: f64,
 }
 
-async fn analyze_track(track: &Path, duration: f64, config: &Config) -> Result<TrackAnalysis> {
+/// `start`: where the reel's music starts in the track; None = choose with
+/// [`reel::music_start`] (0 for a track without a stable tempo).
+async fn analyze_track(
+    track: &Path,
+    duration: f64,
+    start: Option<f64>,
+    config: &Config,
+) -> Result<TrackAnalysis> {
     anyhow::ensure!(track.exists(), "audio file not found: {}", track.display());
     let track_clone = track.to_path_buf();
     let pcm =
@@ -835,10 +861,40 @@ async fn analyze_track(track: &Path, duration: f64, config: &Config) -> Result<T
             g.high_energy.len()
         );
     }
+    let start = match start {
+        Some(s) => {
+            anyhow::ensure!(
+                s.is_finite() && s >= 0.0 && s < audio_len - 1.0,
+                "the music start {s}s is outside the {audio_len:.1}s track"
+            );
+            s
+        }
+        None => match &grid {
+            Some(g) => {
+                let s = reel::music_start(g, duration.min(audio_len), audio_len);
+                if s > 0.0 {
+                    let drop = g.from(s).high_energy.first().map_or(0.0, |(a, _)| *a);
+                    eprintln!(
+                        "Music starts {s:.1}s into the track, so its drop lands {drop:.1}s into \
+                         the reel (--audio-start 0 starts at the top)."
+                    );
+                }
+                s
+            }
+            None => 0.0,
+        },
+    };
+    let pcm = if start > 0.0 {
+        let from = ((start * eidetic_ingest::beats::SAMPLE_RATE) as usize).min(pcm.len());
+        std::sync::Arc::new(pcm[from..].to_vec())
+    } else {
+        pcm
+    };
     Ok(TrackAnalysis {
-        grid,
-        total: duration.min(audio_len),
+        grid: grid.map(|g| if start > 0.0 { g.from(start) } else { g }),
+        total: duration.min(audio_len - start),
         pcm,
+        start,
     })
 }
 
@@ -912,10 +968,12 @@ pub async fn plan_projects(spec: &ReelSpec, config: &Config) -> Result<Vec<ReelP
     #[allow(unused_mut)]
     let mut voiceover_segments: Option<Vec<(f64, f64, String)>> = None;
     let mut total = spec.duration;
+    let mut audio_start = 0.0;
     if let Some(track) = &spec.audio {
-        let analysis = analyze_track(track, spec.duration, config).await?;
+        let analysis = analyze_track(track, spec.duration, spec.audio_start, config).await?;
         total = analysis.total;
         grid = analysis.grid;
+        audio_start = analysis.start;
         #[allow(unused_variables)]
         let pcm = analysis.pcm;
         match &grid {
@@ -1050,7 +1108,7 @@ pub async fn plan_projects(spec: &ReelSpec, config: &Config) -> Result<Vec<ReelP
                 "nothing in the library matches {:?} confidently enough for a reel",
                 spec.prompt
             );
-            projects.push(ReelProject::new(
+            let mut project = ReelProject::new(
                 spec.prompt.clone(),
                 (spec.width, spec.height),
                 spec.frame.clone(),
@@ -1058,7 +1116,9 @@ pub async fn plan_projects(spec: &ReelSpec, config: &Config) -> Result<Vec<ReelP
                 grid.clone(),
                 &output,
                 slots,
-            ));
+            );
+            project.audio_start = audio_start;
+            projects.push(project);
         }
         return Ok(projects);
     }
@@ -1100,7 +1160,7 @@ pub async fn plan_projects(spec: &ReelSpec, config: &Config) -> Result<Vec<ReelP
         spec.prompt
     );
 
-    Ok(vec![ReelProject::new(
+    let mut project = ReelProject::new(
         spec.prompt.clone(),
         (spec.width, spec.height),
         spec.frame.clone(),
@@ -1108,7 +1168,9 @@ pub async fn plan_projects(spec: &ReelSpec, config: &Config) -> Result<Vec<ReelP
         grid,
         &spec.output,
         slots,
-    )])
+    );
+    project.audio_start = audio_start;
+    Ok(vec![project])
 }
 
 /// Plan one project from a recipe (see [`crate::recipe`]): the reel's spans
@@ -1122,18 +1184,18 @@ async fn plan_recipe(spec: &ReelSpec, use_: &RecipeUse, config: &Config) -> Resu
     use crate::recipe::Kind;
     let sections = crate::recipe::plan(&use_.recipe, &use_.params)?;
 
-    let (grid, total) = match &spec.audio {
+    let (grid, total, audio_start) = match &spec.audio {
         Some(track) => {
-            let a = analyze_track(track, spec.duration, config).await?;
+            let a = analyze_track(track, spec.duration, spec.audio_start, config).await?;
             if a.grid.is_none() {
                 eprintln!(
                     "No stable tempo in {}; the recipe is cut in fixed-length shots.",
                     track.display()
                 );
             }
-            (a.grid, a.total)
+            (a.grid, a.total, a.start)
         }
-        None => (None, spec.duration),
+        None => (None, spec.duration, 0.0),
     };
     let spans = match &grid {
         Some(g) => reel::beat_spans(g, total),
@@ -1326,6 +1388,7 @@ async fn plan_recipe(spec: &ReelSpec, use_: &RecipeUse, config: &Config) -> Resu
         slots,
     );
     project.recipe = Some(serde_json::to_value(use_).context("record the recipe")?);
+    project.audio_start = audio_start;
     Ok(project)
 }
 
@@ -1390,7 +1453,7 @@ pub async fn render_project(proj: &ReelProject, target: &RenderTarget) -> Result
     }
     let slots = proj.slots.clone();
     let output = target.path.clone();
-    let audio = proj.audio.clone();
+    let (audio, audio_start) = (proj.audio.clone(), proj.audio_start);
     let tag = proj.id.map(ProjectId::render_tag);
     let check = target.before_publish.clone();
     tokio::task::spawn_blocking(move || {
@@ -1398,7 +1461,11 @@ pub async fn render_project(proj: &ReelProject, target: &RenderTarget) -> Result
             tag: tag.as_deref(),
             check: check.as_deref(),
         };
-        reel::render(&slots, &output, w, h, fit, audio.as_deref(), &publish)
+        let music = audio.as_deref().map(|track| reel::Music {
+            track,
+            start: audio_start,
+        });
+        reel::render(&slots, &output, w, h, fit, music, &publish)
     })
     .await
     .context("render thread panicked")?
