@@ -429,13 +429,15 @@ fn render_face_crop(face: &eidetic_db::PersonFace) -> Result<Vec<u8>, ServerErro
     // A video face's coordinates are in the frame it was detected in, so
     // re-extract exactly that frame; photo faces decode the original.
     let img = match face.ts_secs {
-        Some(ts) => eidetic_ingest::video::extract_frame(&face.storage_path, ts)
-            .map_err(|e| ServerError::CropFailed(format!("{}: {e}", face.storage_path.display())))?
-            .ok_or_else(|| {
-                ServerError::CropFailed(
-                    "ffmpeg is required to crop faces out of videos".to_string(),
-                )
-            })?,
+        Some(ts) => eidetic_ingest::video::extract_frame(
+            &face.storage_path,
+            ts,
+            eidetic_ingest::video::sdr_filter(&face.storage_path),
+        )
+        .map_err(|e| ServerError::CropFailed(format!("{}: {e}", face.storage_path.display())))?
+        .ok_or_else(|| {
+            ServerError::CropFailed("ffmpeg is required to crop faces out of videos".to_string())
+        })?,
         None => eidetic_ml::image_io::load_oriented_image(&face.storage_path).map_err(|e| {
             ServerError::CropFailed(format!("{}: {e}", face.storage_path.display()))
         })?,

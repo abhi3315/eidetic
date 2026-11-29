@@ -67,17 +67,19 @@ pub fn companion_ts(ts: f64, duration_secs: Option<f64>) -> Option<f64> {
 
 /// Motion at the moment `ts` whose frame is already decoded (`frame`), by
 /// decoding its companion. `Ok(None)` = not measurable (no ffmpeg, video too
-/// short); callers store that as NULL, never as 0.
+/// short); callers store that as NULL, never as 0. `sdr` is the source's
+/// [`crate::video::sdr_filter`], so both frames are decoded alike.
 pub fn motion_at(
     path: &Path,
     frame: &DynamicImage,
     ts: f64,
     duration_secs: Option<f64>,
+    sdr: Option<&str>,
 ) -> Result<Option<f32>> {
     let Some(other_ts) = companion_ts(ts, duration_secs) else {
         return Ok(None);
     };
-    let Some(other) = crate::video::extract_frame(path, other_ts)? else {
+    let Some(other) = crate::video::extract_frame(path, other_ts, sdr)? else {
         return Ok(None);
     };
     Ok(frame_motion(frame, &other))
@@ -172,8 +174,8 @@ mod tests {
         let still = make("still.mp4", "20");
         let moving = make("moving.mp4", "t*60");
         let measure = |p: &Path| {
-            let frame = crate::video::extract_frame(p, 1.0).unwrap().unwrap();
-            motion_at(p, &frame, 1.0, Some(2.0)).unwrap().unwrap()
+            let frame = crate::video::extract_frame(p, 1.0, None).unwrap().unwrap();
+            motion_at(p, &frame, 1.0, Some(2.0), None).unwrap().unwrap()
         };
         let (s, m) = (measure(&still), measure(&moving));
         assert!(s < 0.005, "static clip measured {s}");

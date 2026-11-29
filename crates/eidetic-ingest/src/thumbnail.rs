@@ -71,11 +71,14 @@ pub fn generate_video_thumbnails(
     duration_secs: Option<f64>,
 ) -> Result<()> {
     let ts = crate::video::thumbnail_ts(duration_secs);
-    let frame = crate::video::extract_frame(src, ts)?.ok_or_else(|| Error::FrameExtract {
-        path: src.to_path_buf(),
-        ts_secs: ts,
-        detail: "ffmpeg is not installed".to_string(),
-    })?;
+    let frame =
+        crate::video::extract_frame(src, ts, crate::video::sdr_filter(src))?.ok_or_else(|| {
+            Error::FrameExtract {
+                path: src.to_path_buf(),
+                ts_secs: ts,
+                detail: "ffmpeg is not installed".to_string(),
+            }
+        })?;
     generate_thumbnails_from_image(&frame, hash, library_dir)
 }
 

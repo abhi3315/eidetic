@@ -2923,3 +2923,100 @@ fn the_look_grades_preview_tiles_like_the_render() {
     let spread = r.max(g).max(b) - r.min(g).min(b);
     assert!(spread < 12, "mono tile still coloured: {:?}", [r, g, b]);
 }
+
+/// An iPhone's default HDR (HLG, BT.2020, 10-bit) is tone-mapped to SDR
+/// BT.709 in the render and its preview. Left as decoded it came out grey
+/// and still tagged HLG, and a reel opening on it was tagged HLG throughout,
+/// its SDR clips included (found on real iPhone 4K60 footage).
+#[test]
+fn hdr_video_is_tone_mapped_and_the_reel_is_tagged_sdr() {
+    if eidetic_ingest::video::ffmpeg().is_none() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let home = scratch();
+    let dir = home.path();
+    let arg = |p: &Path| p.to_str().unwrap().to_string();
+    let lib = library(dir);
+    let hlg = lib.join("hlg.mp4");
+    // A green that, read as SDR, decodes to about (44, 147, 75); tone-mapped
+    // from BT.2020 it is far more saturated, about (0, 149, 58).
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x30A050:s=160x90:r=30:d=2",
+        "-vf",
+        "setparams=color_trc=arib-std-b67:color_primaries=bt2020:colorspace=bt2020nc",
+        "-pix_fmt",
+        "yuv420p10le",
+        &arg(&hlg),
+    ]);
+    let sdr = lib.join("sdr.mp4");
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=size=160x90:rate=30:duration=2",
+        "-pix_fmt",
+        "yuv420p",
+        &arg(&sdr),
+    ]);
+    let clip = |source: &Path| SlotSpec {
+        source: source.to_path_buf(),
+        kind: "video",
+        start: 0.2,
+        duration: 1.0,
+        transition_in: json!("cut"),
+    };
+    let mut mcp = Mcp::start(dir);
+    // Cover keeps the picture plain; blur exercises the 10-bit overlay.
+    for frame in ["cover", "blur"] {
+        let project = write_project(dir, (180, 320), frame, &[clip(&hlg), clip(&sdr)]);
+        std::fs::remove_file(dir.join("reel.mp4")).ok();
+        mcp.call("render", json!({"project": arg(&project)}))
+            .unwrap_or_else(|e| panic!("{frame}: {e}"));
+        let reel = dir.join("reel.mp4");
+        let ffprobe = eidetic_ingest::video::ffprobe().unwrap();
+        let out = Command::new(ffprobe)
+            .args(["-v", "error", "-select_streams", "v:0"])
+            .args(["-show_entries", "stream=color_transfer,color_primaries"])
+            .args(["-of", "csv=p=0"])
+            .arg(&reel)
+            .output()
+            .unwrap();
+        let tags = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert!(
+            !tags.contains("arib") && !tags.contains("bt2020"),
+            "{frame}: {tags}"
+        );
+        assert_eq!(video_format(&reel), "High,yuv420p", "{frame}");
+        // The middle of the first (HDR) slot, at the centre of the frame.
+        let [r, g, _] = centre_pixel(&reel, 0.5);
+        assert!(r < 25 && g > 110, "{frame}: not tone-mapped: r={r} g={g}");
+    }
+}
+
+/// RGB of the centre pixel of `video`'s frame at `at` seconds.
+fn centre_pixel(video: &Path, at: f64) -> [u8; 3] {
+    let ffmpeg = eidetic_ingest::video::ffmpeg().unwrap();
+    let out = Command::new(ffmpeg)
+        .args(["-v", "error", "-ss", &format!("{at}")])
+        .arg("-i")
+        .arg(video)
+        .args([
+            "-frames:v",
+            "1",
+            "-vf",
+            "crop=2:2:(iw-2)/2:(ih-2)/2,format=rgb24",
+        ])
+        .args(["-f", "rawvideo", "-"])
+        .output()
+        .unwrap();
+    assert!(
+        out.stdout.len() >= 3,
+        "no frame at {at}s of {}",
+        video.display()
+    );
+    [out.stdout[0], out.stdout[1], out.stdout[2]]
+}

@@ -693,17 +693,21 @@ async fn main() -> anyhow::Result<()> {
                             // reported as an error, and retried next run.
                             let mut frames = Vec::with_capacity(timestamps.len());
                             let mut first_err = None;
+                            let sdr = eidetic_ingest::video::sdr_filter(&path);
                             for ts in timestamps {
-                                let frame = match eidetic_ingest::video::extract_frame(&path, ts) {
-                                    // The file wedges the decoder: every
-                                    // remaining timestamp would wait out the
-                                    // same deadline.
-                                    Err(e @ eidetic_ingest::Error::SubprocessTimeout { .. }) => {
-                                        first_err = first_err.or(Some(e.to_string()));
-                                        break;
-                                    }
-                                    other => other,
-                                };
+                                let frame =
+                                    match eidetic_ingest::video::extract_frame(&path, ts, sdr) {
+                                        // The file wedges the decoder: every
+                                        // remaining timestamp would wait out the
+                                        // same deadline.
+                                        Err(
+                                            e @ eidetic_ingest::Error::SubprocessTimeout { .. },
+                                        ) => {
+                                            first_err = first_err.or(Some(e.to_string()));
+                                            break;
+                                        }
+                                        other => other,
+                                    };
                                 let result = frame
                                     .map_err(|e| e.to_string())
                                     .and_then(|f| {
@@ -717,7 +721,7 @@ async fn main() -> anyhow::Result<()> {
                                         // motion NULL; it never fails the
                                         // frame or reads as a still shot.
                                         let motion = eidetic_ingest::motion::motion_at(
-                                            &path, &frame, ts, duration,
+                                            &path, &frame, ts, duration, sdr,
                                         )
                                         .ok()
                                         .flatten();
@@ -1105,21 +1109,23 @@ async fn main() -> anyhow::Result<()> {
                                     // decodable frame reports its first error.
                                     let mut per_ts = Vec::new();
                                     let mut first_err = None;
+                                    let sdr = eidetic_ingest::video::sdr_filter(&path);
                                     for ts in timestamps {
-                                        let frame =
-                                            match eidetic_ingest::video::extract_frame(&path, ts) {
-                                                // A wedged decoder: the rest would
-                                                // wait out the same deadline.
-                                                Err(
-                                                    e @ eidetic_ingest::Error::SubprocessTimeout {
-                                                        ..
-                                                    },
-                                                ) => {
-                                                    first_err = first_err.or(Some(e.to_string()));
-                                                    break;
-                                                }
-                                                other => other,
-                                            };
+                                        let frame = match eidetic_ingest::video::extract_frame(
+                                            &path, ts, sdr,
+                                        ) {
+                                            // A wedged decoder: the rest would
+                                            // wait out the same deadline.
+                                            Err(
+                                                e @ eidetic_ingest::Error::SubprocessTimeout {
+                                                    ..
+                                                },
+                                            ) => {
+                                                first_err = first_err.or(Some(e.to_string()));
+                                                break;
+                                            }
+                                            other => other,
+                                        };
                                         let result = frame
                                             .map_err(|e| e.to_string())
                                             .and_then(|f| {
@@ -2372,8 +2378,9 @@ async fn backfill_sideways_scores(
         let timestamps = video.timestamps.clone();
         let (back, results) = tokio::task::spawn_blocking(move || {
             let mut results: Vec<(f64, Option<[f32; 3]>)> = Vec::new();
+            let sdr = eidetic_ingest::video::sdr_filter(&path);
             for ts in timestamps {
-                let frame = match eidetic_ingest::video::extract_frame(&path, ts) {
+                let frame = match eidetic_ingest::video::extract_frame(&path, ts, sdr) {
                     // A wedged decoder would wait out the same deadline at
                     // every remaining moment; those stay unscored.
                     Err(eidetic_ingest::Error::SubprocessTimeout { .. }) => break,
@@ -2438,14 +2445,15 @@ async fn backfill_motion_scores(repo: &eidetic_db::AssetsRepo) -> anyhow::Result
         let path = video.storage_path.clone();
         let (duration, timestamps) = (video.duration_secs, video.timestamps.clone());
         let results = tokio::task::spawn_blocking(move || {
+            let sdr = eidetic_ingest::video::sdr_filter(&path);
             timestamps
                 .into_iter()
                 .map(|ts| {
-                    let motion = eidetic_ingest::video::extract_frame(&path, ts)
+                    let motion = eidetic_ingest::video::extract_frame(&path, ts, sdr)
                         .ok()
                         .flatten()
                         .and_then(|frame| {
-                            eidetic_ingest::motion::motion_at(&path, &frame, ts, duration)
+                            eidetic_ingest::motion::motion_at(&path, &frame, ts, duration, sdr)
                                 .ok()
                                 .flatten()
                         });
