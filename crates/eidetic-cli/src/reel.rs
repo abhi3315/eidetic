@@ -1408,6 +1408,74 @@ fn pulse_spans(grid: &BeatGrid, total_secs: f64) -> Vec<(f64, f64)> {
     spans
 }
 
+/// Fewer cuts when the footage is thin: while `spans` outnumber the
+/// `clips` that could fill them, merge a split back into one shot. On bar
+/// grids that is a high-energy bar's two halves; on beat grids, two
+/// consecutive 2-beat hot spans. The merges are spread evenly through the
+/// candidates, so the drops keep some fast cuts rather than going all-slow
+/// at one end. Found on a real 27-clip iPhone library: a 30 s reel on a loud
+/// track cut every 0.92 s for 22 of its 27 shots and showed 10 clips twice,
+/// where a person editing would hold each clip for a bar.
+pub fn fit_supply(spans: Vec<Span>, grid: &BeatGrid, clips: usize) -> Vec<Span> {
+    let excess = spans.len().saturating_sub(clips.max(1));
+    if excess == 0 {
+        return spans;
+    }
+    let candidates: Vec<usize> = if grid.downbeats_inferred() && !grid.downbeats.is_empty() {
+        (0..spans.len().saturating_sub(1))
+            .filter(|&i| spans[i].on_downbeat && !spans[i + 1].on_downbeat)
+            .collect()
+    } else {
+        let hot = hot_spans(&spans, grid);
+        let mut pairs = Vec::new();
+        let mut i = 0;
+        while i + 1 < spans.len() {
+            if hot[i] && hot[i + 1] {
+                pairs.push(i);
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        pairs
+    };
+    let m = excess.min(candidates.len());
+    if m == 0 {
+        return spans;
+    }
+    // m of the candidates, evenly spaced (distinct, as candidates/m >= 1).
+    let merge: Vec<usize> = (0..m)
+        .map(|k| candidates[(2 * k + 1) * candidates.len() / (2 * m)])
+        .collect();
+    let mut out = Vec::with_capacity(spans.len() - m);
+    let mut i = 0;
+    while i < spans.len() {
+        if merge.contains(&i) {
+            out.push(Span {
+                end: spans[i + 1].end,
+                ..spans[i]
+            });
+            i += 2;
+        } else {
+            out.push(spans[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// How many different assets the `pools`' strong prefixes hold: the most
+/// shots a reel can cut without showing a clip twice.
+pub fn distinct_clips<'a>(pools: impl IntoIterator<Item = &'a [SearchResult]>) -> usize {
+    let mut seen = std::collections::HashSet::new();
+    for pool in pools {
+        for r in strong_prefix(pool) {
+            seen.insert(r.id);
+        }
+    }
+    seen.len()
+}
+
 /// Seconds a crossfade takes at an energy-section boundary.
 const SECTION_FADE_SECS: f64 = 0.5;
 
@@ -1446,7 +1514,11 @@ pub fn plan_synced(
     focus: &HashMap<AssetId, f64>,
     signals: &Signals,
 ) -> Vec<Slot> {
-    let spans = beat_spans(grid, total_secs);
+    let spans = fit_supply(
+        beat_spans(grid, total_secs),
+        grid,
+        distinct_clips([results]),
+    );
     let hot = hot_spans(&spans, grid);
     // One pool, two sections: calm spans and hot ones (motion-weighted).
     let calm = SectionPrefs {
@@ -2329,6 +2401,45 @@ mod tests {
 
     fn starts(spans: &[Span]) -> Vec<f64> {
         spans.iter().map(|s| s.start).collect()
+    }
+
+    /// Thin footage merges split bars back, evenly through the drop; enough
+    /// footage changes nothing.
+    #[test]
+    fn fit_supply_merges_split_bars_only_while_clips_run_short() {
+        let mut grid = inferred_grid(20.0, (0..40).step_by(4).collect());
+        grid.high_energy = vec![(0.0, 20.0)];
+        let spans = beat_spans(&grid, 16.0);
+        // Eight 2 s bars, each split at its middle beat: 16 one-second spans.
+        assert_eq!(spans.len(), 16);
+        assert_eq!(fit_supply(spans.clone(), &grid, 16), spans);
+        assert_eq!(fit_supply(spans.clone(), &grid, 40), spans);
+
+        let fitted = fit_supply(spans.clone(), &grid, 12);
+        assert_eq!(fitted.len(), 12);
+        // Four whole bars, spread evenly (bars 1, 3, 5 and 7 of 8)...
+        let whole: Vec<f64> = fitted
+            .iter()
+            .filter(|s| s.end - s.start > 1.5)
+            .map(|s| s.start)
+            .collect();
+        assert_eq!(whole, vec![2.0, 6.0, 10.0, 14.0]);
+        // ...and the reel still covers the same time, on the same bar lines.
+        assert_eq!(fitted.last().unwrap().end, 16.0);
+        assert!(fitted.windows(2).all(|w| w[0].end == w[1].start));
+
+        // Never below one span per bar: there is nothing left to merge.
+        assert_eq!(fit_supply(spans, &grid, 3).len(), 8);
+    }
+
+    #[test]
+    fn fit_supply_pairs_hot_beat_spans_without_bars() {
+        let grid = hot_grid();
+        // [0,2) [2,4) | hot [4,5) [5,6) [6,7) [7,8) | [8,10) [10,12)
+        let spans = beat_spans(&grid, 12.0);
+        assert_eq!(spans.len(), 8);
+        let fitted = fit_supply(spans, &grid, 6);
+        assert_eq!(starts(&fitted), vec![0.0, 2.0, 4.0, 6.0, 8.0, 10.0]);
     }
 
     #[test]

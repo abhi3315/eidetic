@@ -1331,6 +1331,19 @@ async fn plan_recipe(
         "nothing in the library matches the recipe {:?}",
         use_.recipe.name
     );
+    // Fewer cuts when the footage is thin (reel::fit_supply). Merging moves
+    // span boundaries, so the sections are assigned again.
+    let (spans, hot, section_of) = match &grid {
+        Some(g) => {
+            let clips = reel::distinct_clips(pools.iter().map(Vec::as_slice));
+            let spans = reel::fit_supply(spans, g, clips);
+            let hot = reel::hot_spans(&spans, g);
+            let starts: Vec<f64> = spans.iter().map(|s| s.start).collect();
+            let section_of = crate::recipe::assign(&sections, &starts, &hot, total);
+            (spans, hot, section_of)
+        }
+        None => (spans, hot, section_of),
+    };
     let scenes = fetch_scenes(&repo, &union).await?;
     let signals = load_signals(&repo, model_id, &result_keys(&union)).await?;
     let focus = framing_focus(config, &repo, &union).await?;
