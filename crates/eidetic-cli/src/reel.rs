@@ -341,6 +341,9 @@ pub struct Signals {
     moments: HashMap<(AssetId, Option<u64>), Moment>,
     /// The model's thresholds; repeats read the near-duplicate ones.
     thresholds: eidetic_ml::Similarity,
+    /// Assets whose orientation is in doubt: flagged as maybe sideways or
+    /// upside down, not confidently enough to turn. Picks defer them.
+    doubtful: std::collections::HashSet<AssetId>,
 }
 
 /// Tests only: production code always says which model it compares.
@@ -357,11 +360,21 @@ impl Signals {
         Signals {
             moments: HashMap::new(),
             thresholds: eidetic_ml::similarity(model_id),
+            doubtful: std::collections::HashSet::new(),
         }
     }
 
     pub fn insert(&mut self, at: MomentRef, moment: Moment) {
         self.moments.insert(at.key(), moment);
+    }
+
+    /// Note that `asset`'s orientation is in doubt (see `doubtful`).
+    pub fn mark_doubtful(&mut self, asset: AssetId) {
+        self.doubtful.insert(asset);
+    }
+
+    pub fn is_doubtful(&self, asset: AssetId) -> bool {
+        self.doubtful.contains(&asset)
     }
 
     pub fn get(&self, at: MomentRef) -> Option<&Moment> {
@@ -771,10 +784,14 @@ fn pick(
     signals: &Signals,
     value: impl Fn(usize) -> f64,
 ) -> Option<usize> {
+    // A repeat of a placed shot comes last, then a shot whose orientation
+    // is in doubt (it may render on its side), then by value.
     (0..pool.len()).filter(|&j| !used[j]).min_by(|&a, &b| {
         let dup = |j: usize| signals.repeats_any(MomentRef::of_hit(&pool[j]), chosen);
+        let doubt = |j: usize| signals.is_doubtful(pool[j].id);
         dup(a)
             .cmp(&dup(b))
+            .then(doubt(a).cmp(&doubt(b)))
             .then(value(b).total_cmp(&value(a)))
             .then(a.cmp(&b))
     })
@@ -2428,6 +2445,38 @@ mod tests {
     }
 
     /// Thin footage merges split bars back, evenly through the drop; enough
+    /// A shot whose orientation is only in doubt is picked after sure ones,
+    /// even when it matches better, but still before a repeat of a placed
+    /// shot.
+    #[test]
+    fn picks_defer_doubtful_orientation_but_not_below_repeats() {
+        let pool = vec![
+            hit(0.5, None, None),
+            hit(0.4, None, None),
+            hit(0.3, None, None),
+        ];
+        let mut signals = Signals::default();
+        assert_eq!(diverse_order(&pool, &signals), vec![0, 1, 2]);
+        signals.mark_doubtful(pool[0].id);
+        assert_eq!(diverse_order(&pool, &signals), vec![1, 2, 0]);
+
+        // A repeat of shot 1 (same embedding) now sorts after the doubtful
+        // shot: a repeated scene is a sure flaw, a doubtful one a maybe.
+        let same = vec![1.0, 0.0];
+        for (j, v) in [(1, same.clone()), (2, same), (0, vec![0.0, 1.0])] {
+            let r = MomentRef::of_hit(&pool[j]);
+            signals.insert(
+                r,
+                Moment {
+                    frame: None,
+                    embedding: Some(v),
+                    motion: None,
+                },
+            );
+        }
+        assert_eq!(diverse_order(&pool, &signals), vec![1, 0, 2]);
+    }
+
     /// Repeats compare at the model's thresholds: under so400m two photos
     /// need 0.946, a pair with a video frame only 0.91 (it scores frames
     /// lower than base and photos higher); base uses 0.92 for both.
