@@ -4,6 +4,7 @@
   "description": "A family reel: everyone together at the start, everyday moments while it is calm, kids running and play on the drops, a hug or a group picture to finish.",
   "transition": "cut",
   "look": "warm",
+  "order": "time",
   "sections": [
     {
       "role": "opening",

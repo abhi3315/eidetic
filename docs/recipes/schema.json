@@ -51,6 +51,13 @@
         }
       ]
     },
+    "Order": {
+      "enum": [
+        "score",
+        "time"
+      ],
+      "type": "string"
+    },
     "Param": {
       "additionalProperties": false,
       "properties": {
@@ -157,6 +164,10 @@
     "name": {
       "description": "Short name, e.g. \"Trip montage\".",
       "type": "string"
+    },
+    "order": {
+      "$ref": "#/$defs/Order",
+      "description": "How shots are ordered once chosen: `score` (default) leaves them\nwhere the planner put them; `time` puts the reel in the order the\nshots were taken, a story from first to last, keeping the opening\nshot, each drop's hero and the last shot in place."
     },
     "params": {
       "additionalProperties": {

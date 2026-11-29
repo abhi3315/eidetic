@@ -1348,6 +1348,10 @@ async fn plan_recipe(
     };
     let scenes = fetch_scenes(&repo, &union).await?;
     let signals = load_signals(&repo, model_id, &result_keys(&union)).await?;
+    let taken: std::collections::HashMap<_, _> = union
+        .iter()
+        .filter_map(|r| Some((r.id, r.date_taken?)))
+        .collect();
     let focus = framing_focus(config, &repo, &union).await?;
 
     // First picks: each drop's hero, then the hook, then the last shot.
@@ -1397,6 +1401,9 @@ async fn plan_recipe(
             focus: &focus,
             signals: &signals,
         });
+        if use_.recipe.order == crate::recipe::Order::Time {
+            reel::order_by_time(&mut slots, &priority, &taken);
+        }
         if v > 0 {
             reel::restyle(&mut slots, v);
         }

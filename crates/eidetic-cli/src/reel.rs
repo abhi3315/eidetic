@@ -1592,6 +1592,7 @@ pub fn plan_synced(
         transition: Transition::Cut,
     };
     let section: Vec<usize> = hot.iter().map(|&h| usize::from(h)).collect();
+    let heroes = hero_spans(&spans, &hot, grid);
     plan_sections(&SectionPlan {
         spans: &spans,
         section: &section,
@@ -1603,12 +1604,60 @@ pub fn plan_synced(
                 ..calm
             },
         ],
-        priority: &hero_spans(&spans, &hot, grid),
+        priority: &heroes,
         library_dir,
         scenes,
         focus,
         signals,
     })
+}
+
+/// Story order (a recipe's `"order": "time"`): the reel's shots go in the
+/// order they were taken, so a trip reel runs from the first morning to the
+/// last night instead of by match score. Spans in `keep` (the hook, each
+/// drop's hero, the last shot) keep their shot, and so does a shot with no
+/// capture time. Shots trade only between spans whose lengths differ by at
+/// most a frame (bars come out 0.92 or 0.94 s), so the beat sync is
+/// untouched; a clip moved into a longer span starts that much earlier, so
+/// it still ends inside its own footage. Each span keeps its own joint. On
+/// the trip library this took a 27-shot montage from 10 steps back in time
+/// to 2.
+pub fn order_by_time(
+    slots: &mut [Slot],
+    keep: &[usize],
+    taken: &HashMap<AssetId, chrono::DateTime<chrono::Utc>>,
+) {
+    const FRAME: f64 = 1.0 / 30.0 + 1e-6;
+    let mut movable: Vec<usize> = (0..slots.len())
+        .filter(|i| !keep.contains(i) && taken.contains_key(&slots[*i].asset))
+        .collect();
+    movable.sort_by(|&a, &b| slots[a].duration.total_cmp(&slots[b].duration));
+    // Runs of lengths within a frame of the run's first trade shots.
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for i in movable {
+        match groups.last_mut() {
+            Some(g) if slots[i].duration - slots[g[0]].duration <= FRAME => g.push(i),
+            _ => groups.push(vec![i]),
+        }
+    }
+    for mut positions in groups {
+        positions.sort_unstable();
+        let mut shots: Vec<Slot> = positions.iter().map(|&i| slots[i].clone()).collect();
+        shots.sort_by_key(|s| taken[&s.asset]);
+        for (&i, shot) in positions.iter().zip(shots) {
+            let (duration, joint) = (slots[i].duration, slots[i].transition_in);
+            let start = match shot.kind {
+                SlotKind::Video => (shot.start - (duration - shot.duration).max(0.0)).max(0.0),
+                SlotKind::Photo | SlotKind::PhotoScenic => shot.start,
+            };
+            slots[i] = Slot {
+                start,
+                duration,
+                transition_in: joint,
+                ..shot
+            };
+        }
+    }
 }
 
 /// How far into a reel its first drop should land when the music start is
@@ -2466,6 +2515,63 @@ mod tests {
 
     fn starts(spans: &[Span]) -> Vec<f64> {
         spans.iter().map(|s| s.start).collect()
+    }
+
+    /// Story order: spans of one length (to a frame) get their shots in
+    /// capture order across the reel; kept spans, other lengths and undated
+    /// shots stay put, and every span keeps its own joint.
+    #[test]
+    fn order_by_time_sorts_equal_spans_across_the_reel() {
+        use chrono::TimeZone;
+        let day = |d: u32| chrono::Utc.with_ymd_and_hms(2023, 6, d, 12, 0, 0).unwrap();
+        let hits: Vec<SearchResult> = (0..6).map(|_| hit(0.5, Some(1.0), Some(10.0))).collect();
+        let mut slots: Vec<Slot> = hits.iter().map(|h| video_slot(h, 1.0, 2.0, None)).collect();
+        slots[5].duration = 1.0; // another length
+        for (i, s) in slots.iter_mut().enumerate() {
+            s.transition_in = if i % 2 == 0 {
+                Transition::Cut
+            } else {
+                Transition::Crossfade { secs: 0.3 }
+            };
+        }
+        // Taken: 0 day 9 (kept), 1 day 8, 2 day 3, 3 undated, 4 day 1, 5 day 2.
+        let taken: HashMap<AssetId, chrono::DateTime<chrono::Utc>> =
+            [(0, 9), (1, 8), (2, 3), (4, 1), (5, 2)]
+                .into_iter()
+                .map(|(i, d)| (hits[i].id, day(d)))
+                .collect();
+        let joints: Vec<Transition> = slots.iter().map(|s| s.transition_in).collect();
+        order_by_time(&mut slots, &[0], &taken);
+        let order: Vec<usize> = slots
+            .iter()
+            .map(|s| hits.iter().position(|h| h.id == s.asset).unwrap())
+            .collect();
+        assert_eq!(order, vec![0, 4, 2, 3, 1, 5]);
+        assert_eq!(
+            slots.iter().map(|s| s.transition_in).collect::<Vec<_>>(),
+            joints
+        );
+    }
+
+    /// Bars come out a frame apart (0.92 / 0.94 s): they still trade, and a
+    /// clip moved into the longer span starts that much earlier, so it ends
+    /// where it did, inside its footage.
+    #[test]
+    fn order_by_time_trades_within_a_frame_and_keeps_clips_in_their_footage() {
+        use chrono::TimeZone;
+        let day = |d: u32| chrono::Utc.with_ymd_and_hms(2023, 6, d, 12, 0, 0).unwrap();
+        let hits: Vec<SearchResult> = (0..2).map(|_| hit(0.5, Some(1.0), Some(10.0))).collect();
+        let mut slots = vec![
+            video_slot(&hits[0], 3.0, 0.94, None),
+            video_slot(&hits[1], 5.0, 0.92, None),
+        ];
+        let taken: HashMap<_, _> = [(hits[0].id, day(2)), (hits[1].id, day(1))]
+            .into_iter()
+            .collect();
+        order_by_time(&mut slots, &[], &taken);
+        assert_eq!(slots[0].asset, hits[1].id, "the earlier shot moves first");
+        assert!((slots[0].duration - 0.94).abs() < 1e-9 && (slots[0].start - 4.98).abs() < 1e-9);
+        assert!((slots[1].duration - 0.92).abs() < 1e-9 && (slots[1].start - 3.0).abs() < 1e-9);
     }
 
     /// A shot whose orientation is only in doubt is picked after sure ones,

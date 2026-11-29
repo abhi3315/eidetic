@@ -4,6 +4,7 @@
   "description": "A travel reel: open wide on the landscape, wander through the place on the calm parts, cut to the action on the drops, close on the people you went with.",
   "transition": "cut",
   "look": "vivid",
+  "order": "time",
   "sections": [
     {
       "role": "opening",
