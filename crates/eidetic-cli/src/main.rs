@@ -52,10 +52,11 @@ enum Command {
         /// and changes no embedding.
         #[arg(long)]
         backfill_motion: bool,
-        /// Only score already-embedded video moments for sideways content
-        /// (clips filmed with orientation lock on, whose picture lies on its
-        /// side): embedded before the scores existed. Needs ffmpeg and loads
-        /// the embedding model; changes no embedding.
+        /// Only score already-embedded video moments for sideways or
+        /// upside-down content (clips whose picture lies on its side or is
+        /// upside down while their metadata says upright): embedded before
+        /// the scores existed. Needs ffmpeg and loads the embedding model;
+        /// changes no embedding.
         #[arg(long, conflicts_with = "backfill_motion")]
         backfill_sideways: bool,
     },
@@ -616,7 +617,8 @@ async fn main() -> anyhow::Result<()> {
                     .len();
                 if unscored > 0 {
                     eprintln!(
-                        "{unscored} embedded video(s) were never checked for sideways content; \
+                        "{unscored} embedded video(s) were never checked for sideways or \
+                         upside-down content; \
                          `eidetic embed --backfill-sideways` scores them (reels cannot turn \
                          them upright until then)."
                     );
@@ -2377,7 +2379,7 @@ async fn backfill_sideways_scores(
         let path = video.storage_path.clone();
         let timestamps = video.timestamps.clone();
         let (back, results) = tokio::task::spawn_blocking(move || {
-            let mut results: Vec<(f64, Option<[f32; 3]>)> = Vec::new();
+            let mut results: Vec<(f64, Option<[f32; 4]>)> = Vec::new();
             let sdr = eidetic_ingest::video::sdr_filter(&path);
             for ts in timestamps {
                 let frame = match eidetic_ingest::video::extract_frame(&path, ts, sdr) {
@@ -2397,7 +2399,7 @@ async fn backfill_sideways_scores(
         .await
         .context("sideways thread panicked")?;
         embedder = back;
-        let ok: Vec<(f64, [f32; 3])> = results
+        let ok: Vec<(f64, [f32; 4])> = results
             .iter()
             .filter_map(|(ts, s)| s.map(|s| (*ts, s)))
             .collect();
