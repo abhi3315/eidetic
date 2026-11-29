@@ -98,8 +98,11 @@ pub const SO400M_MODEL: &str =
 ///
 /// Each entry holds the video thresholds, then the photo thresholds when one
 /// frame is reliable enough to judge. Photos (so400m only): the 233-photo trip library ranked by quarter-turn
-/// margin and checked by eye. The 12 photos at or above +0.016 were all
-/// sideways, and the first upright one (a dog) scored +0.0151. Between 0.006
+/// margin and checked by eye. The 12 photos at or above +0.0163 were all
+/// sideways; the strongest upright ones, a cat and a dog, scored +0.0151.
+/// `turn_at` sits at 0.018, a little clear of them (11 of the 12 turn, the
+/// 12th is hinted): one library, no held-out check, so expect the odd false
+/// turn elsewhere; it shows in the cut list and `reel edit --rotate` undoes it. Between 0.006
 /// and 0.016 most were sideways, mixed with pets and flat-lays shot from
 /// above, which have no upright, so they only get hints. No photo was upside
 /// down, and flat-lays reach +0.007 upside down, so photos turn 180° only
@@ -125,7 +128,7 @@ const CALIBRATIONS: [(&str, Calibration, Option<Calibration>); 2] = [
             flip_hint_at: 0.005,
         },
         Some(Calibration {
-            turn_at: 0.016,
+            turn_at: 0.018,
             hint_at: 0.006,
             flip_at: 0.02,
             flip_hint_at: 0.02,
@@ -277,7 +280,7 @@ mod tests {
     fn only_so400m_checks_photos() {
         assert!(photo_calibration(BASE_MODEL).is_none());
         let p = photo_calibration(SO400M_MODEL).expect("so400m photos are calibrated");
-        // The upright dog at +0.0151 is a hint, the weakest sure photo a turn.
+        // The upright cat at +0.0151 is a hint, a clearly sideways photo a turn.
         let dog = SidewaysScores {
             as_is: 0.02,
             cw: 0.03,
@@ -292,7 +295,7 @@ mod tests {
             })
         );
         let sure = SidewaysScores {
-            as_is: 0.02,
+            as_is: 0.025,
             cw: 0.03,
             ccw: 0.0037,
             upside_down: 0.0,

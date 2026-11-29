@@ -52,11 +52,11 @@ enum Command {
         /// and changes no embedding.
         #[arg(long)]
         backfill_motion: bool,
-        /// Only score already-embedded video moments for sideways or
-        /// upside-down content (clips whose picture lies on its side or is
-        /// upside down while their metadata says upright): embedded before
-        /// the scores existed. Needs ffmpeg and loads the embedding model;
-        /// changes no embedding.
+        /// Only score already-embedded video moments, and photos under a
+        /// model with photo thresholds (so400m), for sideways or upside-down
+        /// content (a picture on its side or upside down while its metadata
+        /// says upright): embedded before the scores existed. Loads the
+        /// embedding model, and needs ffmpeg for videos; changes no embedding.
         #[arg(long, conflicts_with = "backfill_motion")]
         backfill_sideways: bool,
     },
@@ -630,12 +630,19 @@ async fn main() -> anyhow::Result<()> {
                     .await
                     .context("failed to count unscored video moments")?
                     .len();
-                if unscored > 0 {
+                let photos = if eidetic_ml::orientation::photo_calibration(model_id).is_some() {
+                    repo.fetch_photo_sideways_backlog(model_id)
+                        .await
+                        .context("failed to count unscored photos")?
+                        .len()
+                } else {
+                    0
+                };
+                if unscored + photos > 0 {
                     eprintln!(
-                        "{unscored} embedded video(s) have not been checked for sideways \
-                         or upside-down content; \
-                         `eidetic embed --backfill-sideways` scores them (reels cannot turn \
-                         them upright until then)."
+                        "{unscored} embedded video(s) and {photos} photo(s) have not been checked \
+                         for sideways or upside-down content; `eidetic embed --backfill-sideways` \
+                         scores them (reels cannot turn them upright until then)."
                     );
                 }
             }
@@ -2392,11 +2399,12 @@ async fn reel_edit(
 
 /// `eidetic embed --backfill-sideways`: score embedded video moments of the
 /// active model that have no orientation scores, or none for upside-down
-/// content (scored before migration 013). Each moment's frame is decoded
-/// again and embedded four ways (as it is, turned a quarter either way and
-/// turned 180°) and all four scores are written; stored embeddings are
-/// untouched. A moment that cannot be decoded stays unscored
-/// and is listed again next run.
+/// content (scored before migration 013), and, under a model with photo
+/// thresholds, its unscored photos (migration 014). Each frame or photo is
+/// decoded again and embedded four ways (as it is, turned a quarter either
+/// way and turned 180°) and all four scores are written; stored embeddings
+/// are untouched. One that cannot be decoded stays unscored and is listed
+/// again next run.
 async fn backfill_sideways_scores(
     repo: &eidetic_db::AssetsRepo,
     models_dir: &std::path::Path,
@@ -2423,23 +2431,39 @@ async fn backfill_sideways_scores(
     } else {
         Vec::new()
     };
+    let checks_photos = eidetic_ml::orientation::photo_calibration(model_id).is_some();
     if backlog.is_empty() && photos.is_empty() {
-        println!("Every embedded video moment and photo already has its orientation scores.");
+        println!(
+            "Every embedded video moment{} already has its orientation scores.",
+            if checks_photos { " and photo" } else { "" }
+        );
         return Ok(());
     }
-    if !backlog.is_empty() && eidetic_ingest::video::ffmpeg().is_none() {
+    // Photos need no ffmpeg: score them, and skip the videos with a note.
+    let videos_need_ffmpeg = !backlog.is_empty() && eidetic_ingest::video::ffmpeg().is_none();
+    if videos_need_ffmpeg && photos.is_empty() {
         anyhow::bail!(
             "sideways backfill needs ffmpeg for videos; install it (or set EIDETIC_FFMPEG_PATH) \
              and re-run"
         );
     }
+    let backlog = if videos_need_ffmpeg {
+        eprintln!(
+            "ffmpeg is not installed: scoring photos only; install it (or set \
+             EIDETIC_FFMPEG_PATH) and re-run for the {} video(s).",
+            backlog.len()
+        );
+        Vec::new()
+    } else {
+        backlog
+    };
     let models_dir = models_dir.to_path_buf();
     let mut embedder =
         tokio::task::spawn_blocking(move || eidetic_ml::SiglipEmbedder::load(&models_dir))
             .await
             .context("model load thread panicked")?
             .context("failed to load the embedding model")?;
-    let total = backlog.len() + photos.len();
+    let (done, total) = (photos.len(), backlog.len() + photos.len());
     let (mut scored, mut unscorable) = (0usize, 0usize);
     for (i, (id, path)) in photos.into_iter().enumerate() {
         let decode = path.clone();
@@ -2466,7 +2490,6 @@ async fn backfill_sideways_scores(
         }
         println!("[{}/{total}] {}", i + 1, path.display());
     }
-    let done = total - backlog.len();
     for (i, video) in backlog.into_iter().enumerate() {
         let path = video.storage_path.clone();
         let timestamps = video.timestamps.clone();

@@ -1756,10 +1756,10 @@ async fn stand_upright(repo: &AssetsRepo, model_id: &str, slots: &mut [Slot]) ->
                     .collect();
                 SidewaysScores::mean(&frames).and_then(|m| m.verdict(&cal))
             }
-            (_, Some(pc)) => photo_scores
-                .get(&slot.asset)
-                .and_then(|&row| SidewaysScores::from_row(row).verdict(pc)),
-            (_, None) => None,
+            // `checked` kept photos only when photo thresholds exist.
+            (_, pc) => photo_scores.get(&slot.asset).and_then(|&row| {
+                SidewaysScores::from_row(row).verdict(pc.expect("checked photos have thresholds"))
+            }),
         };
         slot.sideways = verdict.map(|v| reel::SidewaysNote {
             turn_cw: v.turn_cw,
@@ -3032,7 +3032,7 @@ mod tests {
     }
 
     /// Photo slots under so400m: a photo whose one score clears the photo
-    /// turn threshold is turned, a borderline one (like the upright dog at
+    /// turn threshold is turned, a borderline one (like the upright cat at
     /// +0.0151) only hinted; under base, photos are not checked.
     #[tokio::test]
     async fn stand_upright_checks_photos_only_with_photo_thresholds() {
@@ -3044,10 +3044,10 @@ mod tests {
         for n in 0..2u8 {
             let asset = eidetic_db::NewAsset {
                 hash: format!("{n:02x}").repeat(32),
-                original_filename: format!("v{n}"),
-                storage_path: dir.path().join(format!("v{n}")),
+                original_filename: format!("p{n}.jpg"),
+                storage_path: dir.path().join(format!("p{n}.jpg")),
                 file_size: 1,
-                mime_type: Some("video/mp4".into()),
+                mime_type: Some("image/jpeg".into()),
                 date_taken: None,
                 latitude: None,
                 longitude: None,
@@ -3070,7 +3070,7 @@ mod tests {
                 place: None,
                 place_distance_m: None,
                 thumbnails_generated: false,
-                duration_secs: Some(10.0),
+                duration_secs: None,
                 video_codec: None,
                 pixel_width: None,
                 pixel_height: None,
@@ -3080,7 +3080,7 @@ mod tests {
                 eidetic_db::InsertOutcome::Existing(_) => panic!("fresh database"),
             }
         }
-        // [as_is, cw, ccw, upside_down]: margins +0.0263 (sure) and +0.0151.
+        // [as_is, cw, ccw, upside_down]: margins +0.0263 (sure) and +0.0151 (the cat).
         for (id, row) in ids
             .iter()
             .zip([[0.03, 0.04, 0.0037, 0.0], [0.02, 0.03, 0.0049, -0.011]])
