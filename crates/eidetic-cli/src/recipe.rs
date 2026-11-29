@@ -49,8 +49,22 @@ pub struct Recipe {
     /// film or mono (default natural). A look given when planning wins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look: Option<crate::reel::Look>,
+    /// How shots are ordered once chosen: `score` (default) leaves them
+    /// where the planner put them; `time` puts the reel in the order the
+    /// shots were taken, a story from first to last, keeping the opening
+    /// shot, each drop's hero and the last shot in place.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub order: Order,
     /// One to four sections, each a different role.
     pub sections: Vec<Section>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Order {
+    #[default]
+    Score,
+    Time,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
