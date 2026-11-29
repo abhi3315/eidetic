@@ -42,7 +42,7 @@ pub struct EideticMcp {
     /// Handle to a resident SigLIP worker, started on the first semantic
     /// query and kept for the life of the session.
     ///
-    /// Loading the model costs ~1.4 GiB and several seconds, so it must
+    /// Loading the model costs gigabytes of memory and several seconds, so it must
     /// happen at most once per session — but lazily, because an agent that
     /// only reads metadata (`scenes`, `transcript`, `library_stats`) should never
     /// pay for it at all. Same resident-worker shape as `eidetic-server`,

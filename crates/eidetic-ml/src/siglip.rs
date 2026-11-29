@@ -100,10 +100,10 @@ const SIGLIP2_LARGE_384: ModelVariant = ModelVariant {
     embed_dim: 1024,
 };
 
-/// The quality option (ADR-0007). Same shape as `large` — the text model
-/// keeps its weights in an external `.onnx_data` companion — but 400M
-/// params and a 1152-dim embedding. Immich ships this variant for the same
-/// text-to-image job. Not yet the default: ADR-0007 requires the switch be
+/// The default (ADR-0007, second amendment). Same shape as `large` — the
+/// text model keeps its weights in an external `.onnx_data` companion — but
+/// 400M params and a 1152-dim embedding. Immich ships this variant for the
+/// same text-to-image job. ADR-0007 required the switch be
 /// justified by measured recall from `eidetic eval`, not assumed.
 const SIGLIP2_SO400M_384: ModelVariant = ModelVariant {
     id: "siglip2-so400m-patch14-384@8ecf3f2bbb135bec33f4bb721c11479bf6a8a254",
@@ -123,9 +123,9 @@ const SIGLIP2_SO400M_384: ModelVariant = ModelVariant {
 /// dimension, which only surfaces much later as empty search results.
 fn variant_for(raw: Option<&str>) -> Result<&'static ModelVariant> {
     match raw {
-        None | Some("base") => Ok(&SIGLIP2_BASE_256),
+        Some("base") => Ok(&SIGLIP2_BASE_256),
         Some("large") => Ok(&SIGLIP2_LARGE_384),
-        Some("so400m") => Ok(&SIGLIP2_SO400M_384),
+        None | Some("so400m") => Ok(&SIGLIP2_SO400M_384),
         Some(other) => Err(Error::ModelLoad(format!(
             "Unknown EIDETIC_MODEL={other:?}; valid values: base, large, so400m"
         ))),
@@ -141,7 +141,7 @@ fn current_variant() -> Result<&'static ModelVariant> {
 ///
 /// Callers need this *before* deciding whether there is work to do, so it
 /// must not touch the model: asking a loaded embedder would mean paying a
-/// 1.4 GiB download only to discover there is nothing to embed.
+/// multi-GiB download only to discover there is nothing to embed.
 ///
 /// The id is the authority on "which model produced this row"; the width is
 /// carried alongside it because ranking still has to reject vectors it cannot
@@ -152,8 +152,9 @@ pub fn active_model() -> Result<(&'static str, usize)> {
 }
 
 /// Produces L2-normalised embeddings for images and text. Variant selected
-/// via `EIDETIC_MODEL`: `base` (default, 768-dim), `large` (1024-dim), or
-/// `so400m` (1152-dim, best quality).
+/// via `EIDETIC_MODEL`: `so400m` (default, 1152-dim, best quality), `large`
+/// (1024-dim), or `base` (768-dim, about 3.5x cheaper per image: the CPU
+/// option).
 pub struct SiglipEmbedder {
     vision_session: Session,
     text_session: Session,
@@ -726,7 +727,11 @@ mod tests {
 
     #[test]
     fn variant_for_known_values() {
-        assert_eq!(variant_for(None).unwrap().embed_dim, 768);
+        assert_eq!(
+            variant_for(None).unwrap().embed_dim,
+            1152,
+            "so400m is the default"
+        );
         assert_eq!(variant_for(Some("base")).unwrap().embed_dim, 768);
         assert_eq!(variant_for(Some("large")).unwrap().embed_dim, 1024);
         assert_eq!(variant_for(Some("so400m")).unwrap().embed_dim, 1152);
@@ -785,7 +790,8 @@ mod tests {
         assert_eq!(ids.len(), VARIANTS.len(), "ids must be distinct");
         assert_eq!(
             variant_for(None).unwrap().id,
-            "siglip2-base-patch16-256@d1114256522a37ffa257a0a58017348ab0058db2"
+            "siglip2-so400m-patch14-384@8ecf3f2bbb135bec33f4bb721c11479bf6a8a254",
+            "the default (ADR-0007): changing it re-embeds every library"
         );
     }
 

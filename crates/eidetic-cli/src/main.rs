@@ -658,7 +658,9 @@ async fn main() -> anyhow::Result<()> {
                 return Ok(());
             }
 
-            println!("Loading model (downloads ~1.4 GiB on first run)…");
+            println!(
+                "Loading model (downloads ~4.2 GiB on first run; 1.4 GiB with EIDETIC_MODEL=base)…"
+            );
 
             // Channel of (path, reply) jobs sent to the worker thread. The
             // worker owns the embedder; the async loop sends paths and awaits
@@ -1392,7 +1394,9 @@ async fn main() -> anyhow::Result<()> {
                 models_cache: config.paths.models_cache.clone(),
             };
 
-            println!("Loading model (downloads ~1.4 GiB on first run)…");
+            println!(
+                "Loading model (downloads ~4.2 GiB on first run; 1.4 GiB with EIDETIC_MODEL=base)…"
+            );
             eidetic_server::serve(addr, deps).await?;
         }
 
