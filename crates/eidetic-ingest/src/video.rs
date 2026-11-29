@@ -17,6 +17,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 // Deadlines for every ffmpeg/ffprobe run here. They exist to catch wedged
@@ -88,24 +89,30 @@ pub fn hdr_to_sdr(probe: &VideoProbe) -> Option<&'static str> {
         return None;
     }
     let available = *ZSCALE.get_or_init(|| {
-        let found = ffmpeg().is_some_and(|ffmpeg| {
-            subprocess::run(
-                Command::new(ffmpeg).args(["-hide_banner", "-filters"]),
-                ffmpeg,
-                VERSION_DEADLINE,
-            )
-            .is_ok_and(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .any(|l| l.split_whitespace().nth(1) == Some("zscale"))
-            })
-        });
+        let found = has_filter("zscale");
         if !found {
             tracing::warn!("ffmpeg has no zscale filter (libzimg): HDR video will look washed out");
         }
         found
     });
     available.then_some(HDR_TO_SDR)
+}
+
+/// Whether this ffmpeg has filter `name` (`ffmpeg -filters`). Callers keep
+/// the answer: it is one ffmpeg run.
+fn has_filter(name: &str) -> bool {
+    ffmpeg().is_some_and(|ffmpeg| {
+        subprocess::run(
+            Command::new(ffmpeg).args(["-hide_banner", "-filters"]),
+            ffmpeg,
+            VERSION_DEADLINE,
+        )
+        .is_ok_and(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .any(|l| l.split_whitespace().nth(1) == Some(name))
+        })
+    })
 }
 
 /// [`hdr_to_sdr`] for the video at `path`, probing it: `None` for an SDR
@@ -562,30 +569,86 @@ pub fn has_audible_content(pcm: &[f32]) -> bool {
 /// (matches PySceneDetect's default sensitivity); hard cuts score far above.
 const SCENE_THRESHOLD: f64 = 0.3;
 
+/// Whether scene detection can decode on an NVIDIA GPU: this ffmpeg has
+/// `scale_cuda` (a CUDA build) and a CUDA device actually opens, tried once
+/// on a tiny synthetic frame (milliseconds; fails fast without a GPU).
+fn gpu_decode() -> bool {
+    static GPU: OnceLock<bool> = OnceLock::new();
+    *GPU.get_or_init(|| {
+        has_filter("scale_cuda")
+            && ffmpeg().is_some_and(|ffmpeg| {
+                subprocess::run(
+                    Command::new(ffmpeg)
+                        .args(["-v", "error", "-init_hw_device", "cuda=gpu"])
+                        .args(["-filter_hw_device", "gpu", "-f", "lavfi"])
+                        .args(["-i", "nullsrc=s=256x144", "-frames:v", "1"])
+                        .args(["-vf", "hwupload,scale_cuda=w=128:h=-2", "-f", "null", "-"]),
+                    ffmpeg,
+                    VERSION_DEADLINE,
+                )
+                .is_ok()
+            })
+    })
+}
+
 /// Detect scene-change timestamps with ffmpeg's scene filter.
 ///
-/// This is a full decode of the video — the one expensive pass — so callers
-/// persist the result (`video_scenes`) and every later consumer reads it
-/// back. A single-shot video returns an empty Vec, which is a real answer,
-/// not a failure. `Ok(None)` when ffmpeg is missing.
+/// This is a full decode of the video — the one expensive pass, on the GPU
+/// when one is usable — so callers persist the result (`video_scenes`) and
+/// every later consumer reads it back. A single-shot video returns an empty
+/// Vec, which is a real answer, not a failure. `Ok(None)` when ffmpeg is
+/// missing.
+///
+/// On the GPU a 4K60 iPhone clip took 17s and 2.5 CPU-seconds instead of
+/// 68s and 900. A file NVDEC cannot take (ProRes, 4:4:4 H.264, frames under
+/// its minimum size) fails at filter setup in milliseconds and falls back to
+/// the CPU for that file only. A GPU run past its deadline stops GPU tries
+/// for the process, since a hung driver would make every later video wait
+/// out its deadline too; that file reports the timeout.
 pub fn detect_scenes(path: &Path) -> Result<Option<Vec<f64>>> {
-    let Some(ffmpeg) = ffmpeg() else {
+    static GPU_HUNG: AtomicBool = AtomicBool::new(false);
+    if ffmpeg().is_none() {
         return Ok(None);
+    }
+    let deadline = SCENES.deadline(deadline_duration(probe(path))?);
+    if gpu_decode() && !GPU_HUNG.load(Ordering::Relaxed) {
+        match scene_cuts(path, deadline, true) {
+            Ok(scenes) => return Ok(Some(scenes)),
+            Err(e @ Error::SubprocessTimeout { .. }) => {
+                GPU_HUNG.store(true, Ordering::Relaxed);
+                return Err(e);
+            }
+            Err(e) => tracing::info!(
+                path = %path.display(),
+                "GPU can't decode this video, detecting scenes on the CPU: {e}"
+            ),
+        }
+    }
+    scene_cuts(path, deadline, false).map(Some)
+}
+
+/// One scene-detection run of `path`, on the GPU or not. The GPU run decodes
+/// on NVDEC and shrinks each frame to 480px wide before it comes back; on
+/// real media its cut list matched the full-size CPU one (40 clips
+/// identical; on 8 multi-shot reels it missed one cut in 4, each a frame or
+/// two from a neighbour but one, which moved a shot's sample by 0.2s).
+fn scene_cuts(path: &Path, deadline: Duration, gpu: bool) -> Result<Vec<f64>> {
+    let ffmpeg = ffmpeg().expect("callers checked for ffmpeg");
+    let select = format!("select='gt(scene,{SCENE_THRESHOLD})',showinfo");
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-hide_banner", "-v", "info"]);
+    let vf = if gpu {
+        cmd.args(["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]);
+        format!("scale_cuda=w=480:h=-2:format=nv12,hwdownload,format=nv12,{select}")
+    } else {
+        select
     };
-    let duration = deadline_duration(probe(path))?;
     let out = subprocess::run(
-        Command::new(ffmpeg)
-            .args(["-v", "info", "-i"])
+        cmd.arg("-i")
             .arg(path)
-            .args([
-                "-vf",
-                &format!("select='gt(scene,{SCENE_THRESHOLD})',showinfo"),
-                "-f",
-                "null",
-                "-",
-            ]),
+            .args(["-vf", &vf, "-f", "null", "-"]),
         path,
-        SCENES.deadline(duration),
+        deadline,
     )?;
     // The result is stored for good, so a log the runner had to cut must
     // fail rather than save a partial cut list.
@@ -614,7 +677,7 @@ pub fn detect_scenes(path: &Path) -> Result<Option<Vec<f64>>> {
         .collect();
     scenes.sort_by(f64::total_cmp);
     scenes.dedup();
-    Ok(Some(scenes))
+    Ok(scenes)
 }
 
 /// One sample per scene, capped and duration-scaled (goals-v0.5.md #3).
@@ -839,19 +902,37 @@ mod tests {
             path
         };
 
+        // 256x144: NVDEC refuses frames under its minimum size (64px high
+        // for H.264), which would test only the CPU fallback.
         let cut = synth(
             "cut.mp4",
-            "color=c=black:s=64x48:d=1:r=10[a];\
-             color=c=white:s=64x48:d=1:r=10[b];\
+            "color=c=black:s=256x144:d=1:r=10[a];\
+             color=c=white:s=256x144:d=1:r=10[b];\
              [a][b]concat=n=2:v=1:a=0",
         );
         let scenes = detect_scenes(&cut).unwrap().expect("ffmpeg present");
         assert_eq!(scenes.len(), 1, "{scenes:?}");
         assert!((scenes[0] - 1.0).abs() < 0.15, "cut at ~1s: {scenes:?}");
 
-        let still = synth("still.mp4", "color=c=gray:s=64x48:d=2:r=10");
+        let still = synth("still.mp4", "color=c=gray:s=256x144:d=2:r=10");
         let scenes = detect_scenes(&still).unwrap().expect("ffmpeg present");
         assert!(scenes.is_empty(), "{scenes:?}");
+
+        // Each path on its own: where a GPU is usable its run must succeed
+        // and agree with the CPU's, not just fall back to it.
+        let deadline = Duration::from_secs(60);
+        let cpu = scene_cuts(&cut, deadline, false).unwrap();
+        assert_eq!(cpu, scenes_of(&cut), "detect_scenes returned the CPU cuts");
+        if gpu_decode() {
+            assert_eq!(scene_cuts(&cut, deadline, true).unwrap(), cpu);
+            assert!(scene_cuts(&still, deadline, true).unwrap().is_empty());
+        } else {
+            eprintln!("no usable GPU: only the CPU path was tested");
+        }
+    }
+
+    fn scenes_of(path: &Path) -> Vec<f64> {
+        detect_scenes(path).unwrap().expect("ffmpeg present")
     }
 
     #[test]
