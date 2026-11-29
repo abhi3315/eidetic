@@ -1700,6 +1700,17 @@ async fn stand_upright(repo: &AssetsRepo, model_id: &str, slots: &mut [Slot]) ->
         .fetch_clip_sideways(model_id, &videos)
         .await
         .context("failed to load sideways scores")?;
+    // A planned clip has embeddings, so a missing score means it was embedded
+    // before the check (or before its upside-down score, migration 013).
+    let unscored: std::collections::HashSet<_> =
+        videos.iter().filter(|v| !scores.contains_key(v)).collect();
+    if !unscored.is_empty() {
+        eprintln!(
+            "{} planned clip(s) have not been checked for sideways or upside-down content, so \
+             none of them can be turned upright; `eidetic embed --backfill-sideways` checks them.",
+            unscored.len()
+        );
+    }
     let mut turned = 0usize;
     for slot in slots
         .iter_mut()

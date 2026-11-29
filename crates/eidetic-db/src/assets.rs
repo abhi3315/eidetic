@@ -750,9 +750,8 @@ impl AssetsRepo {
             .join(",");
         let sql = format!(
             "SELECT asset_id, sideways_as_is, sideways_cw, sideways_ccw, upside_down \
-             FROM frame_embeddings WHERE model_id = ? AND sideways_as_is IS NOT NULL \
-             AND sideways_cw IS NOT NULL AND sideways_ccw IS NOT NULL \
-             AND upside_down IS NOT NULL AND asset_id IN ({placeholders}) \
+             FROM frame_embeddings WHERE model_id = ? AND upside_down IS NOT NULL \
+             AND asset_id IN ({placeholders}) \
              ORDER BY asset_id, ts_secs"
         );
         // Safe: constant text plus `?` placeholders; every value goes through `.bind`.

@@ -1,4 +1,5 @@
-//! Zero-shot "does this frame's content lie on its side?" from SigLIP.
+//! Zero-shot "does this frame's content lie on its side, or upside down?"
+//! from SigLIP.
 //!
 //! Phones filming with orientation lock on record clips whose container
 //! metadata says upright while the picture lies on its side (sky at the left
@@ -13,7 +14,8 @@
 //! Measured on the real 325-asset trip library (92 videos, 8 of them
 //! sideways) plus every upright clip turned a quarter as a synthetic
 //! positive. Calibrating on three frames per clip, at a margin of
-//! [`TURN_AT`] no upright clip of the 84 was flagged, about 70% of the
+//! [`TURN_AT`] none of the 84 clips the eye called upright (one of them later
+//! found upside down, below) was flagged, about 70% of the
 //! synthetic positives were caught, and 2 of 92 picked the wrong direction.
 //! Through the real embed pipeline (every sampled frame, 3-5 per clip) the
 //! 8 real sideways clips were the top 8 by margin, all in the right
@@ -25,11 +27,15 @@
 //! metadata upright) looks like neither: turning it a quarter leaves it on
 //! its side. So each frame is also embedded turned 180° and scored against
 //! "upside-down" prompts; the score it loses when turned is
-//! [`SidewaysScores::upside_down`]. On the same trip library (81 upright
-//! clips, 1 upside-down, every upright clip flipped as a synthetic positive)
-//! the clip means separated cleanly: upright clips at most +0.003, the real
-//! upside-down clip +0.022, and at [`FLIP_AT`] no upright clip was flagged
-//! while 75 of 81 synthetic positives and the real one were.
+//! [`SidewaysScores::upside_down`]. On the same trip library the clip means
+//! of its 81 upright clips (92 less the 10 with a quarter-turn verdict and
+//! the upside-down one) ranged from -0.040 to +0.0032, mean -0.023; its one
+//! upside-down clip scored +0.022, and the sideways clips +0.002 to +0.0048.
+//! That is all the evidence: a clip turned 180° scores exactly the negative
+//! of its upright score (the two terms swap), so the 75 of 81 upright clips
+//! at or below -[`FLIP_AT`] say their flipped copies would be caught, not
+//! anything more. One real positive is thin; the thresholds should be
+//! revisited as upside-down clips turn up.
 //!
 //! The prompts and thresholds are calibrated for one model only; scores
 //! from another model mean nothing on this scale, so [`calibrated`] gates
@@ -71,8 +77,8 @@ pub const HINT_AT: f32 = 0.0;
 pub const FLIP_AT: f32 = 0.01;
 
 /// Mean upside-down score above which a clip is flagged as possibly upside
-/// down: above every upright clip measured (+0.003), below the sideways
-/// clips' highest (+0.005), which the sideways verdict handles first.
+/// down: above every upright clip and every sideways clip measured (+0.0032
+/// and +0.0048; sideways clips get the quarter-turn verdict first anyway).
 pub const FLIP_HINT_AT: f32 = 0.005;
 
 /// Whether `model_id`'s scores can be read with [`TURN_AT`] / [`HINT_AT`].
@@ -99,7 +105,8 @@ pub struct SidewaysScores {
 pub struct Verdict {
     /// The clockwise turn that stands it upright: 90, 180 or 270.
     pub turn_cw: u16,
-    /// At or above [`TURN_AT`]: safe to apply without a human looking.
+    /// At or above [`TURN_AT`] (a quarter turn) or [`FLIP_AT`] (a half
+    /// turn): safe to apply without a human looking.
     pub confident: bool,
 }
 
@@ -143,10 +150,11 @@ impl SidewaysScores {
     /// [`HINT_AT`]), then a half-turn hint (above [`FLIP_HINT_AT`]). Ties
     /// between the quarter turns are no evidence for either.
     pub fn verdict(&self) -> Option<Verdict> {
-        let quarter = match self.cw.total_cmp(&self.ccw) {
-            std::cmp::Ordering::Less => Some((90, self.as_is - self.cw)),
-            std::cmp::Ordering::Greater => Some((270, self.as_is - self.ccw)),
-            std::cmp::Ordering::Equal => None,
+        // A tie, or a NaN, is evidence for neither quarter turn.
+        let quarter = match self.cw.partial_cmp(&self.ccw) {
+            Some(std::cmp::Ordering::Less) => Some((90, self.as_is - self.cw)),
+            Some(std::cmp::Ordering::Greater) => Some((270, self.as_is - self.ccw)),
+            _ => None,
         }
         .filter(|&(_, margin)| margin > HINT_AT)
         .map(|(turn_cw, margin)| Verdict {
@@ -157,11 +165,11 @@ impl SidewaysScores {
             turn_cw: 180,
             confident: self.upside_down >= FLIP_AT,
         });
-        // min_by_key keeps the first of equals: the quarter turn.
-        [quarter, half]
-            .into_iter()
-            .flatten()
-            .min_by_key(|v| !v.confident)
+        match (quarter, half) {
+            (Some(q), _) if q.confident => Some(q),
+            (_, Some(h)) if h.confident => Some(h),
+            (q, h) => q.or(h),
+        }
     }
 }
 

@@ -617,8 +617,8 @@ async fn main() -> anyhow::Result<()> {
                     .len();
                 if unscored > 0 {
                     eprintln!(
-                        "{unscored} embedded video(s) were never checked for sideways or \
-                         upside-down content; \
+                        "{unscored} embedded video(s) have not been checked for sideways \
+                         or upside-down content; \
                          `eidetic embed --backfill-sideways` scores them (reels cannot turn \
                          them upright until then)."
                     );
@@ -2337,9 +2337,11 @@ async fn reel_edit(
 }
 
 /// `eidetic embed --backfill-sideways`: score embedded video moments of the
-/// active model that have no sideways scores. Each moment's frame is decoded
-/// again and embedded three ways (as it is and turned both ways); stored
-/// embeddings are untouched. A moment that cannot be decoded stays unscored
+/// active model that have no orientation scores, or none for upside-down
+/// content (scored before migration 013). Each moment's frame is decoded
+/// again and embedded four ways (as it is, turned a quarter either way and
+/// turned 180°) and all four scores are written; stored embeddings are
+/// untouched. A moment that cannot be decoded stays unscored
 /// and is listed again next run.
 async fn backfill_sideways_scores(
     repo: &eidetic_db::AssetsRepo,
@@ -2364,7 +2366,7 @@ async fn backfill_sideways_scores(
         .await
         .context("failed to list unscored video moments")?;
     if backlog.is_empty() {
-        println!("Every embedded video moment already has sideways scores.");
+        println!("Every embedded video moment already has its orientation scores.");
         return Ok(());
     }
     let models_dir = models_dir.to_path_buf();
