@@ -646,7 +646,9 @@ impl AssetsRepo {
         sqlx::query(
             "INSERT INTO embeddings (asset_id, dim, vector, model_id) VALUES (?, ?, ?, ?) \
              ON CONFLICT(asset_id) DO UPDATE SET dim = excluded.dim, \
-               vector = excluded.vector, model_id = excluded.model_id",
+               vector = excluded.vector, model_id = excluded.model_id, \
+               sideways_as_is = NULL, sideways_cw = NULL, sideways_ccw = NULL, \
+               upside_down = NULL",
         )
         .bind(id_text(id))
         .bind(embedding.len() as i64)
@@ -768,6 +770,84 @@ impl AssetsRepo {
         }
         tx.commit().await.map_err(crate::Error::Query)?;
         Ok(())
+    }
+
+    /// Set a photo's orientation scores (as is, cw, ccw, upside down) on
+    /// its embedding from `model_id`, leaving the vector as it is. A photo
+    /// whose row is from another model is left alone.
+    pub async fn store_photo_sideways(
+        &self,
+        id: AssetId,
+        model_id: &str,
+        s: [f32; 4],
+    ) -> crate::Result<()> {
+        check_sideways(id, Some(s))?;
+        sqlx::query(
+            "UPDATE embeddings SET sideways_as_is = ?, sideways_cw = ?, sideways_ccw = ?, \
+             upside_down = ? WHERE asset_id = ? AND model_id = ?",
+        )
+        .bind(s[0])
+        .bind(s[1])
+        .bind(s[2])
+        .bind(s[3])
+        .bind(id_text(id))
+        .bind(model_id)
+        .execute(&self.pool)
+        .await
+        .map_err(crate::Error::Query)?;
+        Ok(())
+    }
+
+    /// Photos embedded by `model_id` with no orientation scores: the photo
+    /// half of `eidetic embed --backfill-sideways`.
+    pub async fn fetch_photo_sideways_backlog(
+        &self,
+        model_id: &str,
+    ) -> crate::Result<Vec<(AssetId, PathBuf)>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT a.id, a.storage_path FROM embeddings e JOIN assets a ON a.id = e.asset_id \
+             WHERE e.model_id = ? AND e.upside_down IS NULL AND a.mime_type LIKE 'image/%' \
+             ORDER BY a.id",
+        )
+        .bind(model_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(crate::Error::Query)?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, path)| (parse_id(&id), PathBuf::from(path)))
+            .collect())
+    }
+
+    /// The listed photos' orientation scores from `model_id`'s rows; a photo
+    /// unscored, or embedded by another model, is absent from the map.
+    pub async fn fetch_photo_sideways(
+        &self,
+        model_id: &str,
+        ids: &[AssetId],
+    ) -> crate::Result<std::collections::HashMap<AssetId, [f32; 4]>> {
+        let mut out = std::collections::HashMap::new();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let placeholders = std::iter::repeat_n("?", ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT asset_id, sideways_as_is, sideways_cw, sideways_ccw, upside_down \
+             FROM embeddings WHERE model_id = ? AND upside_down IS NOT NULL \
+             AND asset_id IN ({placeholders})"
+        );
+        // Safe: constant text plus `?` placeholders; every value goes through `.bind`.
+        let mut q = sqlx::query_as::<_, (String, f64, f64, f64, f64)>(sqlx::AssertSqlSafe(sql))
+            .bind(model_id);
+        for id in ids {
+            q = q.bind(id_text(*id));
+        }
+        for (id, a, b, c, d) in q.fetch_all(&self.pool).await.map_err(crate::Error::Query)? {
+            out.insert(parse_id(&id), [a as f32, b as f32, c as f32, d as f32]);
+        }
+        Ok(out)
     }
 
     /// Each listed video's per-frame orientation scores from `model_id`'s

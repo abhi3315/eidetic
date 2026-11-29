@@ -1701,48 +1701,70 @@ async fn finish_slots(
 /// verdict turns the slot, a weaker one leaves a hint in the cut list.
 /// Slots already turned by hand are left alone, and nothing happens for a
 /// model the thresholds are not calibrated for or for unscored clips.
+///
+/// Photo slots are judged on their one stored score with the model's photo
+/// thresholds ([`eidetic_ml::orientation::photo_calibration`]): so400m only,
+/// whose single-photo scores separated (base's did not).
 async fn stand_upright(repo: &AssetsRepo, model_id: &str, slots: &mut [Slot]) -> Result<()> {
-    use eidetic_ml::orientation::{SidewaysScores, calibration};
+    use eidetic_ml::orientation::{SidewaysScores, calibration, photo_calibration};
+    use reel::SlotKind;
     let Some(cal) = calibration(model_id) else {
         return Ok(());
     };
-    let videos: Vec<eidetic_core::AssetId> = slots
-        .iter()
-        .filter(|s| s.kind == reel::SlotKind::Video && s.rotate == 0)
-        .map(|s| s.asset)
-        .collect();
-    let scores = repo
+    // Photos only where one frame's score is reliable (so400m).
+    let photo_cal = photo_calibration(model_id);
+    let checked = |s: &Slot| s.rotate == 0 && (s.kind == SlotKind::Video || photo_cal.is_some());
+    let ids = |video: bool| -> Vec<eidetic_core::AssetId> {
+        slots
+            .iter()
+            .filter(|s| checked(s) && (s.kind == SlotKind::Video) == video)
+            .map(|s| s.asset)
+            .collect()
+    };
+    let (videos, photos) = (ids(true), ids(false));
+    let clip_scores = repo
         .fetch_clip_sideways(model_id, &videos)
         .await
         .context("failed to load sideways scores")?;
-    // A planned clip has embeddings, so a missing score means it was embedded
-    // before the check (or before its upside-down score, migration 013).
-    let unscored: std::collections::HashSet<_> =
-        videos.iter().filter(|v| !scores.contains_key(v)).collect();
+    let photo_scores = repo
+        .fetch_photo_sideways(model_id, &photos)
+        .await
+        .context("failed to load photo orientation scores")?;
+    // A planned shot has embeddings, so a missing score means it was embedded
+    // before the check (or before its upside-down score, migrations 013-014).
+    let unscored: std::collections::HashSet<_> = videos
+        .iter()
+        .filter(|v| !clip_scores.contains_key(v))
+        .chain(photos.iter().filter(|p| !photo_scores.contains_key(p)))
+        .collect();
     if !unscored.is_empty() {
         eprintln!(
-            "{} planned clip(s) have not been checked for sideways or upside-down content, so \
+            "{} planned shot(s) have not been checked for sideways or upside-down content, so \
              none of them can be turned upright; `eidetic embed --backfill-sideways` checks them.",
             unscored.len()
         );
     }
     let mut turned = 0usize;
-    for slot in slots
-        .iter_mut()
-        .filter(|s| s.kind == reel::SlotKind::Video && s.rotate == 0)
-    {
-        let frames: Vec<SidewaysScores> = scores
-            .get(&slot.asset)
-            .into_iter()
-            .flatten()
-            .map(|&row| SidewaysScores::from_row(row))
-            .collect();
-        slot.sideways = SidewaysScores::mean(&frames)
-            .and_then(|m| m.verdict(&cal))
-            .map(|v| reel::SidewaysNote {
-                turn_cw: v.turn_cw,
-                applied: v.confident,
-            });
+    for slot in slots.iter_mut().filter(|s| checked(s)) {
+        let verdict = match (slot.kind, photo_cal.as_ref()) {
+            (SlotKind::Video, _) => {
+                let frames: Vec<SidewaysScores> = clip_scores
+                    .get(&slot.asset)
+                    .into_iter()
+                    .flatten()
+                    .map(|&row| SidewaysScores::from_row(row))
+                    .collect();
+                SidewaysScores::mean(&frames).and_then(|m| m.verdict(&cal))
+            }
+            (_, Some(pc)) => photo_scores
+                .get(&slot.asset)
+                .and_then(|&row| SidewaysScores::from_row(row).verdict(pc)),
+            (_, None) => None,
+        };
+        slot.sideways = verdict.map(|v| reel::SidewaysNote {
+            turn_cw: v.turn_cw,
+            applied: v.confident,
+        });
         if let Some(reel::SidewaysNote {
             turn_cw,
             applied: true,
@@ -1754,7 +1776,7 @@ async fn stand_upright(repo: &AssetsRepo, model_id: &str, slots: &mut [Slot]) ->
     }
     if turned > 0 {
         eprintln!(
-            "Turned {turned} clip(s) whose content looked sideways or upside down; \
+            "Turned {turned} shot(s) whose content looked sideways or upside down; \
              `reel edit --rotate N 0` undoes one."
         );
     }
@@ -3007,6 +3029,101 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(assets(&p), vec![a[3], a[0], a[2]]);
+    }
+
+    /// Photo slots under so400m: a photo whose one score clears the photo
+    /// turn threshold is turned, a borderline one (like the upright dog at
+    /// +0.0151) only hinted; under base, photos are not checked.
+    #[tokio::test]
+    async fn stand_upright_checks_photos_only_with_photo_thresholds() {
+        use eidetic_ml::orientation::{BASE_MODEL, SO400M_MODEL};
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let repo = AssetsRepo::new(eidetic_db::connect(&config).await.unwrap());
+        let mut ids = Vec::new();
+        for n in 0..2u8 {
+            let asset = eidetic_db::NewAsset {
+                hash: format!("{n:02x}").repeat(32),
+                original_filename: format!("v{n}"),
+                storage_path: dir.path().join(format!("v{n}")),
+                file_size: 1,
+                mime_type: Some("video/mp4".into()),
+                date_taken: None,
+                latitude: None,
+                longitude: None,
+                camera_make: None,
+                camera_model: None,
+                lens_make: None,
+                lens_model: None,
+                focal_length: None,
+                focal_length_35mm: None,
+                aperture: None,
+                shutter: None,
+                iso: None,
+                orientation: None,
+                altitude: None,
+                gps_direction: None,
+                exif_raw: None,
+                country_code: None,
+                country_name: None,
+                admin1: None,
+                place: None,
+                place_distance_m: None,
+                thumbnails_generated: false,
+                duration_secs: Some(10.0),
+                video_codec: None,
+                pixel_width: None,
+                pixel_height: None,
+            };
+            match repo.insert_asset(asset).await.unwrap() {
+                eidetic_db::InsertOutcome::Inserted(id) => ids.push(id),
+                eidetic_db::InsertOutcome::Existing(_) => panic!("fresh database"),
+            }
+        }
+        // [as_is, cw, ccw, upside_down]: margins +0.0263 (sure) and +0.0151.
+        for (id, row) in ids
+            .iter()
+            .zip([[0.03, 0.04, 0.0037, 0.0], [0.02, 0.03, 0.0049, -0.011]])
+        {
+            repo.store_embedding(*id, &[1.0, 0.0], SO400M_MODEL)
+                .await
+                .unwrap();
+            repo.store_photo_sideways(*id, SO400M_MODEL, row)
+                .await
+                .unwrap();
+        }
+        let photos = |kind| -> Vec<Slot> {
+            ids.iter()
+                .map(|&asset| Slot {
+                    asset,
+                    kind,
+                    ..slot()
+                })
+                .collect()
+        };
+        let note = |turn_cw, applied| Some(reel::SidewaysNote { turn_cw, applied });
+        for kind in [SlotKind::Photo, SlotKind::PhotoScenic] {
+            let mut slots = photos(kind);
+            stand_upright(&repo, SO400M_MODEL, &mut slots)
+                .await
+                .unwrap();
+            assert_eq!(
+                (slots[0].rotate, slots[0].sideways),
+                (270, note(270, true)),
+                "{kind:?}"
+            );
+            assert_eq!(
+                (slots[1].rotate, slots[1].sideways),
+                (0, note(270, false)),
+                "{kind:?}"
+            );
+            let mut slots = photos(kind);
+            stand_upright(&repo, BASE_MODEL, &mut slots).await.unwrap();
+            assert!(
+                slots.iter().all(|s| s.rotate == 0 && s.sideways.is_none()),
+                "base: unchecked"
+            );
+        }
     }
 
     /// Sideways detection at plan time, against a real temporary library:

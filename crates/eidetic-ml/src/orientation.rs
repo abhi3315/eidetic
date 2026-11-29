@@ -20,7 +20,7 @@
 //! Through the real embed pipeline (every sampled frame, 3-5 per clip) the
 //! 8 real sideways clips were the top 8 by margin, all in the right
 //! direction: 6 above `turn_at`, the other 2 above `hint_at` along with
-//! 2 upright clips. Single photos are not scored: one frame gave 10-20%
+//! 2 upright clips. With base, single photos are not scored: one frame gave 10-20%
 //! false positives.
 //!
 //! A clip whose content is upside down (a phone held the wrong way up, its
@@ -95,7 +95,17 @@ pub const SO400M_MODEL: &str =
 ///   down +0.043 against at most -0.0085 upright and +0.0035 sideways (a
 ///   sideways clip reads a little upside down too), so `flip_hint_at` sits
 ///   above the sideways clips.
-const CALIBRATIONS: [(&str, Calibration); 2] = [
+///
+/// Each entry holds the video thresholds, then the photo thresholds when one
+/// frame is reliable enough to judge. Photos (so400m only): the 233-photo trip library ranked by quarter-turn
+/// margin and checked by eye. The 12 photos at or above +0.016 were all
+/// sideways, and the first upright one (a dog) scored +0.0151. Between 0.006
+/// and 0.016 most were sideways, mixed with pets and flat-lays shot from
+/// above, which have no upright, so they only get hints. No photo was upside
+/// down, and flat-lays reach +0.007 upside down, so photos turn 180° only
+/// at `flip_at` and get no half-turn hints. base's single-frame scores gave
+/// 10-20% false positives, so its photos are not checked.
+const CALIBRATIONS: [(&str, Calibration, Option<Calibration>); 2] = [
     (
         BASE_MODEL,
         Calibration {
@@ -104,6 +114,7 @@ const CALIBRATIONS: [(&str, Calibration); 2] = [
             flip_at: 0.01,
             flip_hint_at: 0.005,
         },
+        None,
     ),
     (
         SO400M_MODEL,
@@ -113,16 +124,31 @@ const CALIBRATIONS: [(&str, Calibration); 2] = [
             flip_at: 0.02,
             flip_hint_at: 0.005,
         },
+        Some(Calibration {
+            turn_at: 0.016,
+            hint_at: 0.006,
+            flip_at: 0.02,
+            flip_hint_at: 0.02,
+        }),
     ),
 ];
 
-/// The thresholds for `model_id`'s scores; None for a model never measured,
-/// whose scores mean nothing on these scales.
+/// The thresholds for `model_id`'s video scores; None for a model never
+/// measured, whose scores mean nothing on these scales.
 pub fn calibration(model_id: &str) -> Option<Calibration> {
     CALIBRATIONS
         .iter()
-        .find(|(id, _)| *id == model_id)
-        .map(|&(_, c)| c)
+        .find(|(id, ..)| *id == model_id)
+        .map(|&(_, c, _)| c)
+}
+
+/// The thresholds for one photo's scores under `model_id`; None when the
+/// model's single-frame scores were too noisy to use (base) or unmeasured.
+pub fn photo_calibration(model_id: &str) -> Option<Calibration> {
+    CALIBRATIONS
+        .iter()
+        .find(|(id, ..)| *id == model_id)
+        .and_then(|&(.., p)| p)
 }
 
 /// Whether `model_id`'s scores can be read at all (see [`calibration`]).
@@ -246,6 +272,47 @@ mod tests {
     use super::*;
 
     const BASE: Calibration = CALIBRATIONS[0].1;
+
+    #[test]
+    fn only_so400m_checks_photos() {
+        assert!(photo_calibration(BASE_MODEL).is_none());
+        let p = photo_calibration(SO400M_MODEL).expect("so400m photos are calibrated");
+        // The upright dog at +0.0151 is a hint, the weakest sure photo a turn.
+        let dog = SidewaysScores {
+            as_is: 0.02,
+            cw: 0.03,
+            ccw: 0.0049,
+            upside_down: -0.011,
+        };
+        assert_eq!(
+            dog.verdict(&p),
+            Some(Verdict {
+                turn_cw: 270,
+                confident: false
+            })
+        );
+        let sure = SidewaysScores {
+            as_is: 0.02,
+            cw: 0.03,
+            ccw: 0.0037,
+            upside_down: 0.0,
+        };
+        assert_eq!(
+            sure.verdict(&p),
+            Some(Verdict {
+                turn_cw: 270,
+                confident: true
+            })
+        );
+        // A flat-lay reading a little upside down gets nothing.
+        let flat = SidewaysScores {
+            as_is: 0.0,
+            cw: 0.01,
+            ccw: 0.01,
+            upside_down: 0.007,
+        };
+        assert_eq!(flat.verdict(&p), None);
+    }
 
     fn s(as_is: f32, cw: f32, ccw: f32) -> SidewaysScores {
         SidewaysScores {

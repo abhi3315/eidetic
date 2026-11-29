@@ -685,8 +685,11 @@ async fn main() -> anyhow::Result<()> {
             /// A video's sampled frames (embedding + measured motion), or a
             /// display-ready reason the whole video was skipped.
             type FrameReply = oneshot::Sender<Result<Vec<eidetic_db::NewFrame>, String>>;
+            // The embedding, and the photo's orientation scores when the model
+            // has photo thresholds.
+            type PhotoReply = oneshot::Sender<eidetic_ml::Result<(Vec<f32>, Option<[f32; 4]>)>>;
             enum EmbedJob {
-                Image(PathBuf, oneshot::Sender<eidetic_ml::Result<Vec<f32>>>),
+                Image(PathBuf, PhotoReply),
                 // Sampled timestamps (and the duration, for motion's
                 // companion frame) in, frames out. Frame extraction runs on
                 // the worker too — it is subprocess-bound, and interleaving
@@ -702,7 +705,27 @@ async fn main() -> anyhow::Result<()> {
                     // serving the next job rather than aborting the worker.
                     match job {
                         EmbedJob::Image(path, reply) => {
-                            let _ = reply.send(embedder.embed(&path));
+                            let scored =
+                                eidetic_ml::orientation::photo_calibration(embedder.model_id())
+                                    .is_some();
+                            let result =
+                                eidetic_ml::image_io::load_oriented_image(&path).and_then(|img| {
+                                    let v = embedder.embed_image(&img)?;
+                                    // A score that fails or is not finite
+                                    // leaves the photo unscored, never
+                                    // unembedded.
+                                    let sideways = if scored {
+                                        embedder
+                                            .sideways_scores(&img, &v)
+                                            .ok()
+                                            .flatten()
+                                            .and_then(|s| s.row())
+                                    } else {
+                                        None
+                                    };
+                                    Ok((v, sideways))
+                                });
+                            let _ = reply.send(result);
                         }
                         EmbedJob::Video(path, timestamps, duration, reply) => {
                             // Frames that embedded stay embedded: a container
@@ -808,8 +831,14 @@ async fn main() -> anyhow::Result<()> {
                 )?;
 
                 match result {
-                    Ok(emb) => match repo.store_embedding(id, &emb, model_id).await {
+                    Ok((emb, sideways)) => match repo.store_embedding(id, &emb, model_id).await {
                         Ok(()) => {
+                            // Unstored scores stay in the backfill's backlog.
+                            if let Some(s) = sideways
+                                && let Err(e) = repo.store_photo_sideways(id, model_id, s).await
+                            {
+                                eprintln!("  failed to store orientation scores: {e}");
+                            }
                             println!("[{}/{}] {}", i + 1, total, path.display());
                             embedded += 1;
                         }
@@ -2372,11 +2401,6 @@ async fn backfill_sideways_scores(
     repo: &eidetic_db::AssetsRepo,
     models_dir: &std::path::Path,
 ) -> anyhow::Result<()> {
-    if eidetic_ingest::video::ffmpeg().is_none() {
-        anyhow::bail!(
-            "sideways backfill needs ffmpeg; install it (or set EIDETIC_FFMPEG_PATH) and re-run"
-        );
-    }
     let (model_id, _dim) =
         eidetic_ml::active_model().context("failed to resolve the active embedding model")?;
     if !eidetic_ml::orientation::calibrated(model_id) {
@@ -2391,9 +2415,23 @@ async fn backfill_sideways_scores(
         .fetch_sideways_backlog(model_id)
         .await
         .context("failed to list unscored video moments")?;
-    if backlog.is_empty() {
-        println!("Every embedded video moment already has its orientation scores.");
+    // Photos only where the model's single-frame scores are usable.
+    let photos = if eidetic_ml::orientation::photo_calibration(model_id).is_some() {
+        repo.fetch_photo_sideways_backlog(model_id)
+            .await
+            .context("failed to list unscored photos")?
+    } else {
+        Vec::new()
+    };
+    if backlog.is_empty() && photos.is_empty() {
+        println!("Every embedded video moment and photo already has its orientation scores.");
         return Ok(());
+    }
+    if !backlog.is_empty() && eidetic_ingest::video::ffmpeg().is_none() {
+        anyhow::bail!(
+            "sideways backfill needs ffmpeg for videos; install it (or set EIDETIC_FFMPEG_PATH) \
+             and re-run"
+        );
     }
     let models_dir = models_dir.to_path_buf();
     let mut embedder =
@@ -2401,8 +2439,34 @@ async fn backfill_sideways_scores(
             .await
             .context("model load thread panicked")?
             .context("failed to load the embedding model")?;
-    let total = backlog.len();
+    let total = backlog.len() + photos.len();
     let (mut scored, mut unscorable) = (0usize, 0usize);
+    for (i, (id, path)) in photos.into_iter().enumerate() {
+        let decode = path.clone();
+        let (back, scores) = tokio::task::spawn_blocking(move || {
+            let scores = eidetic_ml::image_io::load_oriented_image(&decode)
+                .ok()
+                .and_then(|img| {
+                    let v = embedder.embed_image(&img).ok()?;
+                    embedder.sideways_scores(&img, &v).ok().flatten()?.row()
+                });
+            (embedder, scores)
+        })
+        .await
+        .context("sideways thread panicked")?;
+        embedder = back;
+        match scores {
+            Some(s) => {
+                repo.store_photo_sideways(id, model_id, s)
+                    .await
+                    .context("failed to store sideways scores")?;
+                scored += 1;
+            }
+            None => unscorable += 1,
+        }
+        println!("[{}/{total}] {}", i + 1, path.display());
+    }
+    let done = total - backlog.len();
     for (i, video) in backlog.into_iter().enumerate() {
         let path = video.storage_path.clone();
         let timestamps = video.timestamps.clone();
@@ -2438,15 +2502,15 @@ async fn backfill_sideways_scores(
             .context("failed to store sideways scores")?;
         println!(
             "[{}/{total}] {} ({}/{} moment(s) scored)",
-            i + 1,
+            done + i + 1,
             video.storage_path.display(),
             ok.len(),
             results.len()
         );
     }
     println!(
-        "Done. Scored {scored} moment(s); {unscorable} could not be decoded or scored and stay \
-         listed for the next run."
+        "Done. Scored {scored} photo(s) and video moment(s); {unscorable} could not be decoded \
+         or scored and stay listed for the next run."
     );
     Ok(())
 }
