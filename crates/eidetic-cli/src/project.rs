@@ -917,11 +917,26 @@ async fn analyze_track(
     })
 }
 
+/// Refuse a semantic query before loading (or downloading) the model when the
+/// library holds no embeddings from it: after a model change every first
+/// search would otherwise fetch gigabytes just to say "run `eidetic embed`".
+pub(crate) async fn check_model_ready(config: &Config) -> Result<()> {
+    let (model_id, _) =
+        eidetic_ml::active_model().context("failed to resolve the active embedding model")?;
+    let repo = eidetic_db::AssetsRepo::new(
+        eidetic_db::connect(config)
+            .await
+            .context("failed to connect to database")?,
+    );
+    Ok(repo.check_model(model_id).await?)
+}
+
 /// Plan project(s) for a spec — search, gate, beat/voiceover analysis, shot
 /// assignment — without rendering anything. One project normally; several
 /// with variations (rotated shot pools, cycled joint styles), named
 /// `<output>.vN.mp4`.
 pub async fn plan_projects(spec: &ReelSpec, config: &Config) -> Result<Vec<ReelProject>> {
+    check_model_ready(config).await?;
     if let Some(recipe) = &spec.recipe {
         return plan_recipe(spec, recipe, config).await;
     }
@@ -1063,7 +1078,7 @@ pub async fn plan_projects(spec: &ReelSpec, config: &Config) -> Result<Vec<ReelP
 
         let mut pairs = Vec::with_capacity(spans.len());
         let mut prev: Option<eidetic_core::AssetId> = None;
-        let mut span_signals = reel::Signals::default();
+        let mut span_signals = reel::Signals::for_model(model_id);
         let mut placed: Vec<reel::MomentRef> = Vec::new();
         for ((start, end, text), emb) in spans.iter().zip(&embs) {
             let hits = repo
@@ -1615,7 +1630,7 @@ async fn load_signals(
     model_id: &str,
     refs: &[reel::MomentRef],
 ) -> Result<reel::Signals> {
-    let mut signals = reel::Signals::default();
+    let mut signals = reel::Signals::for_model(model_id);
     extend_signals(repo, model_id, &mut signals, refs).await?;
     Ok(signals)
 }
@@ -1956,7 +1971,7 @@ pub(crate) fn choose_swap<'a>(
 /// relevant repeat always beats an unrelated alternative: eligible,
 /// distinct from every shot already placed and not the previous asset →
 /// eligible and not the previous asset → the best hit. Distinct = not the
-/// same footage and not within [`reel::NEAR_DUPLICATE`] by stored
+/// same footage and not within the model's near-duplicate threshold by stored
 /// embedding; unknown embeddings count as distinct. Scarcity falls through
 /// to a repeat, which the finished cut list's similar_to then shows.
 pub(crate) fn choose_voiceover<'a>(
@@ -2124,6 +2139,7 @@ pub async fn apply_ops(proj: &mut ReelProject, ops: &[EditOp], config: &Config) 
             );
         }
         let queries: Vec<String> = swaps.iter().map(|(_, q)| q.clone()).collect();
+        repo.check_model(eidetic_ml::active_model()?.0).await?;
         let models_dir = config.paths.models_cache.clone();
         let (model_id, embs) = tokio::task::spawn_blocking(
             move || -> eidetic_ml::Result<(&'static str, Vec<Vec<f32>>)> {
@@ -3018,7 +3034,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
         let repo = AssetsRepo::new(eidetic_db::connect(&config).await.unwrap());
-        // The calibrated model, whatever EIDETIC_MODEL the test runs under.
+        // base (one of the calibrated models), whatever EIDETIC_MODEL the test runs under.
         let model_id = eidetic_ml::orientation::BASE_MODEL;
         let mut ids = Vec::new();
         for n in 0..7u8 {

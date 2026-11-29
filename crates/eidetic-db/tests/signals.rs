@@ -447,3 +447,48 @@ async fn sideways_scores_round_trip_per_model_and_backfill_their_backlog() {
             .any(|b| b.id == scored && b.timestamps == vec![4.0])
     );
 }
+
+/// `check_model`: an empty library passes, a library embedded only by
+/// another model is refused with the "run `eidetic embed`" error (naming
+/// both ids), and one frame from the active model is enough to pass.
+#[tokio::test]
+async fn check_model_refuses_a_library_embedded_by_another_model() {
+    let (_tmp, config) = temp_db();
+    let repo = AssetsRepo::new(eidetic_db::connect(&config).await.expect("connect"));
+    const SO400M: &str = "siglip2-so400m-patch14-384@8ecf3f2bbb135bec33f4bb721c11479bf6a8a254";
+    repo.check_model(SO400M)
+        .await
+        .expect("an empty library passes");
+
+    let photo = insert(&repo, 1, "image/jpeg").await;
+    repo.store_embedding(photo, &[1.0, 0.0], MODEL)
+        .await
+        .unwrap();
+    match repo.check_model(SO400M).await {
+        Err(eidetic_db::Error::ModelMismatch { active, stored }) => {
+            assert_eq!(active, SO400M);
+            assert_eq!(stored, MODEL);
+        }
+        other => panic!("expected a model mismatch, got {other:?}"),
+    }
+    repo.check_model(MODEL)
+        .await
+        .expect("the stored model passes");
+
+    let video = insert(&repo, 2, "video/mp4").await;
+    repo.store_frame_embeddings(
+        video,
+        &[NewFrame {
+            ts_secs: 1.0,
+            vector: vec![0.0, 1.0],
+            motion: None,
+            sideways: None,
+        }],
+        SO400M,
+    )
+    .await
+    .unwrap();
+    repo.check_model(SO400M)
+        .await
+        .expect("one video frame from the active model is enough");
+}

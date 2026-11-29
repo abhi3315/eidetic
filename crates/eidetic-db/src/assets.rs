@@ -364,6 +364,45 @@ impl AssetsRepo {
 
     /// Library totals plus readiness for `model_id`. All counts come from one
     /// read snapshot, so they add up even while `eidetic embed` is writing.
+    /// [`crate::Error::ModelMismatch`] when nothing is embedded by `model_id`
+    /// but something is by another model: the state an `EIDETIC_MODEL` change
+    /// or a revision bump leaves behind. It needs re-embedding, not a
+    /// different search term. Reads no vectors, so callers check it before
+    /// loading (or downloading) the model; an empty library passes.
+    pub async fn check_model(&self, model_id: &str) -> crate::Result<()> {
+        let active: Option<(i64,)> = sqlx::query_as(
+            "SELECT 1 FROM embeddings WHERE model_id = ? \
+             UNION ALL SELECT 1 FROM frame_embeddings WHERE model_id = ? LIMIT 1",
+        )
+        .bind(model_id)
+        .bind(model_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(crate::Error::Query)?;
+        if active.is_some() {
+            return Ok(());
+        }
+        let stored: Vec<(String,)> = sqlx::query_as(
+            "SELECT COALESCE(model_id, 'unknown') FROM embeddings \
+             UNION SELECT COALESCE(model_id, 'unknown') FROM frame_embeddings \
+             ORDER BY 1",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(crate::Error::Query)?;
+        if stored.is_empty() {
+            return Ok(());
+        }
+        Err(crate::Error::ModelMismatch {
+            active: model_id.to_string(),
+            stored: stored
+                .into_iter()
+                .map(|(id,)| id)
+                .collect::<Vec<_>>()
+                .join(", "),
+        })
+    }
+
     pub async fn fetch_stats(&self, model_id: &str) -> crate::Result<LibraryStats> {
         #[derive(sqlx::FromRow)]
         struct StatsRow {
@@ -1509,29 +1548,8 @@ impl AssetsRepo {
         .await
         .map_err(crate::Error::Query)?;
 
-        // Nothing from the active model, but something from another one, is
-        // the state an `EIDETIC_MODEL` change or a revision bump leaves
-        // behind. It needs re-embedding, not a different search term, so say
-        // so instead of returning a page that looks like an empty library.
         if rows.is_empty() && frame_rows.is_empty() {
-            let stored: Vec<(String,)> = sqlx::query_as(
-                "SELECT COALESCE(model_id, 'unknown') FROM embeddings \
-                 UNION SELECT COALESCE(model_id, 'unknown') FROM frame_embeddings \
-                 ORDER BY 1",
-            )
-            .fetch_all(&self.pool)
-            .await
-            .map_err(crate::Error::Query)?;
-            if !stored.is_empty() {
-                return Err(crate::Error::ModelMismatch {
-                    active: model_id.to_string(),
-                    stored: stored
-                        .into_iter()
-                        .map(|(id,)| id)
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                });
-            }
+            self.check_model(model_id).await?;
             return Ok(Vec::new());
         }
 

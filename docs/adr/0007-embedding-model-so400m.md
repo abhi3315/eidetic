@@ -16,7 +16,7 @@ External confirmation: Immich ships exactly `ViT-SO400M-16-SigLIP2-384__webli` f
 
 ## Decision
 
-*(Reversed 2026-08-22 — the eval this section calls for ran, and `base` won. Kept for the reasoning; see the amendment at the bottom.)*
+*(Reversed 2026-08-22, when the eval this section calls for ran and `base` stayed the default; restored 2026-11-29. See both amendments at the bottom.)*
 
 Default the image embedding model to **SigLIP 2 so400m/384**, producing **1152-dim** L2-normalised embeddings.
 
@@ -80,7 +80,7 @@ accepts the cost.
 
 The owner decided this. They run Eidetic on a 16 GB RTX 5070 Ti and accept the costs the first amendment weighed: a 4.2 GB download, about 3.5x the per-image compute, wider vectors, and one full re-embed when switching. They asked for the model that gives the best results on that GPU. Two things changed since August.
 
-**Orientation detection measured better.** Sideways and upside-down detection (`eidetic-ml::orientation`, #78, #91) was calibrated on 119 real clips: the 92-video trip library plus 27 iPhone 4K HLG clips, 10 of them sideways and 1 upside down.
+**Orientation detection measured better.** Sideways and upside-down detection (`eidetic-ml::orientation`, #78, #91) was calibrated on 119 real clips (the 92-video trip library plus 27 iPhone 4K HLG clips). Across them, 10 are sideways and 1 is upside down; all but one of the sideways clips, and the upside-down one, are in the trip library.
 
 | | sideways clips | upright clips, maximum | upside-down clip | upright, maximum |
 |---|---|---|---|---|
@@ -91,17 +91,25 @@ On sideways, `base` overlaps: 4 upright clips score above its weakest sideways c
 
 **The larger models were measured too, and lost.** These are the same 1000-image COCO Karpathy subset and harness as above, on CUDA:
 
-| model | R@1 | R@5 | R@10 | MRR | VRAM |
+| model | R@1 | R@5 | R@10 | MRR | GPU memory |
 |---|---|---|---|---|---|
-| base 256 | 68.55% | 89.78% | 94.56% | 0.7799 | ~1 GB |
-| **so400m/14 384** | **70.53%** | **91.08%** | **95.20%** | **0.7953** | ~3 GB |
-| so400m/16 512 | 70.87% | 91.24% | 95.36% | 0.7981 | ~3 GB |
+| base 256 | 68.55% | 89.78% | 94.56% | 0.7799 | 2.1 GB |
+| **so400m/14 384** | **70.53%** | **91.08%** | **95.20%** | **0.7953** | **6.4 GB** |
+| so400m/16 512 | 70.87% | 91.24% | 95.36% | 0.7981 | not measured |
 | giant-opt/16 384 | 70.49% | 90.66% | 94.80% | 0.7927 | 9.5 GB |
 
-- **giant-opt** is no better than so400m and costs three times the memory and several times the compute.
-- **so400m/16-512** gains 0.3 points of R@1. That is within the noise of 5001 queries (about ±0.6), it is slower, and its orientation thresholds would need measuring again.
+GPU memory is what the process held on the CUDA EP with both towers loaded (fp32 weights: base 1.5 GB, so400m 4.6 GB, giant-opt 7.5 GB). Re-run on ORT 1.29 with the pinned revisions, base and so400m land within 0.06 points of the first amendment's numbers.
+
+- **giant-opt** is no better than so400m, for about 1.5x the GPU memory and several times the compute per image.
+- **so400m/16-512** gains 0.3 points of R@1. One standard error over 5001 queries is about 0.65 points, so that is noise; it is slower, and its orientation thresholds would need measuring again.
 - Neither was added.
 
 **Decision:** `so400m` (patch14-384) is the default, and `base` stays available with `EIDETIC_MODEL=base` for CPU-only machines.
 
 An existing library re-embeds once with `eidetic embed`. Until then, search names the missing model instead of returning nothing (ADR-0013). Orientation scores are then re-scored with the new embeddings, and `--backfill-sideways` covers moments embedded before the scores existed.
+
+**What else moved with the default.** Similarity thresholds that compare two stored embeddings are now per model too (`eidetic_ml::Similarity`):
+- **Repeats in the reel planner** (`near_duplicate`): 0.946 under so400m, which flags as many photo pairs as base's 0.92 did. On the trip library, 251 of the 330 pairs are the same pairs.
+- **Duplicates (`eidetic dupes`):** no so400m value separates re-exports from burst shots taken seconds apart, which so400m scores up to 0.995. Its thresholds (photos 0.995, videos 0.985) flag no burst, and they find 5 of base's 18 photo pairs and 2 of its 10 video pairs. File identity needs a perceptual hash, not a semantic model.
+
+Before loading the model, search, reel planning, MCP search and `dupes` now check that the library holds embeddings from it, so a library not yet re-embedded gets the "run `eidetic embed`" message instead of a 4.3 GiB download. In the web UI, search answers 409 with that message.

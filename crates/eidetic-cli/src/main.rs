@@ -238,9 +238,11 @@ enum Command {
     /// Report perceptual duplicates: re-exported photos and re-encoded or
     /// truncated copies of videos. Reporting only — nothing is deleted.
     Dupes {
-        /// Similarity floor for photos (videos use a slightly looser one).
-        #[arg(long, default_value_t = dupes::PHOTO_THRESHOLD)]
-        threshold: f32,
+        /// Similarity floor for photos; videos shift by the same amount from
+        /// their own default. Defaults are the active model's (base 0.985,
+        /// so400m 0.995).
+        #[arg(long)]
+        threshold: Option<f32>,
     },
     /// Remove assets from the library: the database rows, the stored
     /// original, thumbnails, playback copies and face crops. Without
@@ -659,7 +661,7 @@ async fn main() -> anyhow::Result<()> {
             }
 
             println!(
-                "Loading model (downloads ~4.2 GiB on first run; 1.4 GiB with EIDETIC_MODEL=base)…"
+                "Loading model (downloads ~4.3 GiB on first run; 1.4 GiB with EIDETIC_MODEL=base)…"
             );
 
             // Channel of (path, reply) jobs sent to the worker thread. The
@@ -773,6 +775,17 @@ async fn main() -> anyhow::Result<()> {
                 unembedded.len(),
                 videos_unembedded.len()
             );
+            // After a model change everything is "to embed" again: say why,
+            // and how to keep the old embeddings instead.
+            if let Err(eidetic_db::Error::ModelMismatch { active, stored }) =
+                repo.check_model(model_id).await
+            {
+                println!(
+                    "This re-embeds the library under {active}; its current embeddings are \
+                     from {stored}. To keep using those instead, stop here and set \
+                     EIDETIC_MODEL back to that model (e.g. EIDETIC_MODEL=base)."
+                );
+            }
 
             let mut embedded = 0u32;
             let mut skipped = 0u32;
@@ -1395,7 +1408,7 @@ async fn main() -> anyhow::Result<()> {
             };
 
             println!(
-                "Loading model (downloads ~4.2 GiB on first run; 1.4 GiB with EIDETIC_MODEL=base)…"
+                "Loading model (downloads ~4.3 GiB on first run; 1.4 GiB with EIDETIC_MODEL=base)…"
             );
             eidetic_server::serve(addr, deps).await?;
         }
@@ -1837,6 +1850,8 @@ async fn main() -> anyhow::Result<()> {
             // the id does not load the model.
             let (model_id, _dim) = eidetic_ml::active_model()
                 .context("failed to resolve the active embedding model")?;
+            // A library embedded by another model has nothing to compare yet.
+            repo.check_model(model_id).await?;
             let photos = repo
                 .fetch_all_image_embeddings(model_id)
                 .await
@@ -1846,10 +1861,12 @@ async fn main() -> anyhow::Result<()> {
                 .await
                 .context("failed to load frame embeddings")?;
 
-            // Videos use their own default; a custom --threshold shifts both
-            // by the same amount relative to the photo default.
+            // The model's thresholds; a custom --threshold shifts the video
+            // one by the same amount relative to the photo default.
+            let sim = eidetic_ml::similarity(model_id);
+            let threshold = threshold.unwrap_or(sim.photo_duplicate);
             let video_threshold =
-                (dupes::VIDEO_THRESHOLD + (threshold - dupes::PHOTO_THRESHOLD)).clamp(0.5, 1.0);
+                (sim.video_duplicate + (threshold - sim.photo_duplicate)).clamp(0.5, 1.0);
             let mut pairs = dupes::photo_pairs(&photos, threshold);
             pairs.extend(dupes::video_pairs(&videos, video_threshold));
 
@@ -2073,6 +2090,7 @@ async fn main() -> anyhow::Result<()> {
             }
 
             let config = Config::from_env()?;
+            project::check_model_ready(&config).await?;
 
             let models_dir = config.paths.models_cache.clone();
             let query_clone = query.clone();

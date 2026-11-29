@@ -71,6 +71,11 @@ impl IntoResponse for ServerError {
                     "Search temporarily unavailable.".to_string(),
                 )
             }
+            // The library needs `eidetic embed` for this model: say so, the
+            // message is the fix.
+            ServerError::DbFailed(e @ eidetic_db::Error::ModelMismatch { .. }) => {
+                (StatusCode::CONFLICT, e.to_string())
+            }
             ServerError::DbFailed(_) => {
                 tracing::error!(error = %self, "database error");
                 (
@@ -114,6 +119,11 @@ impl IntoResponse for ServerError {
 pub async fn serve(addr: SocketAddr, deps: ServerDeps) -> anyhow::Result<()> {
     use anyhow::Context;
 
+    if let Ok((active, _)) = eidetic_ml::active_model()
+        && let Err(e) = deps.repo.check_model(active).await
+    {
+        tracing::warn!("search will not work until the library is re-embedded: {e}");
+    }
     info!("loading SigLIP 2 model…");
     let models_dir = deps.models_cache.clone();
     let embedder = tokio::task::spawn_blocking(move || SiglipEmbedder::load(&models_dir))

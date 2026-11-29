@@ -248,6 +248,10 @@ impl EideticMcp {
     async fn embed(&self, text: String) -> anyhow::Result<(&'static str, Vec<f32>)> {
         use anyhow::Context;
 
+        // A library embedded by another model needs `eidetic embed`: say so
+        // before the first query pays (or downloads) the model load.
+        self.repo.check_model(eidetic_ml::active_model()?.0).await?;
+
         // First semantic query in the session pays the model load; every
         // later one is a channel round trip to the worker that already owns
         // the session. Reloading per call made an agent's second search cost

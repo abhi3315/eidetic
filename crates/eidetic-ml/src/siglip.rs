@@ -76,6 +76,39 @@ struct ModelVariant {
     text_model_data: Option<&'static str>,
     image_size: u32,
     embed_dim: usize,
+    /// How close two of this model's embeddings must be to count as the
+    /// same picture or the same scene ([`Similarity`]).
+    similarity: Similarity,
+}
+
+/// Cosine thresholds for comparing two stored embeddings of one model. They
+/// differ by model: so400m reads burst shots seconds apart as near-identical
+/// (up to 0.995) where base keeps them below 0.985.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Similarity {
+    /// Two moments read as the same scene for reel planning (a repeat).
+    pub near_duplicate: f32,
+    /// Two photos are a duplicate (`eidetic dupes`): the same picture.
+    pub photo_duplicate: f32,
+    /// Two videos are a duplicate, on their mean best-frame match.
+    pub video_duplicate: f32,
+}
+
+impl Similarity {
+    /// base's thresholds, also used for a model never measured (`large`).
+    pub const BASE: Similarity = Similarity {
+        near_duplicate: 0.92,
+        photo_duplicate: 0.985,
+        video_duplicate: 0.97,
+    };
+}
+
+/// [`Similarity`] for `model_id` (base's for an unknown id).
+pub fn similarity(model_id: &str) -> Similarity {
+    [&SIGLIP2_BASE_256, &SIGLIP2_LARGE_384, &SIGLIP2_SO400M_384]
+        .iter()
+        .find(|v| v.id == model_id)
+        .map_or(Similarity::BASE, |v| v.similarity)
 }
 
 const SIGLIP2_BASE_256: ModelVariant = ModelVariant {
@@ -87,6 +120,7 @@ const SIGLIP2_BASE_256: ModelVariant = ModelVariant {
     text_model_data: None,
     image_size: 256,
     embed_dim: 768,
+    similarity: Similarity::BASE,
 };
 
 const SIGLIP2_LARGE_384: ModelVariant = ModelVariant {
@@ -98,6 +132,7 @@ const SIGLIP2_LARGE_384: ModelVariant = ModelVariant {
     text_model_data: Some("onnx/text_model.onnx_data"),
     image_size: 384,
     embed_dim: 1024,
+    similarity: Similarity::BASE,
 };
 
 /// The default (ADR-0007, second amendment). Same shape as `large` — the
@@ -114,6 +149,18 @@ const SIGLIP2_SO400M_384: ModelVariant = ModelVariant {
     text_model_data: Some("onnx/text_model.onnx_data"),
     image_size: 384,
     embed_dim: 1152,
+    // Measured on the 325-asset trip library against base's verdicts.
+    // near_duplicate flags as many photo pairs as base's 0.92 did (330, 251
+    // of them the same pairs). For duplicates no value separates: burst
+    // shots score up to 0.9949, above 13 of base's 18 duplicate pairs, so
+    // these are the lowest values with no burst flagged; they keep 5 of 18
+    // photo and 2 of 10 video pairs. File identity is a job for a perceptual
+    // hash, not a semantic model.
+    similarity: Similarity {
+        near_duplicate: 0.946,
+        photo_duplicate: 0.995,
+        video_duplicate: 0.985,
+    },
 };
 
 /// Resolve the `EIDETIC_MODEL` value to a variant.
@@ -861,7 +908,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires SigLIP 2 ONNX model; set EIDETIC_MODELS_CACHE and EIDETIC_TEST_IMAGE"]
-    fn image_embedding_is_768_dim_and_normalized() {
+    fn image_embedding_has_the_model_width_and_is_normalized() {
         let models_dir = std::env::var("EIDETIC_MODELS_CACHE")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|_| {
@@ -876,7 +923,7 @@ mod tests {
             .expect("set EIDETIC_TEST_IMAGE=/path/to/any.jpg");
 
         let emb = embedder.embed(&test_image).expect("embed image");
-        assert_eq!(emb.len(), 768);
+        assert_eq!(emb.len(), embedder.dim());
         let dot: f32 = emb.iter().map(|x| x * x).sum();
         assert!((dot - 1.0).abs() < 1e-4, "not normalized: dot={dot}");
     }
