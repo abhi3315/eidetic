@@ -92,8 +92,9 @@ pub const SO400M_MODEL: &str =
 ///   than it should. Upside down: +0.022 against at most +0.0031.
 /// - `so400m` separates both: sideways +0.0041 to +0.0247 against at most
 ///   +0.0034 upright (a thin gap, so `hint_at` sits between them), upside
-///   down +0.043 against at most -0.0085, so any positive score is worth a
-///   look.
+///   down +0.043 against at most -0.0085 upright and +0.0035 sideways (a
+///   sideways clip reads a little upside down too), so `flip_hint_at` sits
+///   above the sideways clips.
 const CALIBRATIONS: [(&str, Calibration); 2] = [
     (
         BASE_MODEL,
@@ -110,7 +111,7 @@ const CALIBRATIONS: [(&str, Calibration); 2] = [
             turn_at: 0.006,
             hint_at: 0.0035,
             flip_at: 0.02,
-            flip_hint_at: 0.0,
+            flip_hint_at: 0.005,
         },
     ),
 ];
@@ -188,10 +189,10 @@ impl SidewaysScores {
         }
     }
 
-    /// The turn these scores call for, read with model calibration `c`. A
-    /// confident turn beats a hint; when a quarter and a half turn are both
-    /// confident, the one whose score clears its threshold by the larger
-    /// factor wins; between hints, the quarter turn. Ties between the
+    /// The turn these scores call for, read with model calibration `c`: of
+    /// the quarter turn (margin above `hint_at`) and the half turn (score
+    /// above `flip_hint_at`), the one whose score is the larger multiple of
+    /// its turning threshold, confident at 1x or more. Ties between the
     /// quarter turns are no evidence for either.
     pub fn verdict(&self, c: &Calibration) -> Option<Verdict> {
         // A tie, or a NaN, is evidence for neither quarter turn.
@@ -200,25 +201,21 @@ impl SidewaysScores {
             Some(std::cmp::Ordering::Greater) => Some((270, self.as_is - self.ccw)),
             _ => None,
         }
-        .filter(|&(_, margin)| margin > c.hint_at);
-        let half = self.upside_down > c.flip_hint_at;
-        let confident_quarter = quarter.filter(|&(_, m)| m >= c.turn_at);
-        let confident_half = self.upside_down >= c.flip_at;
-        let verdict = |turn_cw, confident| Some(Verdict { turn_cw, confident });
-        match (confident_quarter, confident_half) {
-            // Both clear their bar (so400m reads an upside-down clip as
-            // somewhat sideways too): the one that clears it by more.
-            (Some((turn, m)), true) if m / c.turn_at > self.upside_down / c.flip_at => {
-                verdict(turn, true)
-            }
-            (_, true) => verdict(180, true),
-            (Some((turn, _)), false) => verdict(turn, true),
-            (None, false) => match quarter {
-                Some((turn, _)) => verdict(turn, false),
-                None if half => verdict(180, false),
-                None => None,
-            },
-        }
+        .filter(|&(_, margin)| margin > c.hint_at)
+        .map(|(turn, margin)| (turn, margin / c.turn_at));
+        let half = (self.upside_down > c.flip_hint_at).then(|| (180, self.upside_down / c.flip_at));
+        // Each candidate as a multiple of its own threshold: the larger wins
+        // (so400m reads an upside-down clip as somewhat sideways too, but
+        // far more upside down), and it is confident from 1x up. An exact
+        // tie goes to the half turn.
+        [quarter, half]
+            .into_iter()
+            .flatten()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(turn_cw, times)| Verdict {
+                turn_cw,
+                confident: times >= 1.0,
+            })
     }
 }
 
@@ -281,16 +278,16 @@ mod tests {
             None,
             "upright clips reach +0.003"
         );
-        // A confident quarter turn beats a half-turn hint, and a quarter-turn
-        // hint loses to a confident half turn.
+        // A confident quarter turn beats a half-turn hint, a confident half
+        // turn beats a quarter-turn hint.
         let sideways = s(0.010, 0.012, 0.002);
         assert_eq!(flipped(0.007, sideways).verdict(&BASE), v(270, true));
         let leaning = s(0.004, 0.006, 0.001);
         assert_eq!(flipped(0.022, leaning).verdict(&BASE), v(180, true));
         assert_eq!(
             flipped(0.007, leaning).verdict(&BASE),
-            v(270, false),
-            "hints: quarter first"
+            v(180, false),
+            "between hints, the stronger multiple: 0.7x against 0.5x"
         );
     }
 
