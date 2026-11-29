@@ -489,7 +489,7 @@ impl EideticMcp {
             Index basis: every slot number in one call — reorder included — is the 1-based \"n\" from the cut list BEFORE the call; a drop does not renumber later ops. \
             Ops apply in a fixed order regardless of how they are listed: pin/unpin, retime, transition, swap, rotate, drop, reorder. \
             look grades the whole reel (natural, vivid, warm, cool, film, mono; {\"op\":\"look\",\"look\":\"warm\"}, no slot). \
-            rotate turns a slot's picture clockwise by degrees (90, 180, 270, or -90 counter-clockwise; 0 undoes): use it when a clip's content lies on its side although its metadata is upright (sky at the left or right edge on a preview sheet) instead of swapping the shot away; it applies after swaps, so it turns the shot a swap in the same call brings in, and a swap in a later call resets the turn with the footage. \
+            rotate turns a slot's picture clockwise by degrees (90, 180, 270, or -90 counter-clockwise; 0 undoes): use it when a clip's content lies on its side or upside down although its metadata is upright (sky at the left or right edge on a preview sheet) instead of swapping the shot away; it applies after swaps, so it turns the shot a swap in the same call brings in, and a swap in a later call resets the turn with the footage. \
             A reorder lists every slot not dropped in this call exactly once (4 slots, drop 2 → order [4,1,3]). \
             Pinned slots refuse swap and drop; pinning in the same call already protects, unpinning in the same call already releases. \
             A transition belongs to its shot and moves with it on reorder; the shot that ends up first has no joint, so its transition is ignored. \
@@ -1012,8 +1012,8 @@ fn grid_provenance(g: &eidetic_ingest::beats::BeatGrid) -> Value {
 const SIGNALS_NOTE: &str = "motion (videos only): mean pixel change between the matched frame and one 0.2s later, 0..1, uncalibrated — compare slots, don't threshold; null = not measured. \
      similar_to: other slots that repeat this one — the same footage (same photo, or the same moment of the same video) or a near-duplicate stored embedding (same scene, maybe a different file); null = could not be checked. \
      width/height/rotation_cw come from file metadata: they can flag a rotation the render will not apply (may_render_sideways), but rotation 0 does not prove the picture is upright. \
-     rotate: the clockwise turn (90, 180 or 270) this edit applies on top of that, set with the rotate op for a clip whose content lies on its side; absent = none. \
-     sideways (videos only): what zero-shot detection made of the clip's content when it was planned or swapped in — turn is the clockwise turn that would stand it upright; applied: true means the planner already set rotate to it (undo with rotate 0 if the clip was upright), false means the evidence was weak: look before turning. Absent = not flagged, or never checked; detection misses some sideways clips.";
+     rotate: the clockwise turn (90, 180 or 270) this edit applies on top of that, set with the rotate op for a clip whose content lies on its side or upside down; absent = none. \
+     sideways (videos only): what zero-shot detection made of the clip's content when it was planned or swapped in — turn is the clockwise turn that would stand it upright (90 or 270 for content on its side, 180 for upside down); applied: true means the planner already set rotate to it (undo with rotate 0 if the clip was upright), false means the evidence was weak: look before turning. Absent = not flagged, or never checked; detection misses some sideways and upside-down clips.";
 
 /// A transition in the edit-op vocabulary, e.g. `crossfade:0.8`.
 fn transition_spec(t: reel::Transition) -> String {

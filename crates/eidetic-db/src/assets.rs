@@ -249,9 +249,10 @@ pub struct NewFrame {
     pub vector: Vec<f32>,
     pub motion: Option<f32>,
     /// How sideways the frame looks as it is, turned 90° clockwise and
-    /// turned 90° counter-clockwise (eidetic-ml's `SidewaysScores`, in that
-    /// order); None = not scored.
-    pub sideways: Option<[f32; 3]>,
+    /// turned 90° counter-clockwise, then how much more upside down it looks
+    /// than turned 180° (eidetic-ml's `SidewaysScores`, in that order);
+    /// None = not scored.
+    pub sideways: Option<[f32; 4]>,
 }
 
 /// A video whose embedded moments lack a signal (see
@@ -287,7 +288,7 @@ pub struct MomentSignals {
     pub motion: Option<f32>,
 }
 
-fn check_sideways(id: AssetId, sideways: Option<[f32; 3]>) -> crate::Result<()> {
+fn check_sideways(id: AssetId, sideways: Option<[f32; 4]>) -> crate::Result<()> {
     match sideways.and_then(|s| s.into_iter().find(|x| !x.is_finite())) {
         Some(bad) => Err(crate::Error::InvalidSignal {
             signal: "sideways",
@@ -642,7 +643,8 @@ impl AssetsRepo {
         for f in frames {
             sqlx::query(
                 "INSERT INTO frame_embeddings (asset_id, ts_secs, dim, vector, model_id, motion, \
-                 sideways_as_is, sideways_cw, sideways_ccw) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 sideways_as_is, sideways_cw, sideways_ccw, upside_down) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(id_text(id))
             .bind(f.ts_secs)
@@ -653,6 +655,7 @@ impl AssetsRepo {
             .bind(f.sideways.map(|s| s[0]))
             .bind(f.sideways.map(|s| s[1]))
             .bind(f.sideways.map(|s| s[2]))
+            .bind(f.sideways.map(|s| s[3]))
             .execute(&mut *tx)
             .await
             .map_err(crate::Error::Query)?;
@@ -679,13 +682,14 @@ impl AssetsRepo {
     }
 
     /// Every video with at least one moment embedded by `model_id` that has
-    /// no sideways scores (rows from before migration 012): the input to
-    /// `eidetic embed --backfill-sideways`. Only those timestamps, ascending.
+    /// no orientation scores, or no upside-down one (rows from before
+    /// migrations 012 and 013): the input to `eidetic embed
+    /// --backfill-sideways`. Only those timestamps, ascending.
     pub async fn fetch_sideways_backlog(&self, model_id: &str) -> crate::Result<Vec<FrameBacklog>> {
         let rows: Vec<(String, String, Option<f64>, f64)> = sqlx::query_as(
             "SELECT f.asset_id, a.storage_path, a.duration_secs, f.ts_secs \
              FROM frame_embeddings f JOIN assets a ON a.id = f.asset_id \
-             WHERE f.model_id = ? AND f.sideways_as_is IS NULL \
+             WHERE f.model_id = ? AND f.upside_down IS NULL \
              ORDER BY f.asset_id, f.ts_secs",
         )
         .bind(model_id)
@@ -701,7 +705,7 @@ impl AssetsRepo {
         &self,
         id: AssetId,
         model_id: &str,
-        scored: &[(f64, [f32; 3])],
+        scored: &[(f64, [f32; 4])],
     ) -> crate::Result<()> {
         for (_, s) in scored {
             check_sideways(id, Some(*s))?;
@@ -709,12 +713,13 @@ impl AssetsRepo {
         let mut tx = self.pool.begin().await.map_err(crate::Error::Query)?;
         for (ts, s) in scored {
             sqlx::query(
-                "UPDATE frame_embeddings SET sideways_as_is = ?, sideways_cw = ?, sideways_ccw = ? \
-                 WHERE asset_id = ? AND ts_secs = ? AND model_id = ?",
+                "UPDATE frame_embeddings SET sideways_as_is = ?, sideways_cw = ?, sideways_ccw = ?, \
+                 upside_down = ? WHERE asset_id = ? AND ts_secs = ? AND model_id = ?",
             )
             .bind(s[0])
             .bind(s[1])
             .bind(s[2])
+            .bind(s[3])
             .bind(id_text(id))
             .bind(ts)
             .bind(model_id)
@@ -726,15 +731,16 @@ impl AssetsRepo {
         Ok(())
     }
 
-    /// Each listed video's per-frame sideways scores from `model_id`'s rows
-    /// (frames scored by another model, or not at all, are left out); a
-    /// video with none is absent from the map.
+    /// Each listed video's per-frame orientation scores from `model_id`'s
+    /// rows (frames scored by another model, not at all, or before the
+    /// upside-down score existed are left out); a video with none is absent
+    /// from the map.
     pub async fn fetch_clip_sideways(
         &self,
         model_id: &str,
         ids: &[AssetId],
-    ) -> crate::Result<std::collections::HashMap<AssetId, Vec<[f32; 3]>>> {
-        let mut out: std::collections::HashMap<AssetId, Vec<[f32; 3]>> =
+    ) -> crate::Result<std::collections::HashMap<AssetId, Vec<[f32; 4]>>> {
+        let mut out: std::collections::HashMap<AssetId, Vec<[f32; 4]>> =
             std::collections::HashMap::new();
         if ids.is_empty() {
             return Ok(out);
@@ -743,21 +749,21 @@ impl AssetsRepo {
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "SELECT asset_id, sideways_as_is, sideways_cw, sideways_ccw FROM frame_embeddings \
-             WHERE model_id = ? AND sideways_as_is IS NOT NULL AND sideways_cw IS NOT NULL \
-             AND sideways_ccw IS NOT NULL AND asset_id IN ({placeholders}) \
+            "SELECT asset_id, sideways_as_is, sideways_cw, sideways_ccw, upside_down \
+             FROM frame_embeddings WHERE model_id = ? AND upside_down IS NOT NULL \
+             AND asset_id IN ({placeholders}) \
              ORDER BY asset_id, ts_secs"
         );
         // Safe: constant text plus `?` placeholders; every value goes through `.bind`.
-        let mut q =
-            sqlx::query_as::<_, (String, f64, f64, f64)>(sqlx::AssertSqlSafe(sql)).bind(model_id);
+        let mut q = sqlx::query_as::<_, (String, f64, f64, f64, f64)>(sqlx::AssertSqlSafe(sql))
+            .bind(model_id);
         for id in ids {
             q = q.bind(id_text(*id));
         }
-        for (id, a, b, c) in q.fetch_all(&self.pool).await.map_err(crate::Error::Query)? {
+        for (id, a, b, c, d) in q.fetch_all(&self.pool).await.map_err(crate::Error::Query)? {
             out.entry(parse_id(&id))
                 .or_default()
-                .push([a as f32, b as f32, c as f32]);
+                .push([a as f32, b as f32, c as f32, d as f32]);
         }
         Ok(out)
     }

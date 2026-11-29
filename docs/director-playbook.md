@@ -47,15 +47,18 @@ not invented.
    in a fixed order whatever order you list them: pin/unpin → retime →
    transition → swap → rotate → drop → reorder. A bad op fails the whole
    call and nothing is saved.
-   - **Sideways content.** Phones filming with orientation lock on record
-     clips whose metadata says upright while the picture lies on its side
-     (sky on the left or right edge). Metadata cannot show this; a
-     preview sheet or the human can. Fix it with `rotate` (`degrees` 90
-     clockwise, -90 counter-clockwise) rather than swapping a good shot
+   - **Sideways or upside-down content.** Phones filming with orientation
+     lock on record clips whose metadata says upright while the picture
+     lies on its side (sky on the left or right edge), and a phone held
+     the wrong way up records one upside down (sky at the bottom).
+     Metadata cannot show this; a preview sheet or the human can. Fix it
+     with `rotate` (`degrees` 90 clockwise, -90 counter-clockwise, 180 for
+     upside down) rather than swapping a good shot
      away; rotate after a swap in the same batch turns the new shot, and
      a later swap of that slot resets the turn with the footage. The
-     planner already turns clips whose content clearly looks sideways
-     (`sideways.applied: true` in the cut list) and flags the doubtful
+     planner already turns clips whose content clearly looks sideways or
+     upside down (`sideways.applied: true` in the cut list, `turn` 180 for
+     upside down) and flags the doubtful
      ones (`applied: false`): look at those before turning them, and
      check an auto-turned clip too — detection is a zero-shot guess that
      misses some sideways clips and, rarely, picks the wrong way.

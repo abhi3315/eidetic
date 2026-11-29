@@ -156,9 +156,9 @@ pub struct Slot {
     pub near_duplicates: Option<Vec<SlotRef>>,
 }
 
-/// Sideways detection's finding for a video slot (eidetic-ml orientation):
-/// its content looked like it lies on its side and `turn_cw` stands it
-/// upright. `applied` = the evidence was strong enough that the planner set
+/// Orientation detection's finding for a video slot (eidetic-ml
+/// orientation): its content looked like it lies on its side (`turn_cw` 90
+/// or 270) or is upside down (180), and `turn_cw` stands it upright. `applied` = the evidence was strong enough that the planner set
 /// [`Slot::rotate`] to it; otherwise it is only a hint to check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SidewaysNote {
@@ -613,17 +613,17 @@ impl Slot {
         if self.rotate != 0 {
             s.push_str(&format!(" [turned {}° clockwise]", self.rotate));
         }
-        match self.sideways {
-            Some(SidewaysNote { applied: true, .. }) => {
-                s.push_str(" [auto-turned: content looked sideways]");
-            }
-            Some(SidewaysNote {
-                turn_cw,
-                applied: false,
-            }) => s.push_str(&format!(
-                " [content may lie on its side: check it, a {turn_cw}° turn would stand it up]"
-            )),
-            None => {}
+        if let Some(SidewaysNote { turn_cw, applied }) = self.sideways {
+            let looked = if turn_cw == 180 {
+                "be upside down"
+            } else {
+                "lie on its side"
+            };
+            s.push_str(&if applied {
+                format!(" [auto-turned: content looked to {looked}]")
+            } else {
+                format!(" [content may {looked}: check it, a {turn_cw}° turn would stand it up]")
+            });
         }
         if self.kind == SlotKind::Video {
             match self.motion {

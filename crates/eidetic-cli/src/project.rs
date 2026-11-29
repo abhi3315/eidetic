@@ -261,7 +261,8 @@ impl ReelProject {
             );
             if let Some(note) = s.sideways {
                 ensure!(
-                    matches!(note.turn_cw, 90 | 270) && (!note.applied || s.rotate == note.turn_cw),
+                    matches!(note.turn_cw, 90 | 180 | 270)
+                        && (!note.applied || s.rotate == note.turn_cw),
                     "slot {n}'s sideways note (turn {}°, applied {}) does not match its rotation {}°",
                     note.turn_cw,
                     note.applied,
@@ -1699,6 +1700,17 @@ async fn stand_upright(repo: &AssetsRepo, model_id: &str, slots: &mut [Slot]) ->
         .fetch_clip_sideways(model_id, &videos)
         .await
         .context("failed to load sideways scores")?;
+    // A planned clip has embeddings, so a missing score means it was embedded
+    // before the check (or before its upside-down score, migration 013).
+    let unscored: std::collections::HashSet<_> =
+        videos.iter().filter(|v| !scores.contains_key(v)).collect();
+    if !unscored.is_empty() {
+        eprintln!(
+            "{} planned clip(s) have not been checked for sideways or upside-down content, so \
+             none of them can be turned upright; `eidetic embed --backfill-sideways` checks them.",
+            unscored.len()
+        );
+    }
     let mut turned = 0usize;
     for slot in slots
         .iter_mut()
@@ -1708,7 +1720,7 @@ async fn stand_upright(repo: &AssetsRepo, model_id: &str, slots: &mut [Slot]) ->
             .get(&slot.asset)
             .into_iter()
             .flatten()
-            .map(|&[as_is, cw, ccw]| SidewaysScores { as_is, cw, ccw })
+            .map(|&row| SidewaysScores::from_row(row))
             .collect();
         slot.sideways = SidewaysScores::mean(&frames)
             .and_then(|m| m.verdict())
@@ -1727,8 +1739,8 @@ async fn stand_upright(repo: &AssetsRepo, model_id: &str, slots: &mut [Slot]) ->
     }
     if turned > 0 {
         eprintln!(
-            "Turned {turned} clip(s) whose content looked sideways; `reel edit --rotate N 0` \
-             undoes one."
+            "Turned {turned} clip(s) whose content looked sideways or upside down; \
+             `reel edit --rotate N 0` undoes one."
         );
     }
     Ok(())
@@ -2993,7 +3005,7 @@ mod tests {
         // The calibrated model, whatever EIDETIC_MODEL the test runs under.
         let model_id = eidetic_ml::orientation::CALIBRATED_MODEL;
         let mut ids = Vec::new();
-        for n in 0..6u8 {
+        for n in 0..7u8 {
             let asset = eidetic_db::NewAsset {
                 hash: format!("{n:02x}").repeat(32),
                 original_filename: format!("v{n}"),
@@ -3033,7 +3045,7 @@ mod tests {
             }
         }
         // [as_is, cw, ccw] per frame; each clip averages its two frames.
-        let scores: [Option<[[f32; 3]; 2]>; 6] = [
+        let scores: [Option<[[f32; 3]; 2]>; 7] = [
             // Clearly sideways, upright once turned counter-clockwise.
             Some([[0.012, 0.014, 0.004], [0.010, 0.012, 0.002]]),
             // A small drop: a hint, not a turn.
@@ -3047,8 +3059,13 @@ mod tests {
             // One noisy frame (as upright clips have) in a sideways clip:
             // the clip as a whole decides, wherever the slot is cut.
             Some([[0.016, 0.018, 0.002], [0.002, 0.004, 0.0]]),
+            // Upright to the quarter-turn test, but upside down: its
+            // upside-down score is set below.
+            Some([[0.001, 0.009, 0.008], [0.002, 0.010, 0.009]]),
         ];
-        for (id, s) in ids.iter().zip(scores) {
+        // The upside-down score per clip: upright clips score below zero.
+        let upside_down = [-0.02, -0.02, -0.02, 0.0, -0.02, -0.02, 0.022];
+        for ((id, s), down) in ids.iter().zip(scores).zip(upside_down) {
             let frames: Vec<eidetic_db::NewFrame> = [1.0, 5.0]
                 .iter()
                 .enumerate()
@@ -3056,7 +3073,7 @@ mod tests {
                     ts_secs: ts,
                     vector: vec![1.0, 0.0],
                     motion: None,
-                    sideways: s.map(|f| f[k]),
+                    sideways: s.map(|f| [f[k][0], f[k][1], f[k][2], down]),
                 })
                 .collect();
             repo.store_frame_embeddings(*id, &frames, model_id)
@@ -3114,6 +3131,12 @@ mod tests {
             "photos are not checked"
         );
         assert_eq!((slots[5].rotate, slots[5].sideways), (270, note(270, true)));
+        assert_eq!((slots[6].rotate, slots[6].sideways), (180, note(180, true)));
+        assert!(
+            slots[6].describe().contains("looked to be upside down"),
+            "{}",
+            slots[6].describe()
+        );
         for s in [&later, &between] {
             assert_eq!(
                 (s.rotate, s.sideways),

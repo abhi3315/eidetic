@@ -321,23 +321,28 @@ async fn migration_keeps_existing_frames_as_unmeasured() {
     assert_eq!(got[0].embedding.as_deref(), Some(&[1.0, 0.0][..]));
 }
 
-/// Sideways scores (migration 012): stored with the frame or backfilled
-/// onto it, read back per clip only from the asking model's rows, and
-/// listed as a backlog until scored. Non-finite scores are refused.
+/// Orientation scores (migrations 012 and 013): stored with the frame or
+/// backfilled onto it, read back per clip only from the asking model's rows,
+/// and listed as a backlog until scored. A row from before the upside-down
+/// score is backlog and unread. Non-finite scores are refused.
 #[tokio::test]
 async fn sideways_scores_round_trip_per_model_and_backfill_their_backlog() {
     let (_tmp, config) = temp_db();
-    let repo = AssetsRepo::new(eidetic_db::connect(&config).await.expect("connect"));
+    let pool = eidetic_db::connect(&config).await.expect("connect");
+    let repo = AssetsRepo::new(pool.clone());
     let scored = insert(&repo, 1, "video/mp4").await;
     let unscored = insert(&repo, 2, "video/mp4").await;
     let legacy = insert(&repo, 3, "video/mp4").await;
-    let with = |ts: f64, s: [f32; 3]| NewFrame {
+    let with = |ts: f64, s: [f32; 4]| NewFrame {
         sideways: Some(s),
         ..frame(ts, [1.0, 0.0], None)
     };
     repo.store_frame_embeddings(
         scored,
-        &[with(1.0, [0.01, 0.02, 0.0]), with(4.0, [0.03, 0.04, 0.01])],
+        &[
+            with(1.0, [0.01, 0.02, 0.0, -0.02]),
+            with(4.0, [0.03, 0.04, 0.01, 0.015]),
+        ],
         MODEL,
     )
     .await
@@ -349,7 +354,7 @@ async fn sideways_scores_round_trip_per_model_and_backfill_their_backlog() {
     )
     .await
     .unwrap();
-    repo.store_frame_embeddings(legacy, &[with(2.0, [0.5, 0.5, 0.5])], LEGACY)
+    repo.store_frame_embeddings(legacy, &[with(2.0, [0.5, 0.5, 0.5, 0.5])], LEGACY)
         .await
         .unwrap();
 
@@ -358,7 +363,10 @@ async fn sideways_scores_round_trip_per_model_and_backfill_their_backlog() {
         .await
         .unwrap();
     assert_eq!(got.len(), 1, "unscored and other-model clips are absent");
-    assert_eq!(got[&scored], vec![[0.01, 0.02, 0.0], [0.03, 0.04, 0.01]]);
+    assert_eq!(
+        got[&scored],
+        vec![[0.01, 0.02, 0.0, -0.02], [0.03, 0.04, 0.01, 0.015]]
+    );
     assert!(
         repo.fetch_clip_sideways(MODEL, &[])
             .await
@@ -373,7 +381,7 @@ async fn sideways_scores_round_trip_per_model_and_backfill_their_backlog() {
     assert_eq!(backlog[0].timestamps, vec![1.0, 4.0]);
 
     // Backfill one moment: the other stays backlog, embeddings untouched.
-    repo.store_frame_sideways(unscored, MODEL, &[(4.0, [0.2, 0.1, 0.3])])
+    repo.store_frame_sideways(unscored, MODEL, &[(4.0, [0.2, 0.1, 0.3, 0.0])])
         .await
         .unwrap();
     assert_eq!(
@@ -382,7 +390,7 @@ async fn sideways_scores_round_trip_per_model_and_backfill_their_backlog() {
     );
     assert_eq!(
         repo.fetch_clip_sideways(MODEL, &[unscored]).await.unwrap()[&unscored],
-        vec![[0.2, 0.1, 0.3]]
+        vec![[0.2, 0.1, 0.3, 0.0]]
     );
     let sig = repo
         .fetch_moment_signals(
@@ -397,7 +405,7 @@ async fn sideways_scores_round_trip_per_model_and_backfill_their_backlog() {
     assert_eq!(sig[0].embedding.as_deref(), Some(&[0.0, 1.0][..]));
 
     // A backfill written for another model's rows touches nothing.
-    repo.store_frame_sideways(unscored, LEGACY, &[(1.0, [0.9, 0.9, 0.9])])
+    repo.store_frame_sideways(unscored, LEGACY, &[(1.0, [0.9, 0.9, 0.9, 0.9])])
         .await
         .unwrap();
     assert_eq!(
@@ -407,12 +415,12 @@ async fn sideways_scores_round_trip_per_model_and_backfill_their_backlog() {
 
     // Non-finite scores never reach the database.
     assert!(
-        repo.store_frame_embeddings(scored, &[with(1.0, [f32::NAN, 0.0, 0.0])], MODEL)
+        repo.store_frame_embeddings(scored, &[with(1.0, [0.0, 0.0, 0.0, f32::NAN])], MODEL)
             .await
             .is_err()
     );
     assert!(
-        repo.store_frame_sideways(unscored, MODEL, &[(1.0, [0.0, f32::INFINITY, 0.0])])
+        repo.store_frame_sideways(unscored, MODEL, &[(1.0, [0.0, f32::INFINITY, 0.0, 0.0])])
             .await
             .is_err()
     );
@@ -420,5 +428,22 @@ async fn sideways_scores_round_trip_per_model_and_backfill_their_backlog() {
         repo.fetch_clip_sideways(MODEL, &[scored]).await.unwrap()[&scored].len(),
         2,
         "the refused rewrite left the stored frames alone"
+    );
+
+    // A frame scored before migration 013 has the sideways scores but no
+    // upside-down one: unread, and backlog until all four are scored again.
+    sqlx::query("UPDATE frame_embeddings SET upside_down = NULL WHERE ts_secs = 4.0")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.fetch_clip_sideways(MODEL, &[scored]).await.unwrap()[&scored].len(),
+        1
+    );
+    let backlog = repo.fetch_sideways_backlog(MODEL).await.unwrap();
+    assert!(
+        backlog
+            .iter()
+            .any(|b| b.id == scored && b.timestamps == vec![4.0])
     );
 }

@@ -1,0 +1,15 @@
+-- Per-moment "content is upside down" score for video frames
+-- (eidetic-ml::orientation), next to migration 012's sideways scores.
+--
+-- A phone held the wrong way up records a clip whose metadata says upright
+-- while the picture is upside down; turning it a quarter, all 012 tries,
+-- leaves it on its side. At embed time each sampled frame is now also
+-- turned 180° and `upside_down` stores how much more upside down it looks
+-- as it is than turned, against fixed SigLIP prompts.
+--
+-- The four orientation scores are written together, and planning reads a
+-- frame only when all four are set. Rows scored before this migration have
+-- the three sideways scores and a NULL here, so they count as unscored
+-- until `eidetic embed --backfill-sideways` scores all four again (it needs
+-- the model, ffmpeg and the originals, so nothing is backfilled here).
+ALTER TABLE frame_embeddings ADD COLUMN upside_down REAL;

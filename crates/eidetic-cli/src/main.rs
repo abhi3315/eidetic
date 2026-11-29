@@ -52,10 +52,11 @@ enum Command {
         /// and changes no embedding.
         #[arg(long)]
         backfill_motion: bool,
-        /// Only score already-embedded video moments for sideways content
-        /// (clips filmed with orientation lock on, whose picture lies on its
-        /// side): embedded before the scores existed. Needs ffmpeg and loads
-        /// the embedding model; changes no embedding.
+        /// Only score already-embedded video moments for sideways or
+        /// upside-down content (clips whose picture lies on its side or is
+        /// upside down while their metadata says upright): embedded before
+        /// the scores existed. Needs ffmpeg and loads the embedding model;
+        /// changes no embedding.
         #[arg(long, conflicts_with = "backfill_motion")]
         backfill_sideways: bool,
     },
@@ -616,7 +617,8 @@ async fn main() -> anyhow::Result<()> {
                     .len();
                 if unscored > 0 {
                     eprintln!(
-                        "{unscored} embedded video(s) were never checked for sideways content; \
+                        "{unscored} embedded video(s) have not been checked for sideways \
+                         or upside-down content; \
                          `eidetic embed --backfill-sideways` scores them (reels cannot turn \
                          them upright until then)."
                     );
@@ -2335,9 +2337,11 @@ async fn reel_edit(
 }
 
 /// `eidetic embed --backfill-sideways`: score embedded video moments of the
-/// active model that have no sideways scores. Each moment's frame is decoded
-/// again and embedded three ways (as it is and turned both ways); stored
-/// embeddings are untouched. A moment that cannot be decoded stays unscored
+/// active model that have no orientation scores, or none for upside-down
+/// content (scored before migration 013). Each moment's frame is decoded
+/// again and embedded four ways (as it is, turned a quarter either way and
+/// turned 180°) and all four scores are written; stored embeddings are
+/// untouched. A moment that cannot be decoded stays unscored
 /// and is listed again next run.
 async fn backfill_sideways_scores(
     repo: &eidetic_db::AssetsRepo,
@@ -2362,7 +2366,7 @@ async fn backfill_sideways_scores(
         .await
         .context("failed to list unscored video moments")?;
     if backlog.is_empty() {
-        println!("Every embedded video moment already has sideways scores.");
+        println!("Every embedded video moment already has its orientation scores.");
         return Ok(());
     }
     let models_dir = models_dir.to_path_buf();
@@ -2377,7 +2381,7 @@ async fn backfill_sideways_scores(
         let path = video.storage_path.clone();
         let timestamps = video.timestamps.clone();
         let (back, results) = tokio::task::spawn_blocking(move || {
-            let mut results: Vec<(f64, Option<[f32; 3]>)> = Vec::new();
+            let mut results: Vec<(f64, Option<[f32; 4]>)> = Vec::new();
             let sdr = eidetic_ingest::video::sdr_filter(&path);
             for ts in timestamps {
                 let frame = match eidetic_ingest::video::extract_frame(&path, ts, sdr) {
@@ -2397,7 +2401,7 @@ async fn backfill_sideways_scores(
         .await
         .context("sideways thread panicked")?;
         embedder = back;
-        let ok: Vec<(f64, [f32; 3])> = results
+        let ok: Vec<(f64, [f32; 4])> = results
             .iter()
             .filter_map(|(ts, s)| s.map(|s| (*ts, s)))
             .collect();
