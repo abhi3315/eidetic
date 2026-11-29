@@ -2952,6 +2952,11 @@ fn hdr_video_is_tone_mapped_and_the_reel_is_tagged_sdr() {
         "yuv420p10le",
         &arg(&hlg),
     ]);
+    let probe = eidetic_ingest::video::probe(&hlg).unwrap().unwrap();
+    if eidetic_ingest::video::hdr_to_sdr(&probe).is_none() {
+        eprintln!("skipping: ffmpeg has no zscale");
+        return;
+    }
     let sdr = lib.join("sdr.mp4");
     ffmpeg(&[
         "-f",
@@ -2969,8 +2974,8 @@ fn hdr_video_is_tone_mapped_and_the_reel_is_tagged_sdr() {
         duration: 1.0,
         transition_in: json!("cut"),
     };
-    let mut mcp = Mcp::start(dir);
-    // Cover keeps the picture plain; blur exercises the 10-bit overlay.
+    let mut mcp = Mcp::start_with(dir, &["--allow-previews"]);
+    // Cover keeps the picture plain; blur goes through split and overlay.
     for frame in ["cover", "blur"] {
         let project = write_project(dir, (180, 320), frame, &[clip(&hlg), clip(&sdr)]);
         std::fs::remove_file(dir.join("reel.mp4")).ok();
@@ -2995,6 +3000,15 @@ fn hdr_video_is_tone_mapped_and_the_reel_is_tagged_sdr() {
         let [r, g, _] = centre_pixel(&reel, 0.5);
         assert!(r < 25 && g > 110, "{frame}: not tone-mapped: r={r} g={g}");
     }
+    // The preview sheet shows the tone map the render applies.
+    let project = write_project(dir, (320, 180), "pad", &[clip(&hlg)]);
+    let (_, img) = sheet(&mcp.call_raw("preview_sheet", json!({"project": arg(&project)})));
+    let (x, y) = tile_origin(0);
+    let [r, g, _] = patch(&img, x + 160, y + 90);
+    assert!(
+        r < 25 && g > 110,
+        "preview tile not tone-mapped: r={r} g={g}"
+    );
 }
 
 /// RGB of the centre pixel of `video`'s frame at `at` seconds.

@@ -1010,9 +1010,9 @@ pub fn render(
         };
         // After the framing, so the tone map runs at output size: on 4K60
         // iPhone footage, at full size it took a segment 2.5x as long, after
-        // the scale 7% longer. Every reel is SDR BT.709: an HDR segment left
-        // as decoded came out grey, and tagged HLG, which the lossless join
-        // then gave the whole reel when it opened it.
+        // the scale 7% longer. Left as decoded, an HDR segment came out grey,
+        // and tagged HLG, which the lossless join then gave the whole reel
+        // when it opened it.
         if let Some(sdr) = probe.as_ref().and_then(eidetic_ingest::video::hdr_to_sdr) {
             vf.push(',');
             vf.push_str(sdr);
@@ -1910,8 +1910,10 @@ fn cover_filter(w: u32, h: u32, fx: Option<f64>) -> String {
 
 /// Fit the input to the frame per `fit` and normalise fps so concat's
 /// `-c copy` join is legal across segments. The pixel format is left to the
-/// caller's last step: a 10-bit HDR source must reach [`to_sdr`] as 10-bit,
-/// or its tone map bands.
+/// caller's last step, so a 10-bit HDR source reaches the tone map
+/// ([`eidetic_ingest::video::hdr_to_sdr`]) as 10-bit. Blur fill's darkened
+/// background (`eq`) is 8-bit only, which takes its overlay to 8-bit; no
+/// difference was measurable in the 8-bit reel either way.
 fn normalize_filter(w: u32, h: u32, fit: Fit) -> String {
     match fit {
         Fit::Pad => format!(

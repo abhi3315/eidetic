@@ -68,10 +68,15 @@ pub struct VideoProbe {
 /// The filter chain that tone-maps an HDR picture to SDR BT.709: linearise,
 /// convert BT.2020 primaries, compress highlights with Hable (it keeps a
 /// sunset's colour where Mobius and Reinhard clip it; compared on real iPhone
-/// HLG footage), then encode BT.709 limited range.
+/// HLG footage), then encode BT.709 limited range. It first declares the
+/// input BT.2020, which HLG and PQ video is in practice: a file that tags
+/// only its transfer otherwise fails zscale outright ("no path between
+/// colorspaces"), and zscale's own input overrides don't apply to a tag
+/// that is missing.
 /// It ends in BT.709 YUV but leaves the pixel format to the caller's last
 /// step (a delivery format, or RGB for a PNG frame).
-const HDR_TO_SDR: &str = "zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,\
+const HDR_TO_SDR: &str = "setparams=color_primaries=bt2020:colorspace=bt2020nc,\
+                          zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,\
                           tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv";
 
 /// The filter that makes `probe`'s source SDR, or `None` when it already is.
@@ -987,7 +992,9 @@ mod tests {
 
     /// Frames for thumbnails, embeddings and faces come out of an HLG clip
     /// tone-mapped: a green that reads (44, 147, 75) as SDR is about
-    /// (0, 149, 58) once mapped from BT.2020. Skips without ffmpeg/zscale.
+    /// (0, 149, 58) once mapped from BT.2020. That holds for a clip that tags
+    /// only its transfer too, which made zscale fail outright before the
+    /// chain declared BT.2020. Skips without ffmpeg/zscale.
     #[test]
     fn extract_frame_tone_maps_hdr() {
         let (Some(_), Some(ffmpeg_bin)) = (ffprobe(), ffmpeg()) else {
@@ -995,33 +1002,38 @@ mod tests {
             return;
         };
         let dir = tempfile::tempdir().expect("tempdir");
-        let clip = dir.path().join("hlg.mp4");
-        subprocess::run(
-            Command::new(ffmpeg_bin)
-                .args(["-v", "error", "-f", "lavfi"])
-                .args(["-i", "color=c=0x30A050:s=64x48:r=10:d=1"])
-                .args([
-                    "-vf",
-                    "setparams=color_trc=arib-std-b67:color_primaries=bt2020:colorspace=bt2020nc",
-                ])
-                .args(["-pix_fmt", "yuv420p10le"])
-                .arg(&clip),
-            &clip,
-            FIXTURE_DEADLINE,
-        )
-        .expect("ffmpeg synthesises the clip");
-        let p = probe(&clip).expect("probe").expect("ffprobe present");
-        assert!(p.hdr);
-        if hdr_to_sdr(&p).is_none() {
-            eprintln!("skipping: ffmpeg has no zscale");
-            return;
+        for (name, tags) in [
+            (
+                "tagged",
+                "color_trc=arib-std-b67:color_primaries=bt2020:colorspace=bt2020nc",
+            ),
+            ("transfer only", "color_trc=arib-std-b67"),
+        ] {
+            let clip = dir.path().join(format!("{}.mp4", name.replace(' ', "_")));
+            subprocess::run(
+                Command::new(ffmpeg_bin)
+                    .args(["-v", "error", "-f", "lavfi"])
+                    .args(["-i", "color=c=0x30A050:s=64x48:r=10:d=1"])
+                    .args(["-vf", &format!("setparams={tags}")])
+                    .args(["-pix_fmt", "yuv420p10le"])
+                    .arg(&clip),
+                &clip,
+                FIXTURE_DEADLINE,
+            )
+            .expect("ffmpeg synthesises the clip");
+            let p = probe(&clip).expect("probe").expect("ffprobe present");
+            assert!(p.hdr, "{name}");
+            if hdr_to_sdr(&p).is_none() {
+                eprintln!("skipping: ffmpeg has no zscale");
+                return;
+            }
+            let frame = extract_frame(&clip, 0.5, hdr_to_sdr(&p))
+                .unwrap_or_else(|e| panic!("{name}: {e}"))
+                .expect("ffmpeg present")
+                .to_rgb8();
+            let [r, g, _] = frame.get_pixel(32, 24).0;
+            assert!(r < 25 && g > 110, "{name}: not tone-mapped: r={r} g={g}");
         }
-        let frame = extract_frame(&clip, 0.5, hdr_to_sdr(&p))
-            .expect("extract")
-            .expect("ffmpeg present")
-            .to_rgb8();
-        let [r, g, _] = frame.get_pixel(32, 24).0;
-        assert!(r < 25 && g > 110, "not tone-mapped: r={r} g={g}");
     }
 
     /// Real-ffmpeg round trip on a synthesised clip. Skips (with a note)
