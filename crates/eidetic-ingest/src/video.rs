@@ -17,6 +17,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 // Deadlines for every ffmpeg/ffprobe run here. They exist to catch wedged
@@ -562,31 +563,82 @@ pub fn has_audible_content(pcm: &[f32]) -> bool {
 /// (matches PySceneDetect's default sensitivity); hard cuts score far above.
 const SCENE_THRESHOLD: f64 = 0.3;
 
+/// Whether this ffmpeg can decode on an NVIDIA GPU and scale there
+/// (`scale_cuda`, built with CUDA). Whether a GPU is actually present only
+/// the first run can tell; [`detect_scenes`] falls back when it is not.
+fn gpu_decode() -> bool {
+    static GPU: OnceLock<bool> = OnceLock::new();
+    *GPU.get_or_init(|| {
+        ffmpeg().is_some_and(|ffmpeg| {
+            subprocess::run(
+                Command::new(ffmpeg).args(["-hide_banner", "-filters"]),
+                ffmpeg,
+                VERSION_DEADLINE,
+            )
+            .is_ok_and(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .any(|l| l.split_whitespace().nth(1) == Some("scale_cuda"))
+            })
+        })
+    })
+}
+
 /// Detect scene-change timestamps with ffmpeg's scene filter.
 ///
-/// This is a full decode of the video — the one expensive pass — so callers
-/// persist the result (`video_scenes`) and every later consumer reads it
+/// This is a full decode of the video — the one expensive pass, on the GPU
+/// when ffmpeg can use one — so callers persist the result (`video_scenes`) and every later consumer reads it
 /// back. A single-shot video returns an empty Vec, which is a real answer,
 /// not a failure. `Ok(None)` when ffmpeg is missing.
 pub fn detect_scenes(path: &Path) -> Result<Option<Vec<f64>>> {
+    static GPU_FAILED: AtomicBool = AtomicBool::new(false);
     let Some(ffmpeg) = ffmpeg() else {
         return Ok(None);
     };
-    let duration = deadline_duration(probe(path))?;
-    let out = subprocess::run(
-        Command::new(ffmpeg)
-            .args(["-v", "info", "-i"])
-            .arg(path)
-            .args([
-                "-vf",
-                &format!("select='gt(scene,{SCENE_THRESHOLD})',showinfo"),
-                "-f",
-                "null",
-                "-",
-            ]),
-        path,
-        SCENES.deadline(duration),
-    )?;
+    let deadline = SCENES.deadline(deadline_duration(probe(path))?);
+    let select = format!("select='gt(scene,{SCENE_THRESHOLD})',showinfo");
+    let run = |pre: &[&str], vf: &str| {
+        subprocess::run(
+            Command::new(ffmpeg)
+                .args(["-v", "info"])
+                .args(pre)
+                .arg("-i")
+                .arg(path)
+                .args(["-vf", vf, "-f", "null", "-"]),
+            path,
+            deadline,
+        )
+    };
+    // On an NVIDIA GPU, decode there and shrink each frame before it comes
+    // back: on a 4K60 iPhone clip the CPU decode took 68s and 900 CPU-seconds,
+    // this 17s and 2.5. The cut list matched the full-size one (22 of 23 cuts
+    // on a 15-shot reel; the one missed was a frame after another cut, which
+    // sampling drops anyway). Any failure falls back to the CPU, and the
+    // first one stops further tries: a machine without the GPU pays it once.
+    let gpu = if GPU_FAILED.load(Ordering::Relaxed) || !gpu_decode() {
+        None
+    } else {
+        match run(
+            &["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"],
+            &format!("scale_cuda=w=480:h=-2:format=nv12,hwdownload,format=nv12,{select}"),
+        ) {
+            Ok(out) => Some(out),
+            // A file that wedges the GPU decode wedges the CPU one too.
+            Err(e @ Error::SubprocessTimeout { .. }) => return Err(e),
+            Err(e) => {
+                tracing::warn!(
+                    path = %path.display(),
+                    "GPU scene detection failed, using the CPU from now on: {e}"
+                );
+                GPU_FAILED.store(true, Ordering::Relaxed);
+                None
+            }
+        }
+    };
+    let out = match gpu {
+        Some(out) => out,
+        None => run(&[], &select)?,
+    };
     // The result is stored for good, so a log the runner had to cut must
     // fail rather than save a partial cut list.
     if out.stderr_truncated {
