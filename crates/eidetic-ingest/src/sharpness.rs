@@ -52,7 +52,7 @@ pub fn image_sharpness(path: &Path) -> Result<f64> {
 
 /// Sharpness of the video frame at `ts_secs`. `Ok(None)` without ffmpeg.
 pub fn video_sharpness(path: &Path, ts_secs: f64) -> Result<Option<f64>> {
-    Ok(video::extract_frame(path, ts_secs)?.map(|f| measure(&f)))
+    Ok(video::extract_frame(path, ts_secs, video::sdr_filter(path))?.map(|f| measure(&f)))
 }
 
 fn measure(img: &DynamicImage) -> f64 {

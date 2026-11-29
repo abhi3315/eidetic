@@ -59,6 +59,60 @@ pub struct VideoProbe {
     /// decode, so it describes the container, not the pixels: a phone
     /// recording with orientation lock can still hold sideways content at 0.
     pub rotation_cw: Option<u16>,
+    /// The video stream is HDR: a PQ (`smpte2084`) or HLG (`arib-std-b67`)
+    /// transfer, which every iPhone since the 12 records by default. Decoded
+    /// as-is it looks washed out and grey; see [`hdr_to_sdr`].
+    pub hdr: bool,
+}
+
+/// The filter chain that tone-maps an HDR picture to SDR BT.709: linearise,
+/// convert BT.2020 primaries, compress highlights with Hable (it keeps a
+/// sunset's colour where Mobius and Reinhard clip it; compared on real iPhone
+/// HLG footage), then encode BT.709 limited range. It first declares the
+/// input BT.2020, which HLG and PQ video is in practice: a file that tags
+/// only its transfer otherwise fails zscale outright ("no path between
+/// colorspaces"), and zscale's own input overrides don't apply to a tag
+/// that is missing.
+/// It ends in BT.709 YUV but leaves the pixel format to the caller's last
+/// step (a delivery format, or RGB for a PNG frame).
+const HDR_TO_SDR: &str = "setparams=color_primaries=bt2020:colorspace=bt2020nc,\
+                          zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,\
+                          tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv";
+
+/// The filter that makes `probe`'s source SDR, or `None` when it already is.
+/// Also `None` when this ffmpeg lacks `zscale` (built without libzimg): the
+/// picture then stays washed out, logged once, rather than failing.
+pub fn hdr_to_sdr(probe: &VideoProbe) -> Option<&'static str> {
+    static ZSCALE: OnceLock<bool> = OnceLock::new();
+    if !probe.hdr {
+        return None;
+    }
+    let available = *ZSCALE.get_or_init(|| {
+        let found = ffmpeg().is_some_and(|ffmpeg| {
+            subprocess::run(
+                Command::new(ffmpeg).args(["-hide_banner", "-filters"]),
+                ffmpeg,
+                VERSION_DEADLINE,
+            )
+            .is_ok_and(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .any(|l| l.split_whitespace().nth(1) == Some("zscale"))
+            })
+        });
+        if !found {
+            tracing::warn!("ffmpeg has no zscale filter (libzimg): HDR video will look washed out");
+        }
+        found
+    });
+    available.then_some(HDR_TO_SDR)
+}
+
+/// [`hdr_to_sdr`] for the video at `path`, probing it: `None` for an SDR
+/// source, a file that won't probe, or no ffprobe. Probe once per video and
+/// pass the result to every [`extract_frame`] of it.
+pub fn sdr_filter(path: &Path) -> Option<&'static str> {
+    probe(path).ok().flatten().as_ref().and_then(hdr_to_sdr)
 }
 
 /// Locate a binary: `$env_var` override first, then trust `PATH`.
@@ -162,6 +216,12 @@ fn parse_probe(json: &serde_json::Value) -> VideoProbe {
         .flatten()
         .find(|s| s["codec_type"].as_str() == Some("video"));
 
+    let hdr = video_stream.is_some_and(|s| {
+        matches!(
+            s["color_transfer"].as_str(),
+            Some("smpte2084" | "arib-std-b67")
+        )
+    });
     let (video_codec, width, height, frame_rate, rotation_cw) = match video_stream {
         Some(s) => {
             let rotation = stream_rotation(s);
@@ -204,6 +264,7 @@ fn parse_probe(json: &serde_json::Value) -> VideoProbe {
         longitude,
         frame_rate,
         rotation_cw,
+        hdr,
     }
 }
 
@@ -257,7 +318,11 @@ fn parse_iso6709(s: &str) -> Option<(f64, f64)> {
 /// `Ok(None)` when ffmpeg is not installed. A run past its deadline is
 /// [`Error::SubprocessTimeout`], so a caller sampling many frames of one
 /// file can stop instead of waiting out the deadline again per frame.
-pub fn extract_frame(path: &Path, ts_secs: f64) -> Result<Option<DynamicImage>> {
+///
+/// `sdr` is the source's [`sdr_filter`]: thumbnails, embeddings, faces,
+/// motion and the sideways score all read frames through here, so an HDR
+/// source passes its tone map and every one of them sees SDR.
+pub fn extract_frame(path: &Path, ts_secs: f64, sdr: Option<&str>) -> Result<Option<DynamicImage>> {
     let Some(ffmpeg) = ffmpeg() else {
         return Ok(None);
     };
@@ -266,12 +331,15 @@ pub fn extract_frame(path: &Path, ts_secs: f64) -> Result<Option<DynamicImage>> 
         ts_secs,
         detail,
     };
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-v", "error", "-ss", &format!("{ts_secs:.3}")])
+        .arg("-i")
+        .arg(path);
+    if let Some(sdr) = sdr {
+        cmd.args(["-vf", sdr]);
+    }
     let out = subprocess::run(
-        Command::new(ffmpeg)
-            .args(["-v", "error", "-ss", &format!("{ts_secs:.3}")])
-            .arg("-i")
-            .arg(path)
-            .args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"]),
+        cmd.args(["-frames:v", "1", "-f", "image2pipe", "-vcodec", "png", "-"]),
         path,
         FRAME_DEADLINE,
     )
@@ -299,9 +367,8 @@ pub fn extract_frame(path: &Path, ts_secs: f64) -> Result<Option<DynamicImage>> 
 /// play silently. `+faststart` moves the index up front so playback starts
 /// before the file finishes downloading.
 ///
-/// Known limit, accepted for now: HDR sources re-encode without tone
-/// mapping, so HDR10 HEVC comes out washed. Fixing that needs a tonemap
-/// filter chain and per-source colour probing.
+/// A re-encoded HDR source is tone-mapped to SDR ([`hdr_to_sdr`]): browsers
+/// show 8-bit H.264 as SDR, so an untouched HLG or PQ picture looks grey.
 ///
 /// Writes to a temp name in `dest`'s directory and renames, so a killed
 /// transcode never leaves a half-written file where the server would find
@@ -310,7 +377,12 @@ pub fn transcode_to_playback(src: &Path, dest: &Path, codec_is_safe: bool) -> Re
     let Some(ffmpeg) = ffmpeg() else {
         return Ok(None);
     };
-    let duration = deadline_duration(probe(src))?;
+    let probed = probe(src);
+    let hdr = match &probed {
+        Ok(Some(p)) => hdr_to_sdr(p),
+        _ => None,
+    };
+    let duration = deadline_duration(probed)?;
     if let Some(parent) = dest.parent() {
         std::fs::create_dir_all(parent).map_err(|source| Error::Io {
             path: parent.to_path_buf(),
@@ -324,6 +396,9 @@ pub fn transcode_to_playback(src: &Path, dest: &Path, codec_is_safe: bool) -> Re
     if codec_is_safe {
         cmd.args(["-c:v", "copy"]);
     } else {
+        if let Some(sdr) = hdr {
+            cmd.args(["-vf", sdr]);
+        }
         cmd.args([
             "-c:v", "libx264", "-preset", "fast", "-crf", "23", "-pix_fmt", "yuv420p",
         ]);
@@ -900,6 +975,67 @@ mod tests {
         assert_eq!(sample_timestamps(None), vec![0.0]);
     }
 
+    #[test]
+    fn probe_parse_flags_pq_and_hlg_as_hdr() {
+        let with = |transfer: &str| {
+            parse_probe(&serde_json::json!({
+                "streams": [{"codec_type": "video", "color_transfer": transfer}],
+                "format": {}
+            }))
+            .hdr
+        };
+        assert!(with("arib-std-b67"), "HLG, every recent iPhone");
+        assert!(with("smpte2084"), "PQ, HDR10");
+        assert!(!with("bt709"));
+        assert!(!parse_probe(&serde_json::json!({"streams": [], "format": {}})).hdr);
+    }
+
+    /// Frames for thumbnails, embeddings and faces come out of an HLG clip
+    /// tone-mapped: a green that reads (44, 147, 75) as SDR is about
+    /// (0, 149, 58) once mapped from BT.2020. That holds for a clip that tags
+    /// only its transfer too, which made zscale fail outright before the
+    /// chain declared BT.2020. Skips without ffmpeg/zscale.
+    #[test]
+    fn extract_frame_tone_maps_hdr() {
+        let (Some(_), Some(ffmpeg_bin)) = (ffprobe(), ffmpeg()) else {
+            eprintln!("skipping: ffmpeg/ffprobe not installed");
+            return;
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        for (name, tags) in [
+            (
+                "tagged",
+                "color_trc=arib-std-b67:color_primaries=bt2020:colorspace=bt2020nc",
+            ),
+            ("transfer only", "color_trc=arib-std-b67"),
+        ] {
+            let clip = dir.path().join(format!("{}.mp4", name.replace(' ', "_")));
+            subprocess::run(
+                Command::new(ffmpeg_bin)
+                    .args(["-v", "error", "-f", "lavfi"])
+                    .args(["-i", "color=c=0x30A050:s=64x48:r=10:d=1"])
+                    .args(["-vf", &format!("setparams={tags}")])
+                    .args(["-pix_fmt", "yuv420p10le"])
+                    .arg(&clip),
+                &clip,
+                FIXTURE_DEADLINE,
+            )
+            .expect("ffmpeg synthesises the clip");
+            let p = probe(&clip).expect("probe").expect("ffprobe present");
+            assert!(p.hdr, "{name}");
+            if hdr_to_sdr(&p).is_none() {
+                eprintln!("skipping: ffmpeg has no zscale");
+                return;
+            }
+            let frame = extract_frame(&clip, 0.5, hdr_to_sdr(&p))
+                .unwrap_or_else(|e| panic!("{name}: {e}"))
+                .expect("ffmpeg present")
+                .to_rgb8();
+            let [r, g, _] = frame.get_pixel(32, 24).0;
+            assert!(r < 25 && g > 110, "{name}: not tone-mapped: r={r} g={g}");
+        }
+    }
+
     /// Real-ffmpeg round trip on a synthesised clip. Skips (with a note)
     /// where ffmpeg isn't installed; CI installs it so the skip never hides
     /// a regression there.
@@ -934,7 +1070,7 @@ mod tests {
         let d = p.duration_secs.expect("duration");
         assert!((d - 2.0).abs() < 0.2, "duration ~2s, got {d}");
 
-        let frame = extract_frame(&clip, 1.0)
+        let frame = extract_frame(&clip, 1.0, None)
             .expect("extract")
             .expect("ffmpeg present");
         assert_eq!((frame.width(), frame.height()), (64, 48));
@@ -943,7 +1079,7 @@ mod tests {
         let bad = dir.path().join("bad.mp4");
         std::fs::write(&bad, b"not a video").unwrap();
         assert!(probe(&bad).is_err());
-        assert!(extract_frame(&bad, 0.0).is_err());
+        assert!(extract_frame(&bad, 0.0, None).is_err());
     }
 
     #[test]

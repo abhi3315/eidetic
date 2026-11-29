@@ -985,11 +985,17 @@ pub fn render(
     let mut seg_paths = Vec::with_capacity(slots.len());
 
     for (i, slot) in slots.iter().enumerate() {
+        // Once per video slot: its length bounds the fade, its transfer
+        // decides the tone map.
+        let probe = match slot.kind {
+            SlotKind::Video => eidetic_ingest::video::probe(&slot.source).ok().flatten(),
+            SlotKind::Photo | SlotKind::PhotoScenic => None,
+        };
         // An overlap transition into the NEXT slot needs this slot to run
         // `fade` secs past its out-point — the media the joint consumes.
         // Clamped to what exists there; near-zero falls back to a hard cut.
         let fade = match slots.get(i + 1).map(|n| n.transition_in.secs()) {
-            Some(secs) if secs > 0.0 => extendable_secs(slot, secs),
+            Some(secs) if secs > 0.0 => extendable_secs(slot, secs, probe.as_ref()),
             _ => 0.0,
         };
         let seg_path = workdir.path().join(format!("seg_{i:03}.mp4"));
@@ -1002,6 +1008,15 @@ pub fn render(
             ),
             SlotKind::Video | SlotKind::PhotoScenic => still_filter(slot, width, height, fit),
         };
+        // After the framing, so the tone map runs at output size: on 4K60
+        // iPhone footage, at full size it took a segment 2.5x as long, after
+        // the scale 7% longer. Left as decoded, an HDR segment came out grey,
+        // and tagged HLG, which the lossless join then gave the whole reel
+        // when it opened it.
+        if let Some(sdr) = probe.as_ref().and_then(eidetic_ingest::video::hdr_to_sdr) {
+            vf.push(',');
+            vf.push_str(sdr);
+        }
         // The grade works on the framed picture; RGB-only filters (curves,
         // colorbalance) are converted back to 4:2:0 just below.
         if let Some(grade) = look.filter() {
@@ -1231,20 +1246,21 @@ fn note_stderr(pass: &str, stderr: &[u8]) {
 }
 
 /// How many seconds past its out-point `slot` can actually extend, capped
-/// at `want`. Photos loop forever; videos are probed (a project file may
-/// have been retimed by hand since planning). Under 0.15s a dissolve reads
+/// at `want`. Photos loop forever; a video's length comes from its `probe`
+/// (a project file may have been retimed by hand since planning). Under 0.15s a dissolve reads
 /// as a glitch, so it degrades to a cut (0.0).
-fn extendable_secs(slot: &Slot, want: f64) -> f64 {
+fn extendable_secs(
+    slot: &Slot,
+    want: f64,
+    probe: Option<&eidetic_ingest::video::VideoProbe>,
+) -> f64 {
     let avail = match slot.kind {
         SlotKind::Photo | SlotKind::PhotoScenic => want,
-        SlotKind::Video => match eidetic_ingest::video::probe(&slot.source) {
-            Ok(Some(p)) => p
-                .duration_secs
-                .map(|d| (d - slot.start - slot.duration).max(0.0))
-                .unwrap_or(0.0)
-                .min(want),
-            _ => 0.0,
-        },
+        SlotKind::Video => probe
+            .and_then(|p| p.duration_secs)
+            .map(|d| (d - slot.start - slot.duration).max(0.0))
+            .unwrap_or(0.0)
+            .min(want),
     };
     if avail < 0.15 { 0.0 } else { avail }
 }
@@ -1874,7 +1890,7 @@ pub(crate) fn still_filter(slot: &Slot, w: u32, h: u32, fit: Fit) -> String {
 fn focus_filter(w: u32, h: u32, fit: Fit, fx: f64) -> String {
     match fit {
         Fit::Pad | Fit::Blur | Fit::Auto => normalize_filter(w, h, fit),
-        Fit::Cover => format!("{},fps=30,format=yuv420p", cover_filter(w, h, Some(fx))),
+        Fit::Cover => format!("{},fps=30", cover_filter(w, h, Some(fx))),
     }
 }
 
@@ -1892,15 +1908,19 @@ fn cover_filter(w: u32, h: u32, fx: Option<f64>) -> String {
     format!("crop='min(iw,ih*{w}/{h})':'min(ih,iw*{h}/{w})':'{x}':'(ih-oh)/2',scale={w}:{h}")
 }
 
-/// Fit the input to the frame per `fit`, normalise fps/pixfmt so concat's
-/// `-c copy` join is legal across segments.
+/// Fit the input to the frame per `fit` and normalise fps so concat's
+/// `-c copy` join is legal across segments. The pixel format is left to the
+/// caller's last step, so a 10-bit HDR source reaches the tone map
+/// ([`eidetic_ingest::video::hdr_to_sdr`]) as 10-bit. Blur fill's darkened
+/// background (`eq`) is 8-bit only, which takes its overlay to 8-bit; no
+/// difference was measurable in the 8-bit reel either way.
 fn normalize_filter(w: u32, h: u32, fit: Fit) -> String {
     match fit {
         Fit::Pad => format!(
             "scale={w}:{h}:force_original_aspect_ratio=decrease,\
-             pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,fps=30,format=yuv420p"
+             pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,fps=30"
         ),
-        Fit::Cover => format!("{},fps=30,format=yuv420p", cover_filter(w, h, None)),
+        Fit::Cover => format!("{},fps=30", cover_filter(w, h, None)),
         Fit::Blur | Fit::Auto => blur_fill_filter(w, h),
     }
 }
@@ -1920,7 +1940,7 @@ fn blur_fill_filter(w: u32, h: u32) -> String {
          chroma_radius='min(20,min(cw,ch)/2-1)':chroma_power=2,\
          eq=brightness=-0.15[b];\
          [fg]scale={w}:{h}:force_original_aspect_ratio=decrease[f];\
-         [b][f]overlay=(W-w)/2:(H-h)/2,fps=30,format=yuv420p",
+         [b][f]overlay=(W-w)/2:(H-h)/2:format=auto,fps=30",
         cover_filter(w, h, None)
     )
 }
@@ -1935,7 +1955,7 @@ fn ken_burns_filter(w: u32, h: u32, secs: f64) -> String {
     format!(
         "{},zoompan=z='min(zoom+{rate:.6},1.15)':\
          x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':\
-         d={frames}:s={w}x{h}:fps=30,format=yuv420p",
+         d={frames}:s={w}x{h}:fps=30",
         cover_filter(w, h, None)
     )
 }

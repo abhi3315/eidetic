@@ -235,7 +235,19 @@ pub async fn contact_sheet(proj: &ReelProject, first: usize, library_dir: &Path)
         for (k, (&(n, slot), tile)) in slots.iter().zip(&tiles).enumerate() {
             let png = work.path().join(format!("tile_{k:03}.png"));
             let mut vf = reel::still_filter(slot, tw, th, fit);
-            // The sheet shows the grade the render applies.
+            // The sheet shows the tone map and the grade the render applies.
+            let sdr = if slot.kind == SlotKind::Video {
+                let source = sources[n - 1].clone();
+                tokio::task::spawn_blocking(move || eidetic_ingest::video::sdr_filter(&source))
+                    .await
+                    .context("probe thread panicked")?
+            } else {
+                None
+            };
+            if let Some(sdr) = sdr {
+                vf.push(',');
+                vf.push_str(sdr);
+            }
             if let Some(grade) = proj.look.filter() {
                 vf.push(',');
                 vf.push_str(grade);
