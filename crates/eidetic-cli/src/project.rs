@@ -1694,7 +1694,7 @@ async fn finish_slots(
 /// scores of the whole clip are averaged ([`eidetic_ml::orientation`]), not
 /// just the frames inside the slot's span. Single frames are too noisy to
 /// judge alone: on the dogfood library upright clips had single frames
-/// scoring from -0.017 to +0.013 (twice [`eidetic_ml::orientation::TURN_AT`])
+/// scoring from -0.017 to +0.013 (twice `base`'s `turn_at`)
 /// while every whole-clip mean separated cleanly, and judging spans alone
 /// produced false hints and lost a turn in real reels. The cost: a clip
 /// whose phone was turned mid-recording is judged as a whole, so a cut from
@@ -1703,10 +1703,10 @@ async fn finish_slots(
 /// Slots already turned by hand are left alone, and nothing happens for a
 /// model the thresholds are not calibrated for or for unscored clips.
 async fn stand_upright(repo: &AssetsRepo, model_id: &str, slots: &mut [Slot]) -> Result<()> {
-    use eidetic_ml::orientation::{SidewaysScores, calibrated};
-    if !calibrated(model_id) {
+    use eidetic_ml::orientation::{SidewaysScores, calibration};
+    let Some(cal) = calibration(model_id) else {
         return Ok(());
-    }
+    };
     let videos: Vec<eidetic_core::AssetId> = slots
         .iter()
         .filter(|s| s.kind == reel::SlotKind::Video && s.rotate == 0)
@@ -1739,7 +1739,7 @@ async fn stand_upright(repo: &AssetsRepo, model_id: &str, slots: &mut [Slot]) ->
             .map(|&row| SidewaysScores::from_row(row))
             .collect();
         slot.sideways = SidewaysScores::mean(&frames)
-            .and_then(|m| m.verdict())
+            .and_then(|m| m.verdict(&cal))
             .map(|v| reel::SidewaysNote {
                 turn_cw: v.turn_cw,
                 applied: v.confident,
@@ -3019,7 +3019,7 @@ mod tests {
         let config = config(dir.path());
         let repo = AssetsRepo::new(eidetic_db::connect(&config).await.unwrap());
         // The calibrated model, whatever EIDETIC_MODEL the test runs under.
-        let model_id = eidetic_ml::orientation::CALIBRATED_MODEL;
+        let model_id = eidetic_ml::orientation::BASE_MODEL;
         let mut ids = Vec::new();
         for n in 0..7u8 {
             let asset = eidetic_db::NewAsset {

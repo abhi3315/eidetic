@@ -2356,8 +2356,9 @@ async fn backfill_sideways_scores(
         eidetic_ml::active_model().context("failed to resolve the active embedding model")?;
     if !eidetic_ml::orientation::calibrated(model_id) {
         println!(
-            "Sideways detection is calibrated for the default model only; {model_id} \
-             moments are not scored. Turn clips by hand with `eidetic reel edit --rotate`."
+            "Sideways and upside-down detection is calibrated for base and so400m only; \
+             {model_id} moments are not scored. Turn clips by hand with \
+             `eidetic reel edit --rotate`."
         );
         return Ok(());
     }
