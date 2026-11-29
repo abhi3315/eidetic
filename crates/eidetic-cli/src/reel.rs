@@ -339,11 +339,12 @@ pub struct Moment {
 #[derive(Debug)]
 pub struct Signals {
     moments: HashMap<(AssetId, Option<u64>), Moment>,
-    /// Cosine at or above which two moments read as one scene: the model's
-    /// [`eidetic_ml::Similarity::near_duplicate`].
-    near_duplicate: f32,
+    /// The model's thresholds; repeats read the near-duplicate ones.
+    thresholds: eidetic_ml::Similarity,
 }
 
+/// Tests only: production code always says which model it compares.
+#[cfg(test)]
 impl Default for Signals {
     fn default() -> Self {
         Signals::for_model("")
@@ -355,7 +356,7 @@ impl Signals {
     pub fn for_model(model_id: &str) -> Self {
         Signals {
             moments: HashMap::new(),
-            near_duplicate: eidetic_ml::similarity(model_id).near_duplicate,
+            thresholds: eidetic_ml::similarity(model_id),
         }
     }
 
@@ -399,10 +400,12 @@ impl Signals {
 
     /// Would `b` read as a repeat of `a` on screen?
     pub fn repeats(&self, a: MomentRef, b: MomentRef) -> bool {
-        self.same_footage(a, b)
-            || self
-                .similarity(a, b)
-                .is_some_and(|s| s >= self.near_duplicate)
+        let floor = if a.at.is_none() && b.at.is_none() {
+            self.thresholds.near_duplicate_photos
+        } else {
+            self.thresholds.near_duplicate_frames
+        };
+        self.same_footage(a, b) || self.similarity(a, b).is_some_and(|s| s >= floor)
     }
 
     pub fn repeats_any(&self, a: MomentRef, others: &[MomentRef]) -> bool {
@@ -2425,6 +2428,47 @@ mod tests {
     }
 
     /// Thin footage merges split bars back, evenly through the drop; enough
+    /// Repeats compare at the model's thresholds: under so400m two photos
+    /// need 0.946, a pair with a video frame only 0.91 (it scores frames
+    /// lower than base and photos higher); base uses 0.92 for both.
+    #[test]
+    fn repeats_use_the_models_photo_and_frame_thresholds() {
+        let so400m = "siglip2-so400m-patch14-384@8ecf3f2bbb135bec33f4bb721c11479bf6a8a254";
+        // Two unit vectors whose cosine is `cos`.
+        let pair = |cos: f32| (vec![1.0, 0.0], vec![cos, (1.0 - cos * cos).sqrt()]);
+        let repeats = |model: &str, cos: f32, video: bool| {
+            let mut s = Signals::for_model(model);
+            let (va, vb) = pair(cos);
+            let (a, b) = (
+                MomentRef {
+                    asset: AssetId::new(),
+                    at: video.then_some(1.0),
+                },
+                MomentRef {
+                    asset: AssetId::new(),
+                    at: None,
+                },
+            );
+            for (r, v) in [(a, va), (b, vb)] {
+                s.insert(
+                    r,
+                    Moment {
+                        frame: r.at,
+                        embedding: Some(v),
+                        motion: None,
+                    },
+                );
+            }
+            s.repeats(a, b)
+        };
+        // Photos at 0.93: a repeat for base, not for so400m.
+        assert!(repeats("", 0.93, false));
+        assert!(!repeats(so400m, 0.93, false));
+        // A frame and a photo at 0.915: a repeat for so400m, not for base.
+        assert!(repeats(so400m, 0.915, true));
+        assert!(!repeats("", 0.915, true));
+    }
+
     /// footage changes nothing.
     #[test]
     fn fit_supply_merges_split_bars_only_while_clips_run_short() {

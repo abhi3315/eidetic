@@ -917,28 +917,21 @@ async fn analyze_track(
     })
 }
 
-/// Refuse a semantic query before loading (or downloading) the model when the
-/// library holds no embeddings from it: after a model change every first
-/// search would otherwise fetch gigabytes just to say "run `eidetic embed`".
-pub(crate) async fn check_model_ready(config: &Config) -> Result<()> {
-    let (model_id, _) =
-        eidetic_ml::active_model().context("failed to resolve the active embedding model")?;
-    let repo = eidetic_db::AssetsRepo::new(
-        eidetic_db::connect(config)
-            .await
-            .context("failed to connect to database")?,
-    );
-    Ok(repo.check_model(model_id).await?)
-}
-
 /// Plan project(s) for a spec — search, gate, beat/voiceover analysis, shot
 /// assignment — without rendering anything. One project normally; several
 /// with variations (rotated shot pools, cycled joint styles), named
 /// `<output>.vN.mp4`.
 pub async fn plan_projects(spec: &ReelSpec, config: &Config) -> Result<Vec<ReelProject>> {
-    check_model_ready(config).await?;
+    let repo = AssetsRepo::new(
+        eidetic_db::connect(config)
+            .await
+            .context("failed to connect to database")?,
+    );
+    // Before the model loads: a library embedded by another model would
+    // otherwise download it just to be told to re-embed.
+    repo.check_model(eidetic_ml::active_model()?.0).await?;
     if let Some(recipe) = &spec.recipe {
-        return plan_recipe(spec, recipe, config).await;
+        return plan_recipe(spec, recipe, config, repo).await;
     }
     let models_dir = config.paths.models_cache.clone();
     let prompt = spec.prompt.clone();
@@ -950,11 +943,6 @@ pub async fn plan_projects(spec: &ReelSpec, config: &Config) -> Result<Vec<ReelP
         .await
         .context("embedder thread panicked")?
         .context("text embedding failed")?;
-
-    let pool = eidetic_db::connect(config)
-        .await
-        .context("failed to connect to database")?;
-    let repo = AssetsRepo::new(pool);
 
     let results = repo
         .search(
@@ -1216,6 +1204,7 @@ async fn plan_recipe(
     spec: &ReelSpec,
     use_: &RecipeUse,
     config: &Config,
+    repo: AssetsRepo,
 ) -> Result<Vec<ReelProject>> {
     use crate::recipe::Kind;
     let sections = crate::recipe::plan(&use_.recipe, &use_.params)?;
@@ -1276,11 +1265,6 @@ async fn plan_recipe(
     .await
     .context("embedder thread panicked")?
     .context("failed to embed the recipe's queries")?;
-    let repo = AssetsRepo::new(
-        eidetic_db::connect(config)
-            .await
-            .context("failed to connect to database")?,
-    );
 
     // One pool per section: its queries' hits merged (an asset found by
     // several keeps its best score and moment), best first, sharp ones only

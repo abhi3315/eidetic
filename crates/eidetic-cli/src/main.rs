@@ -611,6 +611,19 @@ async fn main() -> anyhow::Result<()> {
             // which.
             let (model_id, _dim) = eidetic_ml::active_model()
                 .context("failed to resolve the active embedding model")?;
+            // After a model change everything is "to embed" again. Say so
+            // before the model loads, while stopping still keeps the old rows:
+            // each asset embedded replaces its row from the other model.
+            if let Err(eidetic_db::Error::ModelMismatch { active, stored }) =
+                repo.check_model(model_id).await
+            {
+                println!(
+                    "The library is embedded by {stored}; this run re-embeds it under {active}, \
+                     replacing each asset's embedding as it goes. Press Ctrl-C now to keep the \
+                     old ones, and set EIDETIC_MODEL to the variant that produced them (an id \
+                     without @revision predates pinned revisions and needs re-embedding anyway)."
+                );
+            }
             if eidetic_ml::orientation::calibrated(model_id) {
                 let unscored = repo
                     .fetch_sideways_backlog(model_id)
@@ -775,17 +788,6 @@ async fn main() -> anyhow::Result<()> {
                 unembedded.len(),
                 videos_unembedded.len()
             );
-            // After a model change everything is "to embed" again: say why,
-            // and how to keep the old embeddings instead.
-            if let Err(eidetic_db::Error::ModelMismatch { active, stored }) =
-                repo.check_model(model_id).await
-            {
-                println!(
-                    "This re-embeds the library under {active}; its current embeddings are \
-                     from {stored}. To keep using those instead, stop here and set \
-                     EIDETIC_MODEL back to that model (e.g. EIDETIC_MODEL=base)."
-                );
-            }
 
             let mut embedded = 0u32;
             let mut skipped = 0u32;
@@ -2090,7 +2092,13 @@ async fn main() -> anyhow::Result<()> {
             }
 
             let config = Config::from_env()?;
-            project::check_model_ready(&config).await?;
+            let pool = eidetic_db::connect(&config)
+                .await
+                .context("failed to connect to database")?;
+            let repo = eidetic_db::AssetsRepo::new(pool);
+            // Before the model loads: a library embedded by another model
+            // would otherwise download it just to be told to re-embed.
+            repo.check_model(eidetic_ml::active_model()?.0).await?;
 
             let models_dir = config.paths.models_cache.clone();
             let query_clone = query.clone();
@@ -2103,11 +2111,6 @@ async fn main() -> anyhow::Result<()> {
             .await
             .context("embedder thread panicked")?
             .context("text embedding failed; check your internet connection and that the SigLIP 2 model is downloaded")?;
-
-            let pool = eidetic_db::connect(&config)
-                .await
-                .context("failed to connect to database")?;
-            let repo = eidetic_db::AssetsRepo::new(pool);
 
             let parse_day =
                 |s: &str, label: &str| -> anyhow::Result<chrono::DateTime<chrono::Utc>> {

@@ -86,8 +86,12 @@ struct ModelVariant {
 /// (up to 0.995) where base keeps them below 0.985.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Similarity {
-    /// Two moments read as the same scene for reel planning (a repeat).
-    pub near_duplicate: f32,
+    /// Two photos read as the same scene for reel planning (a repeat).
+    pub near_duplicate_photos: f32,
+    /// A pair with a video frame in it reads as the same scene: frames
+    /// compare differently from photos (so400m scores them lower than base,
+    /// photos higher).
+    pub near_duplicate_frames: f32,
     /// Two photos are a duplicate (`eidetic dupes`): the same picture.
     pub photo_duplicate: f32,
     /// Two videos are a duplicate, on their mean best-frame match.
@@ -97,7 +101,8 @@ pub struct Similarity {
 impl Similarity {
     /// base's thresholds, also used for a model never measured (`large`).
     pub const BASE: Similarity = Similarity {
-        near_duplicate: 0.92,
+        near_duplicate_photos: 0.92,
+        near_duplicate_frames: 0.92,
         photo_duplicate: 0.985,
         video_duplicate: 0.97,
     };
@@ -149,15 +154,18 @@ const SIGLIP2_SO400M_384: ModelVariant = ModelVariant {
     text_model_data: Some("onnx/text_model.onnx_data"),
     image_size: 384,
     embed_dim: 1152,
-    // Measured on the 325-asset trip library against base's verdicts.
-    // near_duplicate flags as many photo pairs as base's 0.92 did (330, 251
-    // of them the same pairs). For duplicates no value separates: burst
+    // Measured on the 325-asset trip library against base's verdicts. The
+    // near-duplicate values flag as many pairs as base's 0.92 did: 330 photo
+    // pairs (251 of them the same pairs); 2176 pairs with a frame (1778
+    // between two clips' frames, 398 photo against frame), where so400m
+    // scores lower, so its value is lower. For duplicates no value separates: burst
     // shots score up to 0.9949, above 13 of base's 18 duplicate pairs, so
     // these are the lowest values with no burst flagged; they keep 5 of 18
     // photo and 2 of 10 video pairs. File identity is a job for a perceptual
     // hash, not a semantic model.
     similarity: Similarity {
-        near_duplicate: 0.946,
+        near_duplicate_photos: 0.946,
+        near_duplicate_frames: 0.91,
         photo_duplicate: 0.995,
         video_duplicate: 0.985,
     },
@@ -621,6 +629,19 @@ fn l2_normalize(v: &mut [f32]) {
 
 #[cfg(test)]
 mod tests {
+    /// Each calibrated model has its own similarity thresholds; an id
+    /// never measured (or a typo) compares at base's.
+    #[test]
+    fn similarity_thresholds_follow_the_model_id() {
+        assert_eq!(similarity(SIGLIP2_BASE_256.id), Similarity::BASE);
+        let so400m = similarity(SIGLIP2_SO400M_384.id);
+        assert_eq!(so400m.near_duplicate_photos, 0.946);
+        assert_eq!(so400m.near_duplicate_frames, 0.91);
+        assert_eq!(so400m.photo_duplicate, 0.995);
+        assert_eq!(similarity(SIGLIP2_LARGE_384.id), Similarity::BASE);
+        assert_eq!(similarity("not-a-model"), Similarity::BASE);
+    }
+
     /// A model revision bump must come with new orientation thresholds; an
     /// id typo would silently switch detection off.
     #[test]

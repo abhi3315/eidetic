@@ -78,7 +78,7 @@ accepts the cost.
 
 ## Second amendment: so400m becomes the default (2026-11-29)
 
-The owner decided this. They run Eidetic on a 16 GB RTX 5070 Ti and accept the costs the first amendment weighed: a 4.2 GB download, about 3.5x the per-image compute, wider vectors, and one full re-embed when switching. They asked for the model that gives the best results on that GPU. Two things changed since August.
+The owner decided this. They run Eidetic on a 16 GB RTX 5070 Ti and accept the costs the first amendment weighed: a 4.3 GiB download, about 3.5x the per-image compute, wider vectors, and one full re-embed when switching. They asked for the model that gives the best results on that GPU. Two things changed since August.
 
 **Orientation detection measured better.** Sideways and upside-down detection (`eidetic-ml::orientation`, #78, #91) was calibrated on 119 real clips (the 92-video trip library plus 27 iPhone 4K HLG clips). Across them, 10 are sideways and 1 is upside down; all but one of the sideways clips, and the upside-down one, are in the trip library.
 
@@ -109,7 +109,7 @@ GPU memory is what the process held on the CUDA EP with both towers loaded (fp32
 An existing library re-embeds once with `eidetic embed`. Until then, search names the missing model instead of returning nothing (ADR-0013). Orientation scores are then re-scored with the new embeddings, and `--backfill-sideways` covers moments embedded before the scores existed.
 
 **What else moved with the default.** Similarity thresholds that compare two stored embeddings are now per model too (`eidetic_ml::Similarity`):
-- **Repeats in the reel planner** (`near_duplicate`): 0.946 under so400m, which flags as many photo pairs as base's 0.92 did. On the trip library, 251 of the 330 pairs are the same pairs.
+- **Repeats in the reel planner:** so400m uses 0.946 between two photos and 0.91 for a pair with a video frame in it. On the trip library each flags as many pairs as base's 0.92 did: 330 photo pairs, 251 of them the same pairs, and 2176 pairs with a frame. so400m scores frames lower than base and photos higher, so a single value would have dropped video repeat detection to about a quarter of base's.
 - **Duplicates (`eidetic dupes`):** no so400m value separates re-exports from burst shots taken seconds apart, which so400m scores up to 0.995. Its thresholds (photos 0.995, videos 0.985) flag no burst, and they find 5 of base's 18 photo pairs and 2 of its 10 video pairs. File identity needs a perceptual hash, not a semantic model.
 
 Before loading the model, search, reel planning, MCP search and `dupes` now check that the library holds embeddings from it, so a library not yet re-embedded gets the "run `eidetic embed`" message instead of a 4.3 GiB download. In the web UI, search answers 409 with that message.
