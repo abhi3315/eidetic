@@ -74,10 +74,10 @@ pub struct Calibration {
     pub flip_hint_at: f32,
 }
 
-/// The default model, `base`.
+/// `base`, the small model (`EIDETIC_MODEL=base`, the CPU option).
 pub const BASE_MODEL: &str = "siglip2-base-patch16-256@d1114256522a37ffa257a0a58017348ab0058db2";
 
-/// `so400m` (ADR-0007), the largest model.
+/// `so400m`, the default (ADR-0007).
 pub const SO400M_MODEL: &str =
     "siglip2-so400m-patch14-384@8ecf3f2bbb135bec33f4bb721c11479bf6a8a254";
 

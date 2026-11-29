@@ -24,7 +24,7 @@ pub fn run(csv_path: &Path, images_dir: &Path, limit: Option<usize>) -> Result<(
     );
 
     let config = Config::from_env()?;
-    println!("Loading model (downloads ~1.4 GiB on first run)…");
+    println!("Loading model (downloads ~4.3 GiB on first run; 1.4 GiB with EIDETIC_MODEL=base)…");
     let mut embedder = SiglipEmbedder::load(&config.paths.models_cache)
         .context("failed to load SigLIP 2 model")?;
 

@@ -10,7 +10,7 @@ pub mod speech;
 
 pub use error::{Error, Result};
 pub use face::{AnalyzedFace, BoundingBox, Detection, FaceAnalyzer, Landmarks};
-pub use siglip::{SiglipEmbedder, active_model};
+pub use siglip::{SiglipEmbedder, Similarity, active_model, similarity};
 
 /// Register libheif as a decoder hook on the `image` crate.
 ///

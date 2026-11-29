@@ -71,6 +71,11 @@ impl IntoResponse for ServerError {
                     "Search temporarily unavailable.".to_string(),
                 )
             }
+            // The library needs `eidetic embed` for this model: say so, the
+            // message is the fix.
+            ServerError::DbFailed(e @ eidetic_db::Error::ModelMismatch { .. }) => {
+                (StatusCode::CONFLICT, e.to_string())
+            }
             ServerError::DbFailed(_) => {
                 tracing::error!(error = %self, "database error");
                 (
@@ -114,6 +119,12 @@ impl IntoResponse for ServerError {
 pub async fn serve(addr: SocketAddr, deps: ServerDeps) -> anyhow::Result<()> {
     use anyhow::Context;
 
+    if let Ok((active, _)) = eidetic_ml::active_model()
+        && let Err(e @ eidetic_db::Error::ModelMismatch { .. }) =
+            deps.repo.check_model(active).await
+    {
+        tracing::warn!("search will not work until the library is re-embedded: {e}");
+    }
     info!("loading SigLIP 2 model…");
     let models_dir = deps.models_cache.clone();
     let embedder = tokio::task::spawn_blocking(move || SiglipEmbedder::load(&models_dir))
@@ -232,6 +243,18 @@ pub fn test_router(repo: AssetsRepo, faces: FacesRepo, library_dir: PathBuf) -> 
 
 #[cfg(test)]
 mod tests {
+    /// A library embedded by another model answers search with 409 and the
+    /// fix in the body, not a bare 500.
+    #[test]
+    fn model_mismatch_is_a_409_naming_the_fix() {
+        let r = ServerError::DbFailed(eidetic_db::Error::ModelMismatch {
+            active: "so400m@x".into(),
+            stored: "base@y".into(),
+        })
+        .into_response();
+        assert_eq!(r.status(), axum::http::StatusCode::CONFLICT);
+    }
+
     use super::*;
     use axum::body::Body;
     use axum::http::{Request, StatusCode};

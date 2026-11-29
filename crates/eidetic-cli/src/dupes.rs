@@ -11,19 +11,16 @@
 //! with zero new dependencies.
 //!
 //! Reporting only. Nothing is deleted; the user decides what a duplicate is.
+//!
+//! The thresholds are the active model's ([`eidetic_ml::Similarity`]). base
+//! separates re-exports from distinct shots well; so400m, a more semantic
+//! model, reads burst shots seconds apart as near-identical, so its
+//! thresholds are strict and it misses most re-exports base finds. A
+//! perceptual hash would do this job independently of the model.
 
 use eidetic_core::AssetId;
 use std::collections::HashMap;
 use std::path::PathBuf;
-
-/// Cosine similarity above which two *photos* are called duplicates. SigLIP
-/// puts a re-export of the same pixels at ~0.99+; distinct shots of the same
-/// scene land well below.
-pub const PHOTO_THRESHOLD: f32 = 0.985;
-/// Threshold for videos, applied to the mean best-frame match. Slightly
-/// looser: re-encoding shifts frame embeddings a little more than photo
-/// re-export does.
-pub const VIDEO_THRESHOLD: f32 = 0.97;
 
 pub struct DupePair {
     pub a: (AssetId, PathBuf),
@@ -163,7 +160,7 @@ mod tests {
             photo("a_copy.jpg", vec![1.0, 0.012, 0.0]),
             photo("other.jpg", vec![0.2, 1.0, 0.3]),
         ];
-        let pairs = photo_pairs(&photos, PHOTO_THRESHOLD);
+        let pairs = photo_pairs(&photos, eidetic_ml::Similarity::BASE.photo_duplicate);
         assert_eq!(pairs.len(), 1);
         assert!(pairs[0].similarity > 0.999);
     }
@@ -178,7 +175,7 @@ mod tests {
         assert!(sim > 0.999, "every frame of the cut matches: {sim}");
 
         let unrelated = vec![unit(vec![1.0, -1.0, 0.2]); 3];
-        assert!(video_similarity(&unrelated, &full) < VIDEO_THRESHOLD);
+        assert!(video_similarity(&unrelated, &full) < eidetic_ml::Similarity::BASE.video_duplicate);
     }
 
     #[test]

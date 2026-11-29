@@ -149,7 +149,7 @@ pub struct Slot {
     pub geometry: Option<Geometry>,
     /// Other slots of the cut list that repeat this shot: the same footage
     /// (same photo, or the same sampled moment of the same video), or a
-    /// stored embedding within [`NEAR_DUPLICATE`]. `Some(vec![])` =
+    /// stored embedding within the model's near-duplicate threshold ([`eidetic_ml::Similarity`]). `Some(vec![])` =
     /// checked, nothing repeats; None = never checked (older project file,
     /// or no embedding from the active model and no identical footage).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -286,12 +286,6 @@ impl Geometry {
     }
 }
 
-/// Cosine at or above which two stored embeddings count as the same scene
-/// for planning. Far looser than `eidetic dupes` (0.985, "same pixels"):
-/// the target here is three files of one posing session, not re-exports.
-/// SigLIP is not calibrated for this, so it is a heuristic threshold.
-pub const NEAR_DUPLICATE: f32 = 0.92;
-
 /// How much a hot-section span values motion relative to semantic score.
 /// Scores are normalised to the pool's best hit (1.0) and motion to the
 /// pool's measured range, so the most-moving measured clip gains up to
@@ -342,12 +336,30 @@ pub struct Moment {
 
 /// Plan-time quality signals per [`MomentRef`]. Empty = no signals, and
 /// every planner then behaves exactly as it did before signals existed.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Signals {
     moments: HashMap<(AssetId, Option<u64>), Moment>,
+    /// The model's thresholds; repeats read the near-duplicate ones.
+    thresholds: eidetic_ml::Similarity,
+}
+
+/// Tests only: production code always says which model it compares.
+#[cfg(test)]
+impl Default for Signals {
+    fn default() -> Self {
+        Signals::for_model("")
+    }
 }
 
 impl Signals {
+    /// No signals yet, compared at `model_id`'s near-duplicate threshold.
+    pub fn for_model(model_id: &str) -> Self {
+        Signals {
+            moments: HashMap::new(),
+            thresholds: eidetic_ml::similarity(model_id),
+        }
+    }
+
     pub fn insert(&mut self, at: MomentRef, moment: Moment) {
         self.moments.insert(at.key(), moment);
     }
@@ -388,7 +400,12 @@ impl Signals {
 
     /// Would `b` read as a repeat of `a` on screen?
     pub fn repeats(&self, a: MomentRef, b: MomentRef) -> bool {
-        self.same_footage(a, b) || self.similarity(a, b).is_some_and(|s| s >= NEAR_DUPLICATE)
+        let floor = if a.at.is_none() && b.at.is_none() {
+            self.thresholds.near_duplicate_photos
+        } else {
+            self.thresholds.near_duplicate_frames
+        };
+        self.same_footage(a, b) || self.similarity(a, b).is_some_and(|s| s >= floor)
     }
 
     pub fn repeats_any(&self, a: MomentRef, others: &[MomentRef]) -> bool {
@@ -2411,6 +2428,47 @@ mod tests {
     }
 
     /// Thin footage merges split bars back, evenly through the drop; enough
+    /// Repeats compare at the model's thresholds: under so400m two photos
+    /// need 0.946, a pair with a video frame only 0.91 (it scores frames
+    /// lower than base and photos higher); base uses 0.92 for both.
+    #[test]
+    fn repeats_use_the_models_photo_and_frame_thresholds() {
+        let so400m = "siglip2-so400m-patch14-384@8ecf3f2bbb135bec33f4bb721c11479bf6a8a254";
+        // Two unit vectors whose cosine is `cos`.
+        let pair = |cos: f32| (vec![1.0, 0.0], vec![cos, (1.0 - cos * cos).sqrt()]);
+        let repeats = |model: &str, cos: f32, video: bool| {
+            let mut s = Signals::for_model(model);
+            let (va, vb) = pair(cos);
+            let (a, b) = (
+                MomentRef {
+                    asset: AssetId::new(),
+                    at: video.then_some(1.0),
+                },
+                MomentRef {
+                    asset: AssetId::new(),
+                    at: None,
+                },
+            );
+            for (r, v) in [(a, va), (b, vb)] {
+                s.insert(
+                    r,
+                    Moment {
+                        frame: r.at,
+                        embedding: Some(v),
+                        motion: None,
+                    },
+                );
+            }
+            s.repeats(a, b)
+        };
+        // Photos at 0.93: a repeat for base, not for so400m.
+        assert!(repeats("", 0.93, false));
+        assert!(!repeats(so400m, 0.93, false));
+        // A frame and a photo at 0.915: a repeat for so400m, not for base.
+        assert!(repeats(so400m, 0.915, true));
+        assert!(!repeats("", 0.915, true));
+    }
+
     /// footage changes nothing.
     #[test]
     fn fit_supply_merges_split_bars_only_while_clips_run_short() {

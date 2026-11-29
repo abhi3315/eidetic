@@ -42,7 +42,7 @@ pub struct EideticMcp {
     /// Handle to a resident SigLIP worker, started on the first semantic
     /// query and kept for the life of the session.
     ///
-    /// Loading the model costs ~1.4 GiB and several seconds, so it must
+    /// Loading the model costs gigabytes of memory and several seconds, so it must
     /// happen at most once per session — but lazily, because an agent that
     /// only reads metadata (`scenes`, `transcript`, `library_stats`) should never
     /// pay for it at all. Same resident-worker shape as `eidetic-server`,
@@ -247,6 +247,10 @@ impl EideticMcp {
     /// search ranks only rows from that same model.
     async fn embed(&self, text: String) -> anyhow::Result<(&'static str, Vec<f32>)> {
         use anyhow::Context;
+
+        // A library embedded by another model needs `eidetic embed`: say so
+        // before the first query pays (or downloads) the model load.
+        self.repo.check_model(eidetic_ml::active_model()?.0).await?;
 
         // First semantic query in the session pays the model load; every
         // later one is a channel round trip to the worker that already owns
