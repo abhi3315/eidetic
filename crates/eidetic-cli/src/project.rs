@@ -1226,12 +1226,17 @@ async fn plan_recipe(
         !spans.is_empty(),
         "a {total:.1}s reel has no room for a shot"
     );
-    let hot = match &grid {
-        Some(g) => reel::hot_spans(&spans, g),
-        None => vec![false; spans.len()],
+    // Which spans are hot, and which section fills each one.
+    let place = |spans: &[reel::Span]| {
+        let hot = match &grid {
+            Some(g) => reel::hot_spans(spans, g),
+            None => vec![false; spans.len()],
+        };
+        let starts: Vec<f64> = spans.iter().map(|s| s.start).collect();
+        let section_of = crate::recipe::assign(&sections, &starts, &hot, total);
+        (hot, section_of)
     };
-    let starts: Vec<f64> = spans.iter().map(|s| s.start).collect();
-    let section_of = crate::recipe::assign(&sections, &starts, &hot, total);
+    let (hot, section_of) = place(&spans);
 
     // Every query of every section that fills a span, embedded in one load.
     let wanted: Vec<usize> = (0..sections.len())
@@ -1331,6 +1336,17 @@ async fn plan_recipe(
         "nothing in the library matches the recipe {:?}",
         use_.recipe.name
     );
+    // Fewer cuts when the footage is thin (reel::fit_supply). Merging moves
+    // span boundaries, so the sections are assigned again.
+    let (spans, hot, section_of) = match &grid {
+        Some(g) => {
+            let clips = reel::distinct_clips(pools.iter().map(Vec::as_slice));
+            let spans = reel::fit_supply(spans, g, clips);
+            let (hot, section_of) = place(&spans);
+            (spans, hot, section_of)
+        }
+        None => (spans, hot, section_of),
+    };
     let scenes = fetch_scenes(&repo, &union).await?;
     let signals = load_signals(&repo, model_id, &result_keys(&union)).await?;
     let focus = framing_focus(config, &repo, &union).await?;

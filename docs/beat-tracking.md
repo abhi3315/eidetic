@@ -107,9 +107,16 @@ With inferred downbeats (`reel::beat_spans`):
   is passed over, and so is a bar that starts before the drop but gets
   counted as hot because its midpoint falls inside the section.
 
-Ellis grids keep the v0.8 behaviour exactly: 4-beat spans (2 in high-energy
-sections) from the first beat, with the hero on the first span of each
-section. Their guessed bars never drive a cut.
+Ellis grids keep the v0.8 spans: 4-beat spans (2 in high-energy sections)
+from the first beat, with the hero on the first span of each section. Their
+guessed bars never drive a cut.
+
+Either way, thin footage cuts slower (`reel::fit_supply`): while there are
+more spans than distinct clips in the reel's strong pools, split bars (on
+Ellis grids, pairs of 2-beat spans that start in a drop) merge back into
+one shot, spread evenly so the drops keep some fast cuts. It counts clips,
+not moments, so a library of a few long videos cuts slower than its scenes
+would allow.
 
 ## Limits and costs
 
