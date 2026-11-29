@@ -14,12 +14,12 @@
 //! Measured on the real 325-asset trip library (92 videos, 8 of them
 //! sideways) plus every upright clip turned a quarter as a synthetic
 //! positive. Calibrating on three frames per clip, at a margin of
-//! [`TURN_AT`] none of the 84 clips the eye called upright (one of them later
+//! `base`'s `turn_at` none of the 84 clips the eye called upright (one of them later
 //! found upside down, below) was flagged, about 70% of the
 //! synthetic positives were caught, and 2 of 92 picked the wrong direction.
 //! Through the real embed pipeline (every sampled frame, 3-5 per clip) the
 //! 8 real sideways clips were the top 8 by margin, all in the right
-//! direction: 6 above [`TURN_AT`], the other 2 above [`HINT_AT`] along with
+//! direction: 6 above `turn_at`, the other 2 above `hint_at` along with
 //! 2 upright clips. Single photos are not scored: one frame gave 10-20%
 //! false positives.
 //!
@@ -33,13 +33,13 @@
 //! upside-down clip scored +0.022, and the sideways clips +0.002 to +0.0048.
 //! That is all the evidence: a clip turned 180° scores exactly the negative
 //! of its upright score (the two terms swap), so the 75 of 81 upright clips
-//! at or below -[`FLIP_AT`] say their flipped copies would be caught, not
+//! at or below -`flip_at` say their flipped copies would be caught, not
 //! anything more. One real positive is thin; the thresholds should be
 //! revisited as upside-down clips turn up.
 //!
-//! The prompts and thresholds are calibrated for one model only; scores
-//! from another model mean nothing on this scale, so [`calibrated`] gates
-//! them by model id.
+//! The thresholds are per model ([`calibration`]), and the numbers above are
+//! `base`'s. Scores from a model never measured mean nothing on these
+//! scales, so [`calibrated`] gates them by model id.
 
 /// Text the "sideways" direction is the mean of.
 pub const SIDEWAYS_PROMPTS: [&str; 5] = [
@@ -62,28 +62,72 @@ pub const UPSIDE_DOWN_PROMPTS: [&str; 4] = [
     "an upside-down picture with the sky at the bottom",
 ];
 
-/// The one model the thresholds below were measured with.
-pub const CALIBRATED_MODEL: &str =
-    "siglip2-base-patch16-256@d1114256522a37ffa257a0a58017348ab0058db2";
+/// How one model's scores are read: margins at or above `turn_at` turn a
+/// clip a quarter automatically, above `hint_at` only flag it; mean
+/// upside-down scores at or above `flip_at` turn it 180°, above
+/// `flip_hint_at` only flag it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Calibration {
+    pub turn_at: f32,
+    pub hint_at: f32,
+    pub flip_at: f32,
+    pub flip_hint_at: f32,
+}
 
-/// Margin at or above which a clip is turned automatically.
-pub const TURN_AT: f32 = 0.006;
+/// The default model, `base`.
+pub const BASE_MODEL: &str = "siglip2-base-patch16-256@d1114256522a37ffa257a0a58017348ab0058db2";
 
-/// Margin above which a clip is flagged as possibly sideways.
-pub const HINT_AT: f32 = 0.0;
+/// `so400m` (ADR-0007), the largest model.
+pub const SO400M_MODEL: &str =
+    "siglip2-so400m-patch14-384@8ecf3f2bbb135bec33f4bb721c11479bf6a8a254";
 
-/// Mean [`SidewaysScores::upside_down`] at or above which a clip is turned
-/// 180° automatically.
-pub const FLIP_AT: f32 = 0.01;
+/// The models whose scores have been measured, with their thresholds. Both
+/// were measured on the same 119 real clips (the 92-video trip library and
+/// 27 iPhone 4K clips: 10 sideways, 1 upside down, 108 upright).
+///
+/// - `base`: the 10 sideways clips scored +0.0008 to +0.0121 and the upright
+///   ones up to +0.0049, so they overlap: 4 upright clips sit above the
+///   weakest sideways one, which only a person spotted. [`BASE_MODEL`]'s
+///   `turn_at` stays above every upright clip; its `hint_at` (0) flags more
+///   than it should. Upside down: +0.022 against at most +0.0031.
+/// - `so400m` separates both: sideways +0.0041 to +0.0247 against at most
+///   +0.0034 upright (a thin gap, so `hint_at` sits between them), upside
+///   down +0.043 against at most -0.0085 upright and +0.0035 sideways (a
+///   sideways clip reads a little upside down too), so `flip_hint_at` sits
+///   above the sideways clips.
+const CALIBRATIONS: [(&str, Calibration); 2] = [
+    (
+        BASE_MODEL,
+        Calibration {
+            turn_at: 0.006,
+            hint_at: 0.0,
+            flip_at: 0.01,
+            flip_hint_at: 0.005,
+        },
+    ),
+    (
+        SO400M_MODEL,
+        Calibration {
+            turn_at: 0.006,
+            hint_at: 0.0035,
+            flip_at: 0.02,
+            flip_hint_at: 0.005,
+        },
+    ),
+];
 
-/// Mean upside-down score above which a clip is flagged as possibly upside
-/// down: above every upright clip and every sideways clip measured (+0.0032
-/// and +0.0048; sideways clips get the quarter-turn verdict first anyway).
-pub const FLIP_HINT_AT: f32 = 0.005;
+/// The thresholds for `model_id`'s scores; None for a model never measured,
+/// whose scores mean nothing on these scales.
+pub fn calibration(model_id: &str) -> Option<Calibration> {
+    CALIBRATIONS
+        .iter()
+        .find(|(id, _)| *id == model_id)
+        .map(|&(_, c)| c)
+}
 
-/// Whether `model_id`'s scores can be read with [`TURN_AT`] / [`HINT_AT`].
+/// Whether `model_id`'s scores can be read at all (see [`calibration`]).
 pub fn calibrated(model_id: &str) -> bool {
-    model_id == CALIBRATED_MODEL
+    calibration(model_id).is_some()
 }
 
 /// One frame's sideways score as it is, turned 90° clockwise and turned 90°
@@ -105,8 +149,8 @@ pub struct SidewaysScores {
 pub struct Verdict {
     /// The clockwise turn that stands it upright: 90, 180 or 270.
     pub turn_cw: u16,
-    /// At or above [`TURN_AT`] (a quarter turn) or [`FLIP_AT`] (a half
-    /// turn): safe to apply without a human looking.
+    /// At or above the model's `turn_at` (a quarter turn) or `flip_at` (a
+    /// half turn): safe to apply without a human looking.
     pub confident: bool,
 }
 
@@ -145,31 +189,33 @@ impl SidewaysScores {
         }
     }
 
-    /// The turn these scores call for. A confident quarter turn wins, then
-    /// a confident half turn, then a quarter-turn hint (drop above
-    /// [`HINT_AT`]), then a half-turn hint (above [`FLIP_HINT_AT`]). Ties
-    /// between the quarter turns are no evidence for either.
-    pub fn verdict(&self) -> Option<Verdict> {
+    /// The turn these scores call for, read with model calibration `c`: of
+    /// the quarter turn (margin above `hint_at`) and the half turn (score
+    /// above `flip_hint_at`), the one whose score is the larger multiple of
+    /// its turning threshold, confident at 1x or more. Ties between the
+    /// quarter turns are no evidence for either.
+    pub fn verdict(&self, c: &Calibration) -> Option<Verdict> {
         // A tie, or a NaN, is evidence for neither quarter turn.
         let quarter = match self.cw.partial_cmp(&self.ccw) {
             Some(std::cmp::Ordering::Less) => Some((90, self.as_is - self.cw)),
             Some(std::cmp::Ordering::Greater) => Some((270, self.as_is - self.ccw)),
             _ => None,
         }
-        .filter(|&(_, margin)| margin > HINT_AT)
-        .map(|(turn_cw, margin)| Verdict {
-            turn_cw,
-            confident: margin >= TURN_AT,
-        });
-        let half = (self.upside_down > FLIP_HINT_AT).then_some(Verdict {
-            turn_cw: 180,
-            confident: self.upside_down >= FLIP_AT,
-        });
-        match (quarter, half) {
-            (Some(q), _) if q.confident => Some(q),
-            (_, Some(h)) if h.confident => Some(h),
-            (q, h) => q.or(h),
-        }
+        .filter(|&(_, margin)| margin > c.hint_at)
+        .map(|(turn, margin)| (turn, margin / c.turn_at));
+        let half = (self.upside_down > c.flip_hint_at).then(|| (180, self.upside_down / c.flip_at));
+        // Each candidate as a multiple of its own threshold: the larger wins
+        // (so400m reads an upside-down clip as somewhat sideways too, but
+        // far more upside down), and it is confident from 1x up. An exact
+        // tie goes to the half turn.
+        [quarter, half]
+            .into_iter()
+            .flatten()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(turn_cw, times)| Verdict {
+                turn_cw,
+                confident: times >= 1.0,
+            })
     }
 }
 
@@ -199,6 +245,8 @@ pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
 mod tests {
     use super::*;
 
+    const BASE: Calibration = CALIBRATIONS[0].1;
+
     fn s(as_is: f32, cw: f32, ccw: f32) -> SidewaysScores {
         SidewaysScores {
             as_is,
@@ -219,45 +267,49 @@ mod tests {
     fn an_upside_down_clip_turns_half_way() {
         let upright = s(0.002, 0.010, 0.009);
         let v = |turn_cw, confident| Some(Verdict { turn_cw, confident });
-        assert_eq!(flipped(0.022, upright).verdict(), v(180, true));
-        assert_eq!(flipped(0.007, upright).verdict(), v(180, false), "a hint");
+        assert_eq!(flipped(0.022, upright).verdict(&BASE), v(180, true));
         assert_eq!(
-            flipped(0.003, upright).verdict(),
+            flipped(0.007, upright).verdict(&BASE),
+            v(180, false),
+            "a hint"
+        );
+        assert_eq!(
+            flipped(0.003, upright).verdict(&BASE),
             None,
             "upright clips reach +0.003"
         );
-        // A confident quarter turn beats a half-turn hint, and a quarter-turn
-        // hint loses to a confident half turn.
+        // A confident quarter turn beats a half-turn hint, a confident half
+        // turn beats a quarter-turn hint.
         let sideways = s(0.010, 0.012, 0.002);
-        assert_eq!(flipped(0.007, sideways).verdict(), v(270, true));
+        assert_eq!(flipped(0.007, sideways).verdict(&BASE), v(270, true));
         let leaning = s(0.004, 0.006, 0.001);
-        assert_eq!(flipped(0.022, leaning).verdict(), v(180, true));
+        assert_eq!(flipped(0.022, leaning).verdict(&BASE), v(180, true));
         assert_eq!(
-            flipped(0.007, leaning).verdict(),
-            v(270, false),
-            "hints: quarter first"
+            flipped(0.007, leaning).verdict(&BASE),
+            v(180, false),
+            "between hints, the stronger multiple: 0.7x against 0.5x"
         );
     }
 
     #[test]
     fn verdict_picks_the_turn_that_lowers_the_score_most() {
         assert_eq!(
-            s(0.010, 0.012, 0.002).verdict(),
+            s(0.010, 0.012, 0.002).verdict(&BASE),
             Some(Verdict {
                 turn_cw: 270,
                 confident: true
             })
         );
         assert_eq!(
-            s(0.010, 0.002, 0.012).verdict(),
+            s(0.010, 0.002, 0.012).verdict(&BASE),
             Some(Verdict {
                 turn_cw: 90,
                 confident: true
             })
         );
-        // Below TURN_AT but above HINT_AT: a hint, not a turn.
+        // Below turn_at but above hint_at: a hint, not a turn.
         assert_eq!(
-            s(0.004, 0.006, 0.001).verdict(),
+            s(0.004, 0.006, 0.001).verdict(&BASE),
             Some(Verdict {
                 turn_cw: 270,
                 confident: false
@@ -268,9 +320,9 @@ mod tests {
     #[test]
     fn upright_frames_and_ties_get_no_verdict() {
         // Turning makes it look MORE sideways: upright.
-        assert_eq!(s(0.002, 0.010, 0.009).verdict(), None);
-        assert_eq!(s(0.005, 0.003, 0.003).verdict(), None);
-        assert_eq!(s(0.005, 0.005, 0.009).verdict(), None, "no drop");
+        assert_eq!(s(0.002, 0.010, 0.009).verdict(&BASE), None);
+        assert_eq!(s(0.005, 0.003, 0.003).verdict(&BASE), None);
+        assert_eq!(s(0.005, 0.005, 0.009).verdict(&BASE), None, "no drop");
     }
 
     #[test]
@@ -294,11 +346,31 @@ mod tests {
     }
 
     #[test]
-    fn only_the_measured_model_is_calibrated() {
-        assert!(calibrated(CALIBRATED_MODEL));
+    fn only_measured_models_are_calibrated() {
+        assert!(calibrated(BASE_MODEL));
+        assert!(calibrated(SO400M_MODEL));
         assert!(!calibrated(
-            "siglip2-so400m-patch14-384@8ecf3f2bbb135bec33f4bb721c11479bf6a8a254"
+            "siglip2-large-patch16-384@257daa8df5100fdd0add12f4c2187aebf0beb409"
         ));
+        assert!(!calibrated("siglip2-base-patch16-256@some-other-revision"));
+    }
+
+    /// so400m reads the real upside-down clip as somewhat sideways too
+    /// (+0.0106, past turn_at) but far more upside down (+0.043, past
+    /// flip_at): the half turn, which clears its bar by more, wins.
+    #[test]
+    fn the_turn_that_clears_its_bar_by_more_wins() {
+        let c = calibration(SO400M_MODEL).unwrap();
+        let v = |turn_cw| {
+            Some(Verdict {
+                turn_cw,
+                confident: true,
+            })
+        };
+        let upside_down = flipped(0.043, s(0.010, 0.012, -0.0006));
+        assert_eq!(upside_down.verdict(&c), v(180));
+        let sideways = flipped(0.021, s(0.030, 0.031, 0.0));
+        assert_eq!(sideways.verdict(&c), v(270));
     }
 
     #[test]

@@ -258,8 +258,8 @@ impl SiglipEmbedder {
     /// and how much more upside down it looks than turned 180° (see
     /// [`crate::orientation`]). `as_is` is `img`'s own embedding, which every
     /// caller has already computed, so this costs three vision passes.
-    /// None when the active model is not the one the thresholds were
-    /// calibrated for: its scores would mean nothing.
+    /// None when the active model is not one the thresholds were calibrated
+    /// for ([`crate::orientation::calibration`]): its scores would mean nothing.
     pub fn sideways_scores(
         &mut self,
         img: &image::DynamicImage,
@@ -573,6 +573,17 @@ fn l2_normalize(v: &mut [f32]) {
 
 #[cfg(test)]
 mod tests {
+    /// A model revision bump must come with new orientation thresholds; an
+    /// id typo would silently switch detection off.
+    #[test]
+    fn orientation_calibrations_name_real_models() {
+        use crate::orientation::{BASE_MODEL, SO400M_MODEL, calibrated};
+        assert_eq!(BASE_MODEL, SIGLIP2_BASE_256.id);
+        assert_eq!(SO400M_MODEL, SIGLIP2_SO400M_384.id);
+        assert!(calibrated(SIGLIP2_BASE_256.id) && calibrated(SIGLIP2_SO400M_384.id));
+        assert!(!calibrated(SIGLIP2_LARGE_384.id));
+    }
+
     use super::*;
 
     #[cfg(feature = "heic")]
