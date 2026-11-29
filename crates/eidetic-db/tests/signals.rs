@@ -492,3 +492,87 @@ async fn check_model_refuses_a_library_embedded_by_another_model() {
         .await
         .expect("one video frame from the active model is enough");
 }
+
+/// Photo orientation scores (migration 014): stored on the photo's
+/// embedding from the asking model, read back per photo, listed as backlog
+/// until scored, and cleared when the embedding is replaced (they belong to
+/// the vector).
+#[tokio::test]
+async fn photo_orientation_scores_round_trip_and_clear_on_re_embed() {
+    let (_tmp, config) = temp_db();
+    let repo = AssetsRepo::new(eidetic_db::connect(&config).await.expect("connect"));
+    let photo = insert(&repo, 1, "image/jpeg").await;
+    let video = insert(&repo, 2, "video/mp4").await;
+    repo.store_embedding(photo, &[1.0, 0.0], MODEL)
+        .await
+        .unwrap();
+    repo.store_embedding(video, &[1.0, 0.0], MODEL)
+        .await
+        .unwrap();
+
+    let backlog = repo.fetch_photo_sideways_backlog(MODEL).await.unwrap();
+    assert_eq!(
+        backlog.iter().map(|b| b.0).collect::<Vec<_>>(),
+        vec![photo],
+        "photos only"
+    );
+    assert!(
+        repo.fetch_photo_sideways_backlog(LEGACY)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    let s = [0.02, 0.03, 0.004, -0.01];
+    repo.store_photo_sideways(photo, MODEL, s).await.unwrap();
+    assert!(
+        repo.fetch_photo_sideways_backlog(MODEL)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let got = repo
+        .fetch_photo_sideways(MODEL, &[photo, video])
+        .await
+        .unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[&photo], s);
+    assert!(
+        repo.fetch_photo_sideways(LEGACY, &[photo])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Scores for another model's row are not written; non-finite ones refused.
+    repo.store_photo_sideways(photo, LEGACY, [0.9; 4])
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.fetch_photo_sideways(MODEL, &[photo]).await.unwrap()[&photo],
+        s
+    );
+    assert!(
+        repo.store_photo_sideways(photo, MODEL, [f32::NAN, 0.0, 0.0, 0.0])
+            .await
+            .is_err()
+    );
+
+    // Re-embedding replaces the vector, so the scores go back to backlog.
+    repo.store_embedding(photo, &[0.0, 1.0], MODEL)
+        .await
+        .unwrap();
+    assert!(
+        repo.fetch_photo_sideways(MODEL, &[photo])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        repo.fetch_photo_sideways_backlog(MODEL)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}

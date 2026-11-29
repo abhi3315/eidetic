@@ -337,9 +337,14 @@ impl SiglipEmbedder {
                 o::direction(&upside_down, &upright),
             ));
         }
-        let cw = self.embed_image(&img.rotate90())?;
-        let ccw = self.embed_image(&img.rotate270())?;
-        let half = self.embed_image(&img.rotate180())?;
+        // Squash to the model's square input once and turn that: the same
+        // pixels as turning first, give or take rounding, without three
+        // full-size copies of a 12-48 MP photo.
+        let size = self.variant.image_size;
+        let small = img.resize_exact(size, size, image::imageops::FilterType::Lanczos3);
+        let cw = self.embed_image(&small.rotate90())?;
+        let ccw = self.embed_image(&small.rotate270())?;
+        let half = self.embed_image(&small.rotate180())?;
         let (side, down) = self
             .orientation_directions
             .as_ref()
