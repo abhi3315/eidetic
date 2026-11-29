@@ -1422,15 +1422,20 @@ pub fn fit_supply(spans: Vec<Span>, grid: &BeatGrid, clips: usize) -> Vec<Span> 
         return spans;
     }
     let candidates: Vec<usize> = if grid.downbeats_inferred() && !grid.downbeats.is_empty() {
+        // A span after the first that starts off the bar line is a bar's
+        // second half (the first span is a pickup, or a bar that absorbed one).
         (0..spans.len().saturating_sub(1))
-            .filter(|&i| spans[i].on_downbeat && !spans[i + 1].on_downbeat)
+            .filter(|&i| !spans[i + 1].on_downbeat)
             .collect()
     } else {
-        let hot = hot_spans(&spans, grid);
+        // 2-beat spans are the ones that START hot (pulse_spans' rule); a
+        // 4-beat span whose midpoint falls in a drop is not one, and pairing
+        // it would push every later cut off the 4-beat phrase.
+        let starts_hot = |i: usize| grid.is_high_energy(spans[i].start);
         let mut pairs = Vec::new();
         let mut i = 0;
         while i + 1 < spans.len() {
-            if hot[i] && hot[i + 1] {
+            if starts_hot(i) && starts_hot(i + 1) {
                 pairs.push(i);
                 i += 2;
             } else {
@@ -1483,7 +1488,9 @@ const SECTION_FADE_SECS: f64 = 0.5;
 /// with the same weak-tail rules as [`plan`]. A video hit fills its span
 /// exactly (sync beats scene purity: if the shot's scene is shorter than
 /// the span, the clip crosses the boundary rather than breaking the grid);
-/// photos hold for the span. The reel ends early if strong shots run out.
+/// photos hold for the span. When the pool holds fewer distinct clips than
+/// there are spans, [`fit_supply`] first merges split bars back; the reel
+/// ends early only if strong shots still run out.
 ///
 /// Joints where the music crosses an energy-section boundary are marked as
 /// crossfades (the cut vocabulary's one softener): the eye reads the
@@ -2430,6 +2437,35 @@ mod tests {
 
         // Never below one span per bar: there is nothing left to merge.
         assert_eq!(fit_supply(spans, &grid, 3).len(), 8);
+    }
+
+    /// A short pickup absorbed into the first bar leaves that bar off the
+    /// bar-line flag; it is still a bar whose halves can merge.
+    #[test]
+    fn fit_supply_merges_a_first_bar_that_absorbed_its_pickup() {
+        let mut grid = inferred_grid(20.0, (0..40).step_by(4).collect());
+        grid.beats.iter_mut().for_each(|b| *b += 0.3);
+        grid.high_energy = vec![(0.0, 20.0)];
+        let spans = beat_spans(&grid, 8.3);
+        assert!(!spans[0].on_downbeat && !spans[1].on_downbeat);
+        let fitted = fit_supply(spans, &grid, 1);
+        assert_eq!(starts(&fitted)[..2], [0.0, 2.3]);
+    }
+
+    /// A calm 4-beat span that straddles the start of a drop is hot by its
+    /// midpoint but is not a 2-beat span: pairing it would shift every later
+    /// cut by two beats.
+    #[test]
+    fn fit_supply_keeps_the_phrase_when_a_span_straddles_a_drop() {
+        let mut grid = grid_120bpm(30.0);
+        grid.high_energy = vec![(2.5, 10.0)];
+        let spans = beat_spans(&grid, 12.0);
+        assert_eq!(
+            starts(&spans),
+            vec![0.0, 2.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]
+        );
+        let fitted = fit_supply(spans.clone(), &grid, spans.len() - 3);
+        assert_eq!(starts(&fitted), vec![0.0, 2.0, 4.0, 6.0, 8.0, 10.0]);
     }
 
     #[test]
