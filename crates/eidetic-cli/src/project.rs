@@ -1348,10 +1348,7 @@ async fn plan_recipe(
     };
     let scenes = fetch_scenes(&repo, &union).await?;
     let signals = load_signals(&repo, model_id, &result_keys(&union)).await?;
-    let taken: std::collections::HashMap<_, _> = union
-        .iter()
-        .filter_map(|r| Some((r.id, r.date_taken?)))
-        .collect();
+
     let focus = framing_focus(config, &repo, &union).await?;
 
     // First picks: each drop's hero, then the hook, then the last shot.
@@ -1400,19 +1397,19 @@ async fn plan_recipe(
             scenes: &scenes,
             focus: &focus,
             signals: &signals,
+            by_time: use_.recipe.order == crate::recipe::Order::Time,
         });
-        if use_.recipe.order == crate::recipe::Order::Time {
-            reel::order_by_time(&mut slots, &priority, &taken);
-        }
         if v > 0 {
             reel::restyle(&mut slots, v);
         }
+        // Time order trades shots across sections on purpose; the count
+        // would report those as borrowed.
         let borrowed = slots
             .iter()
             .zip(&section_of)
             .filter(|(slot, k)| !pools[**k].iter().any(|r| r.id == slot.asset))
             .count();
-        if borrowed > 0 {
+        if borrowed > 0 && use_.recipe.order != crate::recipe::Order::Time {
             eprintln!(
                 "{borrowed} shot(s) came from another section's pool: their own section ran \
                  out of distinct matches."

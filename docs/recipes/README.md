@@ -51,7 +51,7 @@ change its queries; that is the whole customisation story.
 | `params` | Named values the templates use as `{name}`. Each has a `description` and an optional `default`; one without a default must be given (`--param name=value`, or `params` over MCP). Every declared parameter must be used. `{{` and `}}` are literal braces. |
 | `transition` | Joint between shots inside a section unless the section sets its own: `cut` (default), `crossfade`, `dip`, `slide`, `whip`, optionally `:secs`. Joints between sections are always a short crossfade. |
 | `look` | One colour grade over the whole reel: `natural` (default), `vivid`, `warm`, `cool`, `film`, `mono`. A `--look` (or MCP `look`) given when planning wins. |
-| `order` | `score` (default): shots stay where the planner put them. `time`: the reel runs in the order the shots were taken, a story from first to last. The opening shot, each drop's hero and the last shot keep their places, and shots only trade between spans of the same length (to a frame), so the beat sync stays. Shots of one section can land in another's spans, so pick it for stories, not for a reel whose sections must keep their own kind of shot. The trip-montage, day-to-night and family-moments starters use it. |
+| `order` | `score` (default): shots stay where the planner put them. `time`: the reel runs in the order the shots were taken, a story from first to last. The opening shot, each drop's hero and the last shot keep their places. Every span keeps its own length, so the beat sync holds; shots trade only between spans whose lengths are within a frame of each other, so each clip's footage stays close to what it was chosen for. Shots of one section can land in another's spans, so pick it for stories, not for a reel whose sections must keep their own kind of shot (day-to-night, whose sections already encode the time of day, leaves it off). Photo times are camera-local, video times UTC ([#99](https://github.com/abhi3315/eidetic/issues/99)), so away from UTC photos and videos interleave a few hours off. The trip-montage and family-moments starters use it. |
 | `sections` | One to four, one per role. |
 | `sections[].role` | `opening` (about the first 15% of the reel), `closing` (about the last 15%), `drop` (the music's high-energy sections in between; none without music), `calm` (the rest). A role the recipe leaves out is filled by its calm section, or else its first section. |
 | `sections[].queries` | One to six search templates. The section's shots are the best hits of all of them together. |
@@ -78,7 +78,10 @@ code and checked by a test so the two cannot drift.
    its section's pool plus the section's motion and face leanings. One diversity
    rule covers the whole reel: no moment twice, and near-duplicate scenes only
    when nothing else is left. A section whose pool runs dry borrows the best
-   unused shot of any pool; the planner reports how many shots were borrowed.
+   unused shot of any pool; the planner reports how many shots were borrowed
+   (not with `"order": "time"`, which trades shots across sections on purpose).
+   With `"order": "time"`, the chosen shots are then put in capture order
+   before any clip is cut, so each moved clip is cut for its new span.
 5. Sideways detection, motion, geometry and repeat annotations are added exactly
    as for a prompt-planned reel.
 

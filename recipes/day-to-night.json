@@ -4,7 +4,6 @@
   "description": "One day from first light to city lights: morning at the start, daytime on the calm parts, golden hour on the drops, the night at the end.",
   "transition": "crossfade:0.4",
   "look": "warm",
-  "order": "time",
   "sections": [
     {
       "role": "opening",
