@@ -1655,6 +1655,18 @@ async fn extend_signals(
              near-duplicate checks skip them until `eidetic embed` re-embeds them."
         );
     }
+    // Orientation verdicts: stand_upright applies them, and every chooser
+    // takes a doubtful one (a hint, which may render on its side) last.
+    let (videos, photos): (Vec<_>, Vec<_>) = refs.iter().partition(|r| r.at.is_some());
+    let ids = |rs: Vec<&reel::MomentRef>| rs.into_iter().map(|r| r.asset).collect::<Vec<_>>();
+    if let Some(o) = orientation_verdicts(repo, model_id, &ids(videos), &ids(photos)).await? {
+        for (id, v) in o.verdicts {
+            signals.set_verdict(id, v);
+        }
+        for id in o.unscored {
+            signals.set_unscored(id);
+        }
+    }
     Ok(())
 }
 
@@ -1670,7 +1682,7 @@ async fn finish_slots(
 ) -> Result<()> {
     let signals = load_signals(repo, model_id, &slot_keys(slots)).await?;
     reel::annotate(slots, &signals);
-    stand_upright(repo, model_id, slots).await?;
+    stand_upright(slots, &signals);
     let originals: std::collections::HashMap<_, _> = results
         .iter()
         .map(|r| (r.id, r.storage_path.clone()))
@@ -1705,37 +1717,11 @@ async fn finish_slots(
 /// Photo slots are judged on their one stored score with the model's photo
 /// thresholds ([`eidetic_ml::orientation::photo_calibration`]): so400m only,
 /// whose single-photo scores separated (base's did not).
-async fn stand_upright(repo: &AssetsRepo, model_id: &str, slots: &mut [Slot]) -> Result<()> {
-    use eidetic_ml::orientation::{SidewaysScores, calibration, photo_calibration};
-    use reel::SlotKind;
-    let Some(cal) = calibration(model_id) else {
-        return Ok(());
-    };
-    // Photos only where one frame's score is reliable (so400m).
-    let photo_cal = photo_calibration(model_id);
-    let checked = |s: &Slot| s.rotate == 0 && (s.kind == SlotKind::Video || photo_cal.is_some());
-    let ids = |video: bool| -> Vec<eidetic_core::AssetId> {
-        slots
-            .iter()
-            .filter(|s| checked(s) && (s.kind == SlotKind::Video) == video)
-            .map(|s| s.asset)
-            .collect()
-    };
-    let (videos, photos) = (ids(true), ids(false));
-    let clip_scores = repo
-        .fetch_clip_sideways(model_id, &videos)
-        .await
-        .context("failed to load sideways scores")?;
-    let photo_scores = repo
-        .fetch_photo_sideways(model_id, &photos)
-        .await
-        .context("failed to load photo orientation scores")?;
-    // A planned shot has embeddings, so a missing score means it was embedded
-    // before the check (or before its upside-down score, migrations 013-014).
-    let unscored: std::collections::HashSet<_> = videos
+fn stand_upright(slots: &mut [Slot], signals: &reel::Signals) {
+    let unscored: std::collections::HashSet<_> = slots
         .iter()
-        .filter(|v| !clip_scores.contains_key(v))
-        .chain(photos.iter().filter(|p| !photo_scores.contains_key(p)))
+        .filter(|s| s.rotate == 0 && signals.is_unscored(s.asset))
+        .map(|s| s.asset)
         .collect();
     if !unscored.is_empty() {
         eprintln!(
@@ -1745,23 +1731,8 @@ async fn stand_upright(repo: &AssetsRepo, model_id: &str, slots: &mut [Slot]) ->
         );
     }
     let mut turned = 0usize;
-    for slot in slots.iter_mut().filter(|s| checked(s)) {
-        let verdict = match (slot.kind, photo_cal.as_ref()) {
-            (SlotKind::Video, _) => {
-                let frames: Vec<SidewaysScores> = clip_scores
-                    .get(&slot.asset)
-                    .into_iter()
-                    .flatten()
-                    .map(|&row| SidewaysScores::from_row(row))
-                    .collect();
-                SidewaysScores::mean(&frames).and_then(|m| m.verdict(&cal))
-            }
-            // `checked` kept photos only when photo thresholds exist.
-            (_, pc) => photo_scores.get(&slot.asset).and_then(|&row| {
-                SidewaysScores::from_row(row).verdict(pc.expect("checked photos have thresholds"))
-            }),
-        };
-        slot.sideways = verdict.map(|v| reel::SidewaysNote {
+    for slot in slots.iter_mut().filter(|s| s.rotate == 0) {
+        slot.sideways = signals.verdict(slot.asset).map(|v| reel::SidewaysNote {
             turn_cw: v.turn_cw,
             applied: v.confident,
         });
@@ -1780,7 +1751,75 @@ async fn stand_upright(repo: &AssetsRepo, model_id: &str, slots: &mut [Slot]) ->
              `reel edit --rotate N 0` undoes one."
         );
     }
-    Ok(())
+}
+
+/// Orientation verdicts under `model_id`, and the assets that could have one
+/// but have no stored scores (embedded before the checks existed).
+struct Orientation {
+    verdicts: std::collections::HashMap<eidetic_core::AssetId, eidetic_ml::orientation::Verdict>,
+    unscored: std::collections::HashSet<eidetic_core::AssetId>,
+}
+
+/// Judge `videos` on their clip's averaged frame scores and `photos` on their
+/// one stored score with the model's photo thresholds (so400m only: base's
+/// single-photo scores did not separate, so its photos are not judged). An
+/// asset with no verdict is upright or unscored. None for a model with no
+/// orientation thresholds.
+async fn orientation_verdicts(
+    repo: &AssetsRepo,
+    model_id: &str,
+    videos: &[eidetic_core::AssetId],
+    photos: &[eidetic_core::AssetId],
+) -> Result<Option<Orientation>> {
+    use eidetic_ml::orientation::{SidewaysScores, calibration, photo_calibration};
+    let Some(cal) = calibration(model_id) else {
+        return Ok(None);
+    };
+    let photo_cal = photo_calibration(model_id);
+    let photos: &[eidetic_core::AssetId] = if photo_cal.is_some() { photos } else { &[] };
+    let clip_scores = repo
+        .fetch_clip_sideways(model_id, videos)
+        .await
+        .context("failed to load sideways scores")?;
+    let photo_scores = repo
+        .fetch_photo_sideways(model_id, photos)
+        .await
+        .context("failed to load photo orientation scores")?;
+    let mut o = Orientation {
+        verdicts: std::collections::HashMap::new(),
+        unscored: std::collections::HashSet::new(),
+    };
+    for &id in videos {
+        match clip_scores.get(&id) {
+            Some(rows) => {
+                let frames: Vec<SidewaysScores> = rows
+                    .iter()
+                    .map(|&row| SidewaysScores::from_row(row))
+                    .collect();
+                if let Some(v) = SidewaysScores::mean(&frames).and_then(|m| m.verdict(&cal)) {
+                    o.verdicts.insert(id, v);
+                }
+            }
+            None => {
+                o.unscored.insert(id);
+            }
+        }
+    }
+    if let Some(pc) = photo_cal {
+        for &id in photos {
+            match photo_scores.get(&id) {
+                Some(&row) => {
+                    if let Some(v) = SidewaysScores::from_row(row).verdict(&pc) {
+                        o.verdicts.insert(id, v);
+                    }
+                }
+                None => {
+                    o.unscored.insert(id);
+                }
+            }
+        }
+    }
+    Ok(Some(o))
 }
 
 /// Fill each slot's [`reel::Geometry`] from its files (ffprobe for videos,
@@ -1965,7 +2004,9 @@ pub(crate) fn choose_swap<'a>(
             .find(|h| ok(h) && sharp(h))
             .or_else(|| hits.iter().find(|h| ok(h)))
     };
-    tier(&|h| fresh(h) && distinct(h))
+    // Sure orientation first: a doubtful shot may render on its side.
+    tier(&|h| fresh(h) && distinct(h) && !signals.is_doubtful(h.id))
+        .or_else(|| tier(&|h| fresh(h) && distinct(h)))
         .or_else(|| tier(&new_moment))
         .or_else(|| tier(&fresh))
         .or_else(|| tier(&positive))
@@ -1988,9 +2029,12 @@ pub(crate) fn choose_voiceover<'a>(
 ) -> Option<&'a SearchResult> {
     let eligible = reel::strong_prefix(hits);
     let not_prev = |h: &SearchResult| Some(h.id) != prev;
+    let distinct = |h: &SearchResult| !signals.repeats_any(reel::MomentRef::of_hit(h), placed);
+    // Sure orientation first: a doubtful shot may render on its side.
     eligible
         .iter()
-        .find(|h| not_prev(h) && !signals.repeats_any(reel::MomentRef::of_hit(h), placed))
+        .find(|h| not_prev(h) && distinct(h) && !signals.is_doubtful(h.id))
+        .or_else(|| eligible.iter().find(|h| not_prev(h) && distinct(h)))
         .or_else(|| eligible.iter().find(|h| not_prev(h)))
         .or_else(|| hits.first())
 }
@@ -2213,7 +2257,7 @@ pub async fn apply_ops(proj: &mut ReelProject, ops: &[EditOp], config: &Config) 
             let mut geometry_for = std::collections::HashMap::new();
             geometry_for.insert(hit.id, hit.storage_path.clone());
             probe_geometry(std::slice::from_mut(&mut slot), &geometry_for).await?;
-            stand_upright(repo, model_id, std::slice::from_mut(&mut slot)).await?;
+            stand_upright(std::slice::from_mut(&mut slot), &signals);
             used.insert(slot.asset);
             eprintln!("slot {}: {} -> {}", i + 1, old.describe(), slot.describe());
             proj.slots[*i] = slot;
@@ -2287,6 +2331,13 @@ pub async fn apply_ops(proj: &mut ReelProject, ops: &[EditOp], config: &Config) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What planning does: load the slots' signals, then stand them upright.
+    async fn upright(repo: &AssetsRepo, model_id: &str, slots: &mut [Slot]) -> Result<()> {
+        let signals = load_signals(repo, model_id, &slot_keys(slots)).await?;
+        stand_upright(slots, &signals);
+        Ok(())
+    }
     use crate::reel::{SlotKind, Transition};
     use eidetic_core::AssetId;
 
@@ -3104,9 +3155,7 @@ mod tests {
         let note = |turn_cw, applied| Some(reel::SidewaysNote { turn_cw, applied });
         for kind in [SlotKind::Photo, SlotKind::PhotoScenic] {
             let mut slots = photos(kind);
-            stand_upright(&repo, SO400M_MODEL, &mut slots)
-                .await
-                .unwrap();
+            upright(&repo, SO400M_MODEL, &mut slots).await.unwrap();
             assert_eq!(
                 (slots[0].rotate, slots[0].sideways),
                 (270, note(270, true)),
@@ -3118,12 +3167,26 @@ mod tests {
                 "{kind:?}"
             );
             let mut slots = photos(kind);
-            stand_upright(&repo, BASE_MODEL, &mut slots).await.unwrap();
+            // base has no photo thresholds: its photos are never judged.
+            upright(&repo, BASE_MODEL, &mut slots).await.unwrap();
             assert!(
                 slots.iter().all(|s| s.rotate == 0 && s.sideways.is_none()),
                 "base: unchecked"
             );
         }
+        // Planning defers the hinted photo, not the one it can turn.
+        let refs: Vec<reel::MomentRef> = ids
+            .iter()
+            .map(|&asset| reel::MomentRef { asset, at: None })
+            .collect();
+        let signals = load_signals(&repo, SO400M_MODEL, &refs).await.unwrap();
+        assert!(
+            !signals.is_doubtful(ids[0]),
+            "a confident turn is not in doubt"
+        );
+        assert!(signals.is_doubtful(ids[1]));
+        let signals = load_signals(&repo, BASE_MODEL, &refs).await.unwrap();
+        assert!(!signals.is_doubtful(ids[1]), "base does not judge photos");
     }
 
     /// Sideways detection at plan time, against a real temporary library:
@@ -3238,13 +3301,13 @@ mod tests {
             ..slot()
         };
 
-        stand_upright(&repo, model_id, &mut slots).await.unwrap();
+        upright(&repo, model_id, &mut slots).await.unwrap();
         for s in [&mut later, &mut between] {
-            stand_upright(&repo, model_id, std::slice::from_mut(s))
+            upright(&repo, model_id, std::slice::from_mut(s))
                 .await
                 .unwrap();
         }
-        stand_upright(&repo, model_id, std::slice::from_mut(&mut photo))
+        upright(&repo, model_id, std::slice::from_mut(&mut photo))
             .await
             .unwrap();
 
@@ -3283,6 +3346,21 @@ mod tests {
             slots[0].describe()
         );
         assert!(slots[1].describe().contains("may lie on its side"));
+        // Choosers defer the hinted clip, not the one stand_upright can turn.
+        let refs: Vec<reel::MomentRef> = ids
+            .iter()
+            .map(|&asset| reel::MomentRef {
+                asset,
+                at: Some(1.0),
+            })
+            .collect();
+        let signals = load_signals(&repo, model_id, &refs).await.unwrap();
+        assert!(
+            !signals.is_doubtful(ids[0]),
+            "a confident turn is not in doubt"
+        );
+        assert!(signals.is_doubtful(ids[1]));
+        assert!(!signals.is_doubtful(ids[2]), "upright");
     }
 
     /// The recipe a project records is provenance: a project planned from a
@@ -3595,6 +3673,33 @@ mod tests {
         let pick = choose_swap(&hits[..1], &used, &others, replaced, &sig, |_| true).unwrap();
         assert_eq!(pick.id, hits[0].id);
         assert!(choose_swap(&[result(0.0)], &used, &[], replaced, &sig, |_| true).is_none());
+    }
+
+    /// Swaps and narration take a shot of doubtful orientation last, like
+    /// the planners: the edit_reel case where a swap handed back the hinted
+    /// sideways selfie the planner had just deferred.
+    #[test]
+    fn swap_and_voiceover_take_doubtful_orientation_last() {
+        let hits = vec![result(0.5), result(0.4)];
+        let mut sig = reel::Signals::default();
+        sig.set_verdict(
+            hits[0].id,
+            eidetic_ml::orientation::Verdict {
+                turn_cw: 270,
+                confident: false,
+            },
+        );
+        let replaced = photo_ref(AssetId::new());
+        let used = std::collections::HashSet::from([replaced.asset]);
+        let pick = choose_swap(&hits, &used, &[], replaced, &sig, |_| true).unwrap();
+        assert_eq!(pick.id, hits[1].id);
+        assert_eq!(
+            choose_voiceover(&hits, None, &[], &sig).unwrap().id,
+            hits[1].id
+        );
+        // Only the doubtful one left: it is still used.
+        let pick = choose_swap(&hits[..1], &used, &[], replaced, &sig, |_| true).unwrap();
+        assert_eq!(pick.id, hits[0].id);
     }
 
     /// A hit from video A at 20s must not overwrite the signals of the

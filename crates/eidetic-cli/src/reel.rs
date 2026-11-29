@@ -334,13 +334,20 @@ pub struct Moment {
     pub motion: Option<f32>,
 }
 
-/// Plan-time quality signals per [`MomentRef`]. Empty = no signals, and
-/// every planner then behaves exactly as it did before signals existed.
+/// Plan-time quality signals per [`MomentRef`], plus each asset's
+/// orientation verdict. Empty = no signals, and every planner then behaves
+/// exactly as it did before signals existed.
 #[derive(Debug)]
 pub struct Signals {
     moments: HashMap<(AssetId, Option<u64>), Moment>,
     /// The model's thresholds; repeats read the near-duplicate ones.
     thresholds: eidetic_ml::Similarity,
+    /// Orientation verdicts per asset (absent = upright or unscored); a
+    /// hint, not confident enough to turn, puts the asset in doubt and
+    /// choosers defer it. Only assets that could be judged but have no
+    /// stored scores are in `unscored`.
+    verdicts: HashMap<AssetId, eidetic_ml::orientation::Verdict>,
+    unscored: std::collections::HashSet<AssetId>,
 }
 
 /// Tests only: production code always says which model it compares.
@@ -357,11 +364,41 @@ impl Signals {
         Signals {
             moments: HashMap::new(),
             thresholds: eidetic_ml::similarity(model_id),
+            verdicts: HashMap::new(),
+            unscored: std::collections::HashSet::new(),
         }
     }
 
     pub fn insert(&mut self, at: MomentRef, moment: Moment) {
         self.moments.insert(at.key(), moment);
+    }
+
+    /// Record `asset`'s orientation verdict.
+    pub fn set_verdict(&mut self, asset: AssetId, v: eidetic_ml::orientation::Verdict) {
+        self.verdicts.insert(asset, v);
+    }
+
+    /// Record that `asset` could be judged but has no stored scores.
+    pub fn set_unscored(&mut self, asset: AssetId) {
+        self.unscored.insert(asset);
+    }
+
+    pub fn verdict(&self, asset: AssetId) -> Option<eidetic_ml::orientation::Verdict> {
+        self.verdicts.get(&asset).copied()
+    }
+
+    pub fn is_unscored(&self, asset: AssetId) -> bool {
+        self.unscored.contains(&asset)
+    }
+
+    /// Flagged as maybe sideways or upside down, not confidently enough to
+    /// turn: it may render on its side, so choosers take it last. Deferred,
+    /// not excluded, and not always sideways: on the trip library under
+    /// so400m, 22 photos are in doubt, about 16 of them sideways and 6
+    /// upright pets or shots from above, which a "dog" reel would then pick
+    /// after surer candidates; under base, 4 clips, 1 of them upright.
+    pub fn is_doubtful(&self, asset: AssetId) -> bool {
+        self.verdict(asset).is_some_and(|v| !v.confident)
     }
 
     pub fn get(&self, at: MomentRef) -> Option<&Moment> {
@@ -771,10 +808,14 @@ fn pick(
     signals: &Signals,
     value: impl Fn(usize) -> f64,
 ) -> Option<usize> {
+    // A repeat of a placed shot comes last, then a shot whose orientation
+    // is in doubt (it may render on its side), then by value.
     (0..pool.len()).filter(|&j| !used[j]).min_by(|&a, &b| {
         let dup = |j: usize| signals.repeats_any(MomentRef::of_hit(&pool[j]), chosen);
+        let doubt = |j: usize| signals.is_doubtful(pool[j].id);
         dup(a)
             .cmp(&dup(b))
+            .then(doubt(a).cmp(&doubt(b)))
             .then(value(b).total_cmp(&value(a)))
             .then(a.cmp(&b))
     })
@@ -2427,7 +2468,44 @@ mod tests {
         spans.iter().map(|s| s.start).collect()
     }
 
-    /// Thin footage merges split bars back, evenly through the drop; enough
+    /// A shot whose orientation is only in doubt is picked after sure ones,
+    /// even when it matches better, but still before a repeat of a placed
+    /// shot.
+    #[test]
+    fn picks_defer_doubtful_orientation_but_not_below_repeats() {
+        let pool = vec![
+            hit(0.5, None, None),
+            hit(0.4, None, None),
+            hit(0.3, None, None),
+        ];
+        let mut signals = Signals::default();
+        assert_eq!(diverse_order(&pool, &signals), vec![0, 1, 2]);
+        signals.set_verdict(
+            pool[0].id,
+            eidetic_ml::orientation::Verdict {
+                turn_cw: 270,
+                confident: false,
+            },
+        );
+        assert_eq!(diverse_order(&pool, &signals), vec![1, 2, 0]);
+
+        // A repeat of shot 1 (same embedding) now sorts after the doubtful
+        // shot: a repeated scene is a sure flaw, a doubtful one a maybe.
+        let same = vec![1.0, 0.0];
+        for (j, v) in [(1, same.clone()), (2, same), (0, vec![0.0, 1.0])] {
+            let r = MomentRef::of_hit(&pool[j]);
+            signals.insert(
+                r,
+                Moment {
+                    frame: None,
+                    embedding: Some(v),
+                    motion: None,
+                },
+            );
+        }
+        assert_eq!(diverse_order(&pool, &signals), vec![1, 0, 2]);
+    }
+
     /// Repeats compare at the model's thresholds: under so400m two photos
     /// need 0.946, a pair with a video frame only 0.91 (it scores frames
     /// lower than base and photos higher); base uses 0.92 for both.
@@ -2469,6 +2547,7 @@ mod tests {
         assert!(!repeats("", 0.915, true));
     }
 
+    /// Thin footage merges split bars back, evenly through the drop; enough
     /// footage changes nothing.
     #[test]
     fn fit_supply_merges_split_bars_only_while_clips_run_short() {
