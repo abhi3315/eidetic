@@ -22,7 +22,7 @@ jobs:
     if: ${{ github.event.sender.type != 'Bot' }}
     runs-on: ubuntu-latest
     steps:
-      - uses: qodo-ai/pr-agent@0bd56c0508504c718cc03d504cd4ceb6725ba3c7  # main as of 2026-05-10
+      - uses: qodo-ai/pr-agent@e673a02076ce09a4726c3d0c3cc85780e59ca52b  # main as of 2026-05-10
         env:
           CONFIG.AI_PROVIDER: litellm
           CONFIG.MODEL: deepseek/deepseek-chat
