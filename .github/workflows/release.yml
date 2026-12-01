@@ -46,7 +46,7 @@ jobs:
             features: "--features cuda"
             heic: true
           - name: macos-aarch64
-            os: macos-14
+            os: macos-15
             target: aarch64-apple-darwin
             features: ""
             heic: true
