@@ -2,6 +2,44 @@
 
 All notable user-facing changes between Eidetic releases.
 
+## v0.9.0 — 2026-12-02
+
+Eyes, taste, and recipes (goals-v0.9 phases 1–3), shaped by cutting reels from a real trip library and fresh iPhone footage. Reels are planned from declarative recipes, look right on phones, and stop putting sideways or upside-down shots on screen.
+
+### Upgrading from v0.8 (read this first)
+
+- **The database migrates on first start** (migrations 009–014: model identity, clustering state, motion, sideways/upside-down scores, photo orientation). Back up `eidetic.db` first if you care about rolling back.
+- **Re-run `eidetic embed` once.** so400m is the new default model (`EIDETIC_MODEL=base` keeps the smaller one), and embeddings are now keyed by a pinned model revision ([ADR-0013](docs/adr/0013-pinned-siglip-revisions.md)), so old rows don't count until each asset is re-embedded. Search, planning and MCP say "run `eidetic embed`" instead of quietly loading a model that matches nothing.
+- **Re-render reels made with v0.8.** They were encoded as 4:4:4 / full-range, which iPhones and Safari won't play. `eidetic reel edit <project>` re-renders one from its project file.
+- **HDR video imported before this release** keeps grey thumbnails and playback copies until it is processed again (#90).
+- MCP `library_stats` no longer reports `needs_embed`; MCP tools refuse projects over an hour, frame sides over 8192 px, or a non-`.mp4` output.
+
+### Added
+
+- **Recipes** (`reel --recipe FILE`, `reel check-recipe`, MCP `validate_recipe` and `create_reel` `recipe`): a JSON file of intent rather than clips. Opening, calm stretches, drops and closing get their own queries and leanings, planned against any library and track with one no-repeat rule across the reel. `"order": "time"` keeps a section in capture order. Eight starter recipes ship in `recipes/`; see [docs/recipes](docs/recipes/README.md) and ADR-0014. Recipes work with `--variations`.
+- **Orientation detection**: zero-shot SigLIP checks for sideways and upside-down content in video moments and (under so400m) photos. Clear cases are turned automatically, doubtful ones are flagged in the cut list and picked last. `reel edit --rotate N DEG` turns one by hand; `embed --backfill-sideways` scores a library embedded before this.
+- **Looks**: one colour grade over the whole reel (`natural`, `vivid`, `warm`, `cool`, `film`, `mono`) via `reel --look`, `reel edit --look` or a recipe's `look`.
+- **`--audio-start auto|SECS`** (default auto): the music starts where its first long drop lands about a third into the reel, instead of spending the reel on the intro.
+- **Planning signals**: per-moment motion scores (`embed --backfill-motion` for older libraries) weigh in high-energy sections; near-duplicates wait until nothing distinct is left; thin libraries get fewer, longer cuts instead of repeats.
+- **Real downbeats** through Beat This! in a `--features downbeats` build ([docs/beat-tracking.md](docs/beat-tracking.md)).
+- **`eidetic mcp --allow-previews`**: an opt-in `preview_sheet` tool that hands a vision model a contact sheet of a reel's slots. Off by default, because those are real frames.
+
+### Changed
+
+- **so400m is the default embedding model** (ADR-0007, second amendment). COCO 1K R@1 68.6 → 70.5, and it separates sideways shots that base can't.
+- Reels are encoded as limited-range yuv420p, so they play on iOS and in Safari.
+- HDR (HLG/PQ) video is tone-mapped to SDR everywhere it is decoded, so iPhone footage is no longer grey.
+- Scene detection runs on the GPU when ffmpeg can use one (a 4K60 clip went from 68 s to 17 s).
+- The candidate pool is big enough that one scene no longer fills half a reel.
+
+### Fixed
+
+- `serve` refuses a non-loopback `--bind` without `--expose`, and loopback binds check the Host header against DNS rebinding.
+- MCP write tools only replace files Eidetic wrote for the same project, never write into the library, and bound every project read; `preview_sheet` only decodes sources inside the library.
+- Must-not-link face constraints hold through transitive bridges, must-link chains and attach.
+- Every ffmpeg/ffprobe run has a deadline (ADR-0011).
+- WebDAV filename collisions no longer hide assets; `stats` reports readiness for the active model; DNG preview reads are bounded; reel edits save atomically.
+
 ## v0.8.0 — 2026-09-01
 
 The agentic edit engine (goals-v0.8 phases 0–2): the reel pipeline becomes an object an AI agent can inspect and mutate turn by turn, and `eidetic mcp` hands it to any MCP client — Claude Code, Codex, Cursor, or a fully local LM Studio/Ollama model. The founding anti-goal is reworded, deliberately: **no cloud required** (connecting a cloud agent is an explicit opt-in; tools never return pixels).
