@@ -5,12 +5,22 @@ use thiserror::Error;
 pub enum Error {
     #[error(
         "Node.js not found, or `node --version` printed no version; the effects engine needs \
-         Node >= 22.19"
+         Node >= {major}.{minor}",
+        major = crate::engine::MIN_NODE.0,
+        minor = crate::engine::MIN_NODE.1
     )]
     NodeMissing,
-    #[error("Node {found} is too old; the effects engine needs Node >= 22.19")]
+    #[error(
+        "Node {found} is too old; the effects engine needs Node >= {major}.{minor}",
+        major = crate::engine::MIN_NODE.0,
+        minor = crate::engine::MIN_NODE.1
+    )]
     NodeTooOld { found: String },
-    #[error("npm not found; it ships with Node.js (needs Node >= 22.19)")]
+    #[error(
+        "npm not found; it ships with Node.js (needs Node >= {major}.{minor})",
+        major = crate::engine::MIN_NODE.0,
+        minor = crate::engine::MIN_NODE.1
+    )]
     NpmMissing,
     #[error(
         "{dir} is group- or world-writable, so another account could change the engine \

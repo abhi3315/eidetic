@@ -85,7 +85,7 @@ fn the_engine_renders_deterministically_and_dies_at_its_deadline() {
         },
         "{status:?}"
     );
-    assert!(status.browser.is_some(), "{status:?}");
+    assert!(matches!(status.browser, Ok(Some(_))), "{status:?}");
 
     // Determinism: two renders, frame-identical.
     let project = scratch.path().join("project");

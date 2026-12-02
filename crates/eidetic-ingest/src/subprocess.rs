@@ -139,6 +139,9 @@ pub fn run_group(
 /// handles SIGINT calls this, from a normal thread or task (never inside a
 /// signal handler). A run that starts after the call is not affected, so a
 /// caller that must stop a sequence of runs calls it until the sequence ends.
+///
+/// Off Unix it does nothing: [`run_group`] starts no group there, so the
+/// child shares the console and gets its Ctrl-C directly.
 pub fn kill_running_groups() {
     #[cfg(unix)]
     {

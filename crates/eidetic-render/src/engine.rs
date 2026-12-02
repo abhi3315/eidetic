@@ -41,13 +41,6 @@ pub fn engine_dir(paths: &Paths) -> PathBuf {
     paths.cache_dir.join("engine")
 }
 
-/// The Node.js and npm versions found.
-#[derive(Debug, Clone)]
-pub struct Toolchain {
-    pub node: String,
-    pub npm: String,
-}
-
 /// A finished [`install`].
 #[derive(Debug, Clone)]
 pub struct Installed {
@@ -69,8 +62,10 @@ pub struct Status {
     /// The package directory the pinned engine lives in, or would.
     pub dir: PathBuf,
     pub engine: EngineState,
-    /// The browser `hyperframes browser path` names, if that file exists.
-    pub browser: Option<PathBuf>,
+    /// The browser `hyperframes browser path` names, if that file exists:
+    /// `Ok(None)` also when the engine is not installed or broken, `Err`
+    /// when the query itself failed.
+    pub browser: std::result::Result<Option<PathBuf>, String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,7 +144,7 @@ pub fn status(engine_dir: &Path) -> Status {
                 engine: EngineState::Broken {
                     error: e.to_string(),
                 },
-                browser: None,
+                browser: Ok(None),
             };
         }
     };
@@ -160,20 +155,20 @@ pub fn status(engine_dir: &Path) -> Status {
             npm,
             dir,
             engine: EngineState::NotInstalled,
-            browser: None,
+            browser: Ok(None),
         };
     }
     let checked = prepare_dirs(&root).and_then(|()| cli_version(&root));
     let (engine, browser) = match checked {
         Ok(version) => (
             EngineState::Installed { version },
-            browser_path(&root).ok().flatten(),
+            browser_path(&root).map_err(|e| e.to_string()),
         ),
         Err(e) => (
             EngineState::Broken {
                 error: e.to_string(),
             },
-            None,
+            Ok(None),
         ),
     };
     Status {
@@ -241,7 +236,7 @@ fn render_args(project_dir: &Path, output: &Path) -> Vec<OsString> {
 
 /// Find Node.js >= [`MIN_NODE`] and npm. Their `--version` runs use the
 /// caller's environment: they are probes, not engine runs.
-pub fn check_toolchain() -> Result<Toolchain> {
+pub fn check_toolchain() -> Result<()> {
     let (node, npm) = probe_toolchain();
     check_versions(node.as_deref(), npm.as_deref())
 }
@@ -270,7 +265,7 @@ fn probe_version(program: &str) -> Option<String> {
 }
 
 /// Node is checked first: without it, npm cannot run either.
-fn check_versions(node: Option<&str>, npm: Option<&str>) -> Result<Toolchain> {
+fn check_versions(node: Option<&str>, npm: Option<&str>) -> Result<()> {
     let node = node.ok_or(Error::NodeMissing)?;
     let (major, minor, _) = parse_node_version(node).ok_or(Error::NodeMissing)?;
     if (major, minor) < MIN_NODE {
@@ -278,11 +273,10 @@ fn check_versions(node: Option<&str>, npm: Option<&str>) -> Result<Toolchain> {
             found: node.trim().trim_start_matches('v').to_string(),
         });
     }
-    let npm = npm.ok_or(Error::NpmMissing)?;
-    Ok(Toolchain {
-        node: node.trim().to_string(),
-        npm: npm.trim().to_string(),
-    })
+    if npm.is_none() {
+        return Err(Error::NpmMissing);
+    }
+    Ok(())
 }
 
 /// `v22.19.0` → `(22, 19, 0)`. A pre-release or build suffix on the patch
@@ -611,7 +605,8 @@ mod tests {
         let err = check_versions(Some("v22.18.0\n"), Some("10.9.0")).unwrap_err();
         assert!(matches!(err, Error::NodeTooOld { .. }), "{err}");
         let msg = err.to_string();
-        assert!(msg.contains("22.18.0") && msg.contains("22.19"), "{msg}");
+        let min = format!(">= {}.{}", MIN_NODE.0, MIN_NODE.1);
+        assert!(msg.contains("22.18.0") && msg.contains(&min), "{msg}");
 
         let err = check_versions(Some("v20.11.1"), None).unwrap_err();
         assert!(matches!(err, Error::NodeTooOld { .. }), "node first: {err}");
@@ -627,10 +622,50 @@ mod tests {
         assert!(err.to_string().contains("npm"), "{err}");
 
         for node in ["v22.19.0", "v23.0.0", "v24.18.0", "v22.19.1-nightly2026"] {
-            let tc = check_versions(Some(node), Some("11.0.0\n")).unwrap();
-            assert_eq!(tc.node, node);
-            assert_eq!(tc.npm, "11.0.0");
+            check_versions(Some(node), Some("11.0.0\n")).unwrap();
         }
+    }
+
+    #[test]
+    fn engine_command_runs_in_the_package_dir_without_overrides() {
+        let root = resolve_root(Path::new("/srv/eidetic/engine")).unwrap();
+        let tmp = root.join("tmp/run-x");
+        let cmd = engine_command("sh", &root, &tmp);
+        assert_eq!(cmd.get_current_dir(), Some(package_dir(&root).as_path()));
+        let envs: Vec<_> = cmd.get_envs().collect();
+        let get = |key: &str| {
+            envs.iter()
+                .find(|(k, _)| *k == std::ffi::OsStr::new(key))
+                .map(|(_, v)| *v)
+        };
+        assert_eq!(get("NODE_OPTIONS"), Some(None), "NODE_OPTIONS removed");
+        assert_eq!(
+            get("HYPERFRAMES_BROWSER_PATH"),
+            Some(None),
+            "override removed"
+        );
+        assert_eq!(get("TMPDIR"), Some(Some(tmp.as_os_str())));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_engine_run_keeps_its_stderr_and_its_temp_dir_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("engine");
+        prepare_dirs(&root).unwrap();
+        std::fs::create_dir_all(package_dir(&root)).unwrap();
+        let args = ["-c", "echo boom >&2; exit 3"].map(OsString::from);
+        let err = run_engine(&root, "sh", &args, &root, Duration::from_secs(10)).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                Error::Subprocess(eidetic_ingest::Error::SubprocessFailed { stderr_tail, .. })
+                    if stderr_tail.contains("boom")
+            ),
+            "{err}"
+        );
+        let left: Vec<_> = std::fs::read_dir(root.join("tmp")).unwrap().collect();
+        assert!(left.is_empty(), "run left {left:?}");
     }
 
     #[test]
@@ -638,7 +673,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let s = status(dir.path());
         assert_eq!(s.engine, EngineState::NotInstalled);
-        assert_eq!(s.browser, None);
+        assert_eq!(s.browser, Ok(None));
         assert_eq!(s.dir, package_dir(dir.path()));
         let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
         assert!(left.is_empty(), "status wrote {left:?}");
@@ -665,6 +700,18 @@ mod tests {
 
         std::fs::write(pkg.join("package-lock.json"), PACKAGE_LOCK).unwrap();
         assert!(is_installed(dir.path()), "the pinned lockfile counts");
+
+        // The CLI entry is empty: node prints no version and writes no
+        // output, and without node nothing spawns. Neither may pass.
+        let s = status(dir.path());
+        assert!(matches!(s.engine, EngineState::Broken { .. }), "{s:?}");
+        let rendered = run_render(
+            dir.path(),
+            dir.path(),
+            &dir.path().join("out.mp4"),
+            Duration::from_secs(30),
+        );
+        assert!(rendered.is_err(), "{rendered:?}");
     }
 
     #[cfg(unix)]

@@ -166,7 +166,7 @@ Video features (thumbnails, frame embeddings, reels) shell out to **ffmpeg/ffpro
 
 ### Effects engine (optional)
 
-Reels with effects (ADR-0015) render through [HyperFrames](https://www.npmjs.com/package/hyperframes), which Eidetic installs only when you ask. Plain cut reels never need it.
+Reels with effects ([ADR-0015](docs/adr/0015-hyperframes-engine-and-effects.md)) render through [HyperFrames](https://www.npmjs.com/package/hyperframes), which Eidetic installs only when you ask. Plain cut reels never need it.
 
 It needs **Node.js >= 22.19** with npm. `eidetic engine install` then puts the pinned `hyperframes@0.10.9` (about 113 MB of npm packages, installed with `npm ci --ignore-scripts` from a lockfile built into Eidetic) and a 283 MB headless Chrome under `<EIDETIC_CACHE_DIR>/engine` (default `~/.cache/eidetic/engine`). It refuses a cache dir below a group- or world-writable directory such as `/tmp`, because HyperFrames will not run from one. Every engine process runs with telemetry, update checks and automatic or optional installs turned off, keeps its cache, config, temp files and npm cache inside that directory, and uses the same ffmpeg as Eidetic.
 

@@ -1659,11 +1659,12 @@ async fn main() -> anyhow::Result<()> {
                     );
                     println!("npm      {}", s.npm.as_deref().unwrap_or("not found"));
                     println!("Engine   {engine_line}");
-                    println!(
-                        "Browser  {}",
-                        s.browser
-                            .map_or("not installed".to_string(), |p| p.display().to_string())
-                    );
+                    let browser_line = match &s.browser {
+                        Ok(Some(path)) => path.display().to_string(),
+                        Ok(None) => "not installed".to_string(),
+                        Err(error) => format!("error: {error}"),
+                    };
+                    println!("Browser  {browser_line}");
                 }
                 EngineAction::Install => {
                     println!(
