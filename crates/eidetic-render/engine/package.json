@@ -1,0 +1,8 @@
+{
+  "name": "eidetic-engine",
+  "private": true,
+  "description": "The HyperFrames version Eidetic renders effects with (ADR-0015). Installed by `eidetic engine install`.",
+  "dependencies": {
+    "hyperframes": "0.10.9"
+  }
+}

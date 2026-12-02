@@ -6,6 +6,7 @@ members = [
     "crates/eidetic-db",
     "crates/eidetic-ingest",
     "crates/eidetic-ml",
+    "crates/eidetic-render",
     "crates/eidetic-server",
 ]
 
@@ -113,6 +114,9 @@ walkdir = "2"
 
 # CSV parsing (for COCO eval)
 csv = "1"
+
+# killpg/kill for process-group deadlines (Unix only).
+libc = "0.2"
 
 # Testing
 tempfile = "3"

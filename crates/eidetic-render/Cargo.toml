@@ -1,0 +1,22 @@
+[package]
+name = "eidetic-render"
+version = "0.9.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Effects rendering for Eidetic: the pinned HyperFrames engine (ADR-0015)."
+
+[dependencies]
+eidetic-core = { path = "../eidetic-core" }
+# default-features = false keeps libheif out of --no-default-features builds.
+eidetic-ingest = { path = "../eidetic-ingest", default-features = false }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+tempfile = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+libc = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

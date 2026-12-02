@@ -1,9 +1,11 @@
 //! Run a media subprocess (ffmpeg, ffprobe) to completion under a deadline.
 //!
 //! A decoder wedged on a corrupt file would otherwise hold its caller (an
-//! ingest worker, an MCP render) forever. On expiry the child, and only that
-//! child, is killed and reaped, and the error names the program, the file the
-//! run was about, the elapsed time and the end of its stderr.
+//! ingest worker, an MCP render) forever. On expiry [`run`] and [`run_with`]
+//! kill and reap the child, and only that child; [`run_group`] is for
+//! programs that start children of their own, and kills those too. The error
+//! names the program, the file the run was about, the elapsed time and the
+//! end of its stderr.
 //!
 //! Synchronous on purpose: callers run it from plain threads and from
 //! blocking sections of async tasks alike.
@@ -11,8 +13,9 @@
 use crate::{Error, Result};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -101,11 +104,72 @@ where
     T: Send + 'static,
     F: FnOnce(ChildStdout) -> io::Result<T> + Send + 'static,
 {
+    run_inner(cmd, subject, deadline, false, read)
+}
+
+/// [`run`] for a program that starts children of its own (a browser, an
+/// encoder), so they die with it.
+///
+/// On Unix the child leads a new process group. On expiry, a failing or
+/// panicking reader, or [`kill_running_groups`], the whole group gets
+/// SIGKILL before the leader is reaped. On Linux, descendants that moved to
+/// another group or session (a browser started `setsid`/detached) are found
+/// through `/proc` and killed as well; on other Unixes only the group is. On
+/// other platforms only the direct child is killed, as [`run`] does.
+///
+/// A leader that exits by itself is reaped without any signal being sent:
+/// whatever it left running is not swept.
+pub fn run_group(
+    cmd: &mut Command,
+    subject: &Path,
+    deadline: Duration,
+) -> Result<Finished<Vec<u8>>> {
+    run_inner(cmd, subject, deadline, cfg!(unix), |mut out| {
+        let mut buf = Vec::new();
+        out.read_to_end(&mut buf)?;
+        Ok(buf)
+    })
+}
+
+/// Kill every process group [`run_group`] is running now, with all their
+/// descendants (see [`run_group`] for what each platform covers). Each run
+/// then returns [`Error::SubprocessFailed`] from its own thread.
+///
+/// A group leader does not get the terminal's Ctrl-C, so a binary that
+/// handles SIGINT calls this, from a normal thread or task (never inside a
+/// signal handler). A run that starts after the call is not affected, so a
+/// caller that must stop a sequence of runs calls it until the sequence ends.
+pub fn kill_running_groups() {
+    #[cfg(unix)]
+    {
+        let running = running_groups();
+        for &leader in running.iter() {
+            kill_tree(leader);
+        }
+    }
+}
+
+fn run_inner<T, F>(
+    cmd: &mut Command,
+    subject: &Path,
+    deadline: Duration,
+    group: bool,
+    read: F,
+) -> Result<Finished<T>>
+where
+    T: Send + 'static,
+    F: FnOnce(ChildStdout) -> io::Result<T> + Send + 'static,
+{
     let program = program_name(cmd);
     let io_err = |source: io::Error| Error::Io {
         path: subject.to_path_buf(),
         source,
     };
+    #[cfg(unix)]
+    if group {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let start = Instant::now();
     let mut child = cmd
         .stdin(Stdio::null())
@@ -117,7 +181,10 @@ where
             source,
         })?;
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-    let mut child = Reaped(child);
+    if group {
+        running_groups().push(child.id());
+    }
+    let mut child = Reaped { child, group };
     let (Some(stdout), Some(stderr)) = (stdout, stderr) else {
         return Err(io_err(io::Error::other(
             "child output pipes were not captured",
@@ -168,7 +235,7 @@ where
     // Stdout at EOF normally means the child is exiting; poll briefly.
     let mut nap = Duration::from_millis(1);
     let status = loop {
-        if let Some(status) = child.0.try_wait().map_err(io_err)? {
+        if let Some(status) = child.try_wait().map_err(io_err)? {
             break status;
         }
         let left = remaining();
@@ -267,12 +334,185 @@ fn program_name(cmd: &Command) -> String {
 /// Kills and reaps the child on drop, so every early return (deadline, a
 /// failing reader, a panic) leaves no process behind. Once the child has
 /// been reaped, `kill` is a no-op that sends no signal.
-struct Reaped(Child);
+struct Reaped {
+    child: Child,
+    /// The child leads a process group registered in [`RUNNING_GROUPS`] and
+    /// has not been reaped: dropping it kills the whole tree first. Cleared
+    /// the moment the child is reaped, so no group is signalled after its
+    /// leader's pid is free for reuse.
+    group: bool,
+}
+
+impl Reaped {
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        if !self.group {
+            return self.child.try_wait();
+        }
+        // Reap and deregister under the lock, so a concurrent
+        // kill_running_groups never signals a reaped leader's group.
+        let mut running = running_groups();
+        let status = self.child.try_wait()?;
+        if status.is_some() {
+            let pid = self.child.id();
+            running.retain(|&p| p != pid);
+            self.group = false;
+        }
+        Ok(status)
+    }
+}
 
 impl Drop for Reaped {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if self.group {
+            let mut running = running_groups();
+            let pid = self.child.id();
+            #[cfg(unix)]
+            kill_tree(pid);
+            running.retain(|&p| p != pid);
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Leader pids of the [`run_group`] runs in progress. Only group runs take
+/// the lock; plain runs never touch it.
+static RUNNING_GROUPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// The registry, even after a panic elsewhere poisoned it: it holds plain
+/// pids, and `Drop` must reach it while unwinding.
+fn running_groups() -> MutexGuard<'static, Vec<u32>> {
+    RUNNING_GROUPS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// SIGKILL the process group `leader` leads and, on Linux, every descendant
+/// that left it. The caller holds the registry lock and has not reaped the
+/// leader, so the group id still names this group.
+#[cfg(unix)]
+fn kill_tree(leader: u32) {
+    let Ok(pgid) = libc::pid_t::try_from(leader) else {
+        return;
+    };
+    // Freeze the group first, so nothing in it forks while the sweep reads
+    // its children. SAFETY: no pointers; ESRCH (group gone) is ignored.
+    unsafe { libc::killpg(pgid, libc::SIGSTOP) };
+    #[cfg(target_os = "linux")]
+    let swept = sweep::freeze_descendants(pgid);
+    // SIGKILL ends stopped processes too, so no SIGCONT is needed.
+    // SAFETY: no pointers; ESRCH is ignored.
+    unsafe { libc::killpg(pgid, libc::SIGKILL) };
+    #[cfg(target_os = "linux")]
+    for pid in swept {
+        // SAFETY: no pointers; ESRCH (already gone) is ignored.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+}
+
+/// Finds a frozen group's descendants outside it through `/proc`.
+#[cfg(target_os = "linux")]
+mod sweep {
+    use std::collections::HashSet;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    /// Rounds of "stop the children of stopped processes" before giving up.
+    const MAX_PASSES: usize = 32;
+    /// How long one round waits for its SIGSTOPs to land.
+    const STOP_WAIT: Duration = Duration::from_millis(50);
+
+    struct Stat {
+        pid: libc::pid_t,
+        ppid: libc::pid_t,
+        pgrp: libc::pid_t,
+        state: u8,
+    }
+
+    /// `/proc/<pid>/stat`: the fields after the command name, which is in
+    /// parentheses and may itself contain spaces and parentheses.
+    fn stat(pid: libc::pid_t) -> Option<Stat> {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rest = &text[text.rfind(')')? + 1..];
+        let mut fields = rest.split_ascii_whitespace();
+        let state = *fields.next()?.as_bytes().first()?;
+        let ppid = fields.next()?.parse().ok()?;
+        let pgrp = fields.next()?.parse().ok()?;
+        Some(Stat {
+            pid,
+            ppid,
+            pgrp,
+            state,
+        })
+    }
+
+    fn processes() -> Vec<Stat> {
+        let Ok(dir) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        dir.filter_map(|e| e.ok()?.file_name().to_str()?.parse().ok())
+            .filter_map(stat)
+            .collect()
+    }
+
+    /// SIGSTOP every descendant of the (already SIGSTOPped) group `pgid`
+    /// that is not in it, and return their pids for the SIGKILL.
+    ///
+    /// Only children of processes seen in the stopped state are signalled:
+    /// a stopped parent cannot fork, and cannot reap the child, so the walk
+    /// converges and the pid normally still names that child (an
+    /// auto-reaping parent is the exception). A child that never reaches
+    /// the stopped state (a zombie, uninterruptible sleep) is still killed
+    /// but not walked.
+    pub(super) fn freeze_descendants(pgid: libc::pid_t) -> Vec<libc::pid_t> {
+        let members: Vec<_> = processes()
+            .into_iter()
+            .filter(|p| p.pgrp == pgid)
+            .map(|p| p.pid)
+            .collect();
+        let mut known: HashSet<_> = members.iter().copied().collect();
+        let mut parents: HashSet<_> = wait_stopped(&members).into_iter().collect();
+        let mut swept = Vec::new();
+        for _ in 0..MAX_PASSES {
+            let fresh: Vec<_> = processes()
+                .into_iter()
+                .filter(|p| parents.contains(&p.ppid) && !known.contains(&p.pid))
+                .map(|p| p.pid)
+                .collect();
+            if fresh.is_empty() {
+                break;
+            }
+            for &pid in &fresh {
+                // SAFETY: no pointers; ESRCH (already gone) is ignored.
+                unsafe { libc::kill(pid, libc::SIGSTOP) };
+            }
+            known.extend(&fresh);
+            parents.extend(wait_stopped(&fresh));
+            swept.extend(fresh);
+        }
+        swept
+    }
+
+    /// The pids among `pids` that reach the stopped state within
+    /// [`STOP_WAIT`]. Exited ones drop out at once.
+    fn wait_stopped(pids: &[libc::pid_t]) -> Vec<libc::pid_t> {
+        let start = Instant::now();
+        let mut pending = pids.to_vec();
+        let mut stopped = Vec::new();
+        loop {
+            pending.retain(|&pid| match stat(pid).map(|s| s.state) {
+                Some(b'T' | b't') => {
+                    stopped.push(pid);
+                    false
+                }
+                Some(b'Z' | b'X') | None => false,
+                Some(_) => true,
+            });
+            if pending.is_empty() || start.elapsed() >= STOP_WAIT {
+                return stopped;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
@@ -307,5 +547,162 @@ mod tests {
         assert!(tail.starts_with('…'), "{tail}");
         assert!(!tail.contains('\u{FFFD}'), "cut mid-character");
         assert!(tail.len() <= STDERR_TAIL_BYTES + '…'.len_utf8());
+    }
+}
+
+/// Group runs against stub shell scripts that leave processes behind. Run as
+/// `sh <script> <dir>` so nothing executes a just-written file.
+#[cfg(all(test, unix))]
+mod group_tests {
+    use super::*;
+
+    const DEADLINE: Duration = Duration::from_secs(2);
+
+    /// `kill_running_groups` kills every registered group in this binary, so
+    /// the group tests take turns.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn serial() -> MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn stub(dir: &Path, script: &str) -> Command {
+        let path = dir.join("stub.sh");
+        std::fs::write(&path, script).unwrap();
+        let mut cmd = Command::new("sh");
+        cmd.arg(&path).arg(dir);
+        cmd
+    }
+
+    /// The pid the stub wrote to `name`, waiting briefly for it.
+    fn read_pid(dir: &Path, name: &str) -> libc::pid_t {
+        let path = dir.join(name);
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            if let Ok(s) = std::fs::read_to_string(&path)
+                && let Ok(pid) = s.trim().parse()
+            {
+                return pid;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("stub never wrote {name}");
+    }
+
+    /// Exists and is not a zombie (an orphan's reaping by init is
+    /// asynchronous, and a zombie runs nothing).
+    fn running(pid: libc::pid_t) -> bool {
+        // SAFETY: signal 0 only checks for existence; no pointers.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return false;
+        }
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => !stat
+                .rsplit_once(')')
+                .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+            // No /proc (macOS): kill(pid, 0) is all there is.
+            Err(_) => !Path::new("/proc/self").exists(),
+        }
+    }
+
+    /// Wait up to 5 s for every pid to stop running; SIGKILL any survivor so
+    /// nothing leaks, and name them.
+    fn assert_gone(pids: &[libc::pid_t]) {
+        let start = Instant::now();
+        while pids.iter().any(|&p| running(p)) && start.elapsed() < Duration::from_secs(5) {
+            thread::sleep(Duration::from_millis(20));
+        }
+        let survivors: Vec<_> = pids.iter().copied().filter(|&p| running(p)).collect();
+        for &pid in &survivors {
+            // SAFETY: no pointers.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        assert!(survivors.is_empty(), "still running: {survivors:?}");
+    }
+
+    #[test]
+    fn a_group_run_kills_grandchildren_at_the_deadline() {
+        let _turn = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = stub(
+            dir.path(),
+            "sleep 600 </dev/null >/dev/null 2>&1 & echo $! > \"$1/grandchild.pid\"\n\
+             exec sleep 600\n",
+        );
+        let start = Instant::now();
+        let err = run_group(&mut cmd, &dir.path().join("out.mp4"), DEADLINE).unwrap_err();
+        let grandchild = read_pid(dir.path(), "grandchild.pid");
+        assert!(
+            matches!(err, Error::SubprocessTimeout { .. }),
+            "expected a timeout, got {err}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(8));
+        assert_gone(&[grandchild]);
+        assert!(running_groups().is_empty(), "the run deregistered itself");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_group_run_kills_descendants_that_left_the_group() {
+        let has_setsid = Command::new("setsid")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !has_setsid {
+            eprintln!("skipping: no setsid(1) to start a process in its own session");
+            return;
+        }
+        let _turn = serial();
+        let dir = tempfile::tempdir().unwrap();
+        // The escaped process starts a child of its own, so the sweep has to
+        // walk a second level outside the group.
+        let mut cmd = stub(
+            dir.path(),
+            "setsid sh -c 'sleep 600 & echo $! > \"$1/escaped-child.pid\"; \
+             echo $$ > \"$1/escaped.pid\"; exec sleep 600' _ \"$1\" \
+             </dev/null >/dev/null 2>&1 &\n\
+             exec sleep 600\n",
+        );
+        let err = run_group(&mut cmd, &dir.path().join("out.mp4"), DEADLINE).unwrap_err();
+        let escaped = read_pid(dir.path(), "escaped.pid");
+        let escaped_child = read_pid(dir.path(), "escaped-child.pid");
+        assert!(
+            matches!(err, Error::SubprocessTimeout { .. }),
+            "expected a timeout, got {err}"
+        );
+        assert_gone(&[escaped, escaped_child]);
+    }
+
+    #[test]
+    fn kill_running_groups_stops_a_run_before_its_deadline() {
+        let _turn = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = stub(
+            dir.path(),
+            "sleep 600 </dev/null >/dev/null 2>&1 & echo $! > \"$1/grandchild.pid\"\n\
+             exec sleep 600\n",
+        );
+        let subject = dir.path().join("out.mp4");
+        let start = Instant::now();
+        let run = thread::spawn(move || run_group(&mut cmd, &subject, Duration::from_secs(60)));
+        let grandchild = read_pid(dir.path(), "grandchild.pid");
+        // The run registers right after spawn; the pid file comes later.
+        assert_eq!(running_groups().len(), 1, "the run registered its group");
+        kill_running_groups();
+
+        let err = run.join().unwrap().unwrap_err();
+        assert!(
+            matches!(err, Error::SubprocessFailed { .. }),
+            "expected a killed run, got {err}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_gone(&[grandchild]);
+        assert!(running_groups().is_empty(), "the run deregistered itself");
     }
 }

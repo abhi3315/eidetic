@@ -34,6 +34,7 @@ eidetic-ingest = { path = "../eidetic-ingest", default-features = false }
 eidetic-db = { path = "../eidetic-db" }
 eidetic-ml = { path = "../eidetic-ml", default-features = false }
 eidetic-server = { path = "../eidetic-server", default-features = false }
+eidetic-render = { path = "../eidetic-render" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 rmcp = { workspace = true }
