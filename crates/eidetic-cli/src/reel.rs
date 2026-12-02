@@ -4273,11 +4273,19 @@ mod tests {
             (
                 info.primaries.as_str(),
                 info.transfer.as_str(),
-                info.space.as_str(),
-                info.range.as_str()
+                info.space.as_str()
             ),
-            ("bt709", "bt709", "bt709", "tv"),
+            ("bt709", "bt709", "bt709"),
             "{what}"
+        );
+        // ProRes is limited range by definition. ffmpeg 8 writes and reads
+        // it back as `tv`; the older ffmpeg on CI's Ubuntu writes a
+        // QuickTime colour atom with no range field, so ffprobe reports
+        // none. A full-range tag would be wrong either way.
+        assert!(
+            matches!(info.range.as_str(), "tv" | ""),
+            "{what}: range {:?}",
+            info.range
         );
     }
 
