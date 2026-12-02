@@ -1516,8 +1516,13 @@ pub fn preview_path(output: &Path) -> PathBuf {
 }
 
 /// Render a project's cut list to `target` (see
-/// [`ReelProject::render_target`]), tagged with the project's id.
-pub async fn render_project(proj: &ReelProject, target: &RenderTarget) -> Result<()> {
+/// [`ReelProject::render_target`]), tagged with the project's id, working
+/// in `cache_dir` (see [`reel::render`]).
+pub async fn render_project(
+    proj: &ReelProject,
+    target: &RenderTarget,
+    cache_dir: &Path,
+) -> Result<()> {
     let (w, h) = (target.width, target.height);
     let fit = reel::Fit::parse(&proj.frame, proj.height > proj.width)?;
     if let Some(track) = &proj.audio {
@@ -1558,6 +1563,7 @@ pub async fn render_project(proj: &ReelProject, target: &RenderTarget) -> Result
     let (audio, audio_start, look) = (proj.audio.clone(), proj.audio_start, proj.look);
     let tag = proj.id.map(ProjectId::render_tag);
     let check = target.before_publish.clone();
+    let cache_dir = cache_dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
         let publish = reel::Publish {
             tag: tag.as_deref(),
@@ -1567,7 +1573,9 @@ pub async fn render_project(proj: &ReelProject, target: &RenderTarget) -> Result
             track,
             start: audio_start,
         });
-        reel::render(&slots, &output, w, h, fit, look, music, &publish)
+        reel::render(
+            &slots, &output, w, h, fit, look, music, &publish, &cache_dir,
+        )
     })
     .await
     .context("render thread panicked")?
@@ -2794,6 +2802,7 @@ mod tests {
             paths: eidetic_core::config::Paths {
                 library_dir: dir.join("library"),
                 models_cache: dir.join("models"),
+                cache_dir: dir.join("cache"),
             },
             database_path: dir.join("eidetic.db"),
         }

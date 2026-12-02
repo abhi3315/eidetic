@@ -1592,7 +1592,7 @@ async fn main() -> anyhow::Result<()> {
                 }
                 let target = proj.render_target(preview);
                 println!("Rendering {}x{} @ 30fps…", target.width, target.height);
-                project::render_project(proj, &target).await?;
+                project::render_project(proj, &target, &config.paths.cache_dir).await?;
                 println!("Wrote {}", target.path.display());
 
                 // Every render persists its cut list (goals-v0.8.md phase
@@ -2392,7 +2392,7 @@ async fn reel_edit(
     }
 
     println!("Rendering {}x{} @ 30fps…", proj.width, proj.height);
-    project::render_project(&proj, &proj.render_target(false)).await?;
+    project::render_project(&proj, &proj.render_target(false), &config.paths.cache_dir).await?;
     println!("Wrote {}", proj.output.display());
     Ok(())
 }

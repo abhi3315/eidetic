@@ -14,6 +14,7 @@ fn temp_db() -> (tempfile::TempDir, Config) {
         paths: eidetic_core::Paths {
             library_dir: dir.path().join("library"),
             models_cache: dir.path().join("models"),
+            cache_dir: dir.path().join("cache"),
         },
     };
     (dir, config)

@@ -581,7 +581,7 @@ impl EideticMcp {
                 };
                 blocking(check.clone()).await?;
                 target.before_publish = Some(std::sync::Arc::new(check));
-                project::render_project(&proj, &target).await?;
+                project::render_project(&proj, &target, &self.config.paths.cache_dir).await?;
                 Ok(json!({
                     "output": target.path,
                     "size": format!("{}x{}", target.width, target.height),

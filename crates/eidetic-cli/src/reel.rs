@@ -1010,6 +1010,9 @@ pub struct Publish<'a> {
 /// have succeeded: the final encode lands in a staging directory beside it
 /// and is renamed into place, so a failed render leaves any previous file
 /// at `output` intact and, on ordinary errors, no partial file behind.
+///
+/// The segments and other intermediates live in a `reel-*` directory under
+/// `<cache_dir>/render/`, removed when the render ends either way.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     slots: &[Slot],
@@ -1020,6 +1023,7 @@ pub fn render(
     look: Look,
     audio: Option<Music<'_>>,
     publish: &Publish<'_>,
+    cache_dir: &Path,
 ) -> Result<()> {
     let Some(ffmpeg) = eidetic_ingest::video::ffmpeg() else {
         bail!("ffmpeg not found; install it (or set EIDETIC_FFMPEG_PATH) to render reels");
@@ -1028,7 +1032,14 @@ pub fn render(
         bail!("nothing matched confidently enough to cut a reel");
     }
 
-    let workdir = tempfile::tempdir().context("create reel work dir")?;
+    // Off /tmp: intermediates can run to gigabytes, more than a tmpfs holds.
+    let render_root = cache_dir.join("render");
+    std::fs::create_dir_all(&render_root)
+        .with_context(|| format!("create {}", render_root.display()))?;
+    let workdir = tempfile::Builder::new()
+        .prefix("reel-")
+        .tempdir_in(&render_root)
+        .with_context(|| format!("create a reel work dir in {}", render_root.display()))?;
     // Beside `output` so the publishing rename stays on one filesystem;
     // same file name so ffmpeg picks the same muxer. Removed on drop, i.e.
     // on every early return below.
@@ -1042,90 +1053,18 @@ pub fn render(
     let staged = staging.path().join(file_name);
     let mut seg_paths = Vec::with_capacity(slots.len());
 
-    for (i, slot) in slots.iter().enumerate() {
-        // Once per video slot: its length bounds the fade, its transfer
-        // decides the tone map.
-        let probe = match slot.kind {
-            SlotKind::Video => eidetic_ingest::video::probe(&slot.source).ok().flatten(),
-            SlotKind::Photo | SlotKind::PhotoScenic => None,
-        };
-        // An overlap transition into the NEXT slot needs this slot to run
-        // `fade` secs past its out-point — the media the joint consumes.
-        // Clamped to what exists there; near-zero falls back to a hard cut.
-        let fade = match slots.get(i + 1).map(|n| n.transition_in.secs()) {
-            Some(secs) if secs > 0.0 => extendable_secs(slot, secs, probe.as_ref()),
-            _ => 0.0,
-        };
-        let seg_path = workdir.path().join(format!("seg_{i:03}.mp4"));
-        let rendered = slot.duration + fade;
-        let mut vf = match slot.kind {
-            SlotKind::Photo => format!(
-                "{}{}",
-                rotation_prefix(slot.rotate),
-                ken_burns_filter(width, height, rendered)
-            ),
-            SlotKind::Video | SlotKind::PhotoScenic => still_filter(slot, width, height, fit),
-        };
-        // After the framing, so the tone map runs at output size: on 4K60
-        // iPhone footage, at full size it took a segment 2.5x as long, after
-        // the scale 7% longer. Left as decoded, an HDR segment came out grey,
-        // and tagged HLG, which the lossless join then gave the whole reel
-        // when it opened it.
-        if let Some(sdr) = probe.as_ref().and_then(eidetic_ingest::video::hdr_to_sdr) {
-            vf.push(',');
-            vf.push_str(sdr);
-        }
-        // The grade works on the framed picture; RGB-only filters (curves,
-        // colorbalance) are converted back to 4:2:0 just below.
-        if let Some(grade) = look.filter() {
-            vf.push(',');
-            vf.push_str(grade);
-        }
-        // Real phone footage carries non-square sample aspect ratios; the
-        // concat/xfade filters refuse inputs whose SARs differ, so every
-        // segment is squared here (found dogfooding on real trip media —
-        // synthetic test sources are always 1:1 already).
-        // Limited-range 4:2:0 out of every segment (see DELIVERY_PIX_FMT):
-        // JPEG sources decode full-range, and the range must be converted,
-        // not just retagged.
-        vf.push_str(",scale=out_range=tv,format=yuv420p,setsar=1");
-        // Dip-to-black as an ENDING is the one place it always earns its
-        // keep: with music, the video tail fades with the audio's fade.
-        // The fade shrinks with a short final slot (drop sections end on
-        // 2-beat cuts) rather than being skipped — an abrupt final frame
-        // reads as a glitch either way.
-        if i + 1 == slots.len() && audio.is_some() {
-            let d = (slot.duration / 2.0).min(0.5);
-            vf.push_str(&format!(
-                ",fade=t=out:st={:.3}:d={d:.3}",
-                (slot.duration - d).max(0.0)
-            ));
-        }
-        let mut cmd = Command::new(ffmpeg);
-        cmd.args(["-y", "-v", "error"]);
-        match slot.kind {
-            SlotKind::Video => {
-                cmd.args(["-ss", &format!("{:.3}", slot.start)]);
-            }
-            SlotKind::Photo | SlotKind::PhotoScenic => {
-                cmd.args(["-loop", "1"]);
-            }
-        }
-        cmd.arg("-i")
-            .arg(&slot.source)
-            .args(["-t", &format!("{rendered:.3}")])
-            .args(["-vf", &vf])
-            .args(["-an", "-c:v", "libx264", "-preset", "veryfast"])
-            .args(DELIVERY_PIX_FMT)
-            .arg(&seg_path);
-        let done = subprocess::run(
-            &mut cmd,
-            &slot.source,
-            SEGMENT_BUDGET.deadline(Some(rendered)),
-        )
-        .with_context(|| format!("ffmpeg failed on segment {}: {}", i + 1, slot.describe()))?;
-        note_stderr("segment", &done.stderr);
-        seg_paths.push((seg_path, fade));
+    for i in 0..slots.len() {
+        seg_paths.push(prepare_segment(
+            ffmpeg,
+            slots,
+            i,
+            (width, height),
+            fit,
+            look,
+            audio.is_some(),
+            SegmentCodec::H264,
+            workdir.path(),
+        )?);
     }
 
     let total = total_secs(slots);
@@ -1187,6 +1126,175 @@ pub fn render(
     std::fs::rename(&staged, output)
         .with_context(|| format!("failed to publish the render to {}", output.display()))?;
     Ok(())
+}
+
+/// The encoding of a prepared segment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SegmentCodec {
+    /// libx264 veryfast, limited-range 4:2:0: what the ffmpeg engine joins.
+    H264,
+    /// 10-bit ProRes 422 HQ, BT.709 limited range, for an engine that
+    /// composes the segments itself.
+    #[cfg_attr(not(test), allow(dead_code))] // no render engine composes ProRes yet
+    ProRes,
+}
+
+/// Encode slot `i` of `slots` at `size` into `dir`: framed, tone-mapped
+/// when HDR, graded, and faded out at the end of a reel with `music`.
+///
+/// Returns the segment's path and the overlap it runs past the slot's
+/// out-point, the media a transition into the next slot consumes.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_segment(
+    ffmpeg: &Path,
+    slots: &[Slot],
+    i: usize,
+    size: (u32, u32),
+    fit: Fit,
+    look: Look,
+    music: bool,
+    codec: SegmentCodec,
+    dir: &Path,
+) -> Result<(PathBuf, f64)> {
+    let slot = &slots[i];
+    // Once per video slot: its length bounds the overlap, its transfer
+    // decides the tone map.
+    let probe = match slot.kind {
+        SlotKind::Video => eidetic_ingest::video::probe(&slot.source).ok().flatten(),
+        SlotKind::Photo | SlotKind::PhotoScenic => None,
+    };
+    let (mut cmd, seg_path, overlap) = segment_command(
+        ffmpeg,
+        slots,
+        i,
+        probe.as_ref(),
+        size,
+        fit,
+        look,
+        music,
+        codec,
+        dir,
+    );
+    let done = subprocess::run(
+        &mut cmd,
+        &slot.source,
+        SEGMENT_BUDGET.deadline(Some(slot.duration + overlap)),
+    )
+    .with_context(|| format!("ffmpeg failed on segment {}: {}", i + 1, slot.describe()))?;
+    note_stderr("segment", &done.stderr);
+    Ok((seg_path, overlap))
+}
+
+/// The ffmpeg run [`prepare_segment`] makes for slot `i`, given the slot's
+/// `probe` (videos only), with the segment path and its overlap.
+#[allow(clippy::too_many_arguments)]
+fn segment_command(
+    ffmpeg: &Path,
+    slots: &[Slot],
+    i: usize,
+    probe: Option<&eidetic_ingest::video::VideoProbe>,
+    (width, height): (u32, u32),
+    fit: Fit,
+    look: Look,
+    music: bool,
+    codec: SegmentCodec,
+    dir: &Path,
+) -> (Command, PathBuf, f64) {
+    let slot = &slots[i];
+    // An overlap transition into the NEXT slot needs this slot to run
+    // `fade` secs past its out-point — the media the joint consumes.
+    // Clamped to what exists there; near-zero falls back to a hard cut.
+    let fade = match slots.get(i + 1).map(|n| n.transition_in.secs()) {
+        Some(secs) if secs > 0.0 => extendable_secs(slot, secs, probe),
+        _ => 0.0,
+    };
+    let rendered = slot.duration + fade;
+    let mut vf = match slot.kind {
+        SlotKind::Photo => format!(
+            "{}{}",
+            rotation_prefix(slot.rotate),
+            ken_burns_filter(width, height, rendered)
+        ),
+        SlotKind::Video | SlotKind::PhotoScenic => still_filter(slot, width, height, fit),
+    };
+    // After the framing, so the tone map runs at output size: on 4K60
+    // iPhone footage, at full size it took a segment 2.5x as long, after
+    // the scale 7% longer. Left as decoded, an HDR segment came out grey,
+    // and tagged HLG, which the lossless join then gave the whole reel
+    // when it opened it.
+    if let Some(sdr) = probe.and_then(eidetic_ingest::video::hdr_to_sdr) {
+        vf.push(',');
+        vf.push_str(sdr);
+    }
+    // The grade works on the framed picture; RGB-only filters (curves,
+    // colorbalance) are converted back to 4:2:0 (or ProRes's 4:2:2) just
+    // below.
+    if let Some(grade) = look.filter() {
+        vf.push(',');
+        vf.push_str(grade);
+    }
+    // Real phone footage carries non-square sample aspect ratios; the
+    // concat/xfade filters refuse inputs whose SARs differ, so every
+    // segment is squared here (found dogfooding on real trip media —
+    // synthetic test sources are always 1:1 already).
+    // Limited range out of every segment (see DELIVERY_PIX_FMT): JPEG
+    // sources decode full-range, and the range must be converted, not
+    // just retagged.
+    vf.push_str(match codec {
+        SegmentCodec::H264 => ",scale=out_range=tv,format=yuv420p,setsar=1",
+        SegmentCodec::ProRes => ",scale=out_range=tv,format=yuv422p10le,setsar=1",
+    });
+    // Dip-to-black as an ENDING is the one place it always earns its
+    // keep: with music, the video tail fades with the audio's fade.
+    // The fade shrinks with a short final slot (drop sections end on
+    // 2-beat cuts) rather than being skipped — an abrupt final frame
+    // reads as a glitch either way.
+    if i + 1 == slots.len() && music {
+        let d = (slot.duration / 2.0).min(0.5);
+        vf.push_str(&format!(
+            ",fade=t=out:st={:.3}:d={d:.3}",
+            (slot.duration - d).max(0.0)
+        ));
+    }
+    // prores_ks writes the frame's own colour properties, not the
+    // -color_* flags, so the frames are retagged BT.709 last: without it
+    // an HLG source came out tagged HLG/BT.2020. This only tags: the tone
+    // map converts HDR sources to BT.709, SDR ones keep their matrix.
+    if codec == SegmentCodec::ProRes {
+        vf.push_str(",setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv");
+    }
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-y", "-v", "error"]);
+    match slot.kind {
+        SlotKind::Video => {
+            cmd.args(["-ss", &format!("{:.3}", slot.start)]);
+        }
+        SlotKind::Photo | SlotKind::PhotoScenic => {
+            cmd.args(["-loop", "1"]);
+        }
+    }
+    cmd.arg("-i")
+        .arg(&slot.source)
+        .args(["-t", &format!("{rendered:.3}")])
+        .args(["-vf", &vf])
+        .arg("-an");
+    // The mp4 muxer takes no ProRes; QuickTime is its native container.
+    let seg_path = match codec {
+        SegmentCodec::H264 => {
+            cmd.args(["-c:v", "libx264", "-preset", "veryfast"])
+                .args(DELIVERY_PIX_FMT);
+            dir.join(format!("seg_{i:03}.mp4"))
+        }
+        SegmentCodec::ProRes => {
+            cmd.args(["-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0"])
+                .args(["-pix_fmt", "yuv422p10le"])
+                .args(["-color_primaries", "bt709", "-color_trc", "bt709"])
+                .args(["-colorspace", "bt709", "-color_range", "tv"]);
+            dir.join(format!("seg_{i:03}.mov"))
+        }
+    };
+    cmd.arg(&seg_path);
+    (cmd, seg_path, fade)
 }
 
 /// The music under a render: the track, and where in it the reel starts.
@@ -3668,6 +3776,7 @@ mod tests {
             return;
         };
         let out_dir = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
         let output = out_dir.path().join("reel.mp4");
         std::fs::write(&output, b"previous reel").unwrap();
 
@@ -3687,6 +3796,7 @@ mod tests {
             Look::Natural,
             None,
             &untagged,
+            cache.path(),
         )
         .unwrap_err();
         assert!(err.to_string().contains("segment 2"), "{err:#}");
@@ -3724,6 +3834,7 @@ mod tests {
                 start: 0.0,
             }),
             &untagged,
+            cache.path(),
         )
         .unwrap_err();
         assert!(err.to_string().contains("audio mux"), "{err:#}");
@@ -3746,6 +3857,7 @@ mod tests {
             Look::Natural,
             None,
             &vetoed,
+            cache.path(),
         )
         .unwrap_err();
         assert!(err.to_string().contains("not yours"), "{err:#}");
@@ -3762,6 +3874,7 @@ mod tests {
             Look::Natural,
             None,
             &untagged,
+            cache.path(),
         )
         .unwrap();
         let probe = eidetic_ingest::video::probe(&output)
@@ -3806,6 +3919,7 @@ mod tests {
         let mut fade = cut.clone();
         fade[1].transition_in = Transition::Crossfade { secs: 0.2 };
         let out = media.path().join("reel.mp4");
+        let cache = tempfile::tempdir().unwrap();
         // Concat copy, the transition chain, and the audio mux over each.
         for (slots, audio) in [
             (&cut, None),
@@ -3826,9 +3940,503 @@ mod tests {
                     start: 0.0,
                 }),
                 &tagged,
+                cache.path(),
             )
             .unwrap();
             assert_eq!(comment(&out), "eidetic-project:test", "audio {audio:?}");
         }
+    }
+
+    // -- segment preparation ------------------------------------------------
+
+    /// Three slots: a video crossfading into a photo, then a last photo.
+    fn three_slot_cut(clip: &Path, photo: &Path) -> Vec<Slot> {
+        vec![
+            Slot {
+                source: clip.to_path_buf(),
+                duration: 1.5,
+                focus_x: Some(0.4),
+                ..video_at(AssetId::new(), 1.0)
+            },
+            Slot {
+                transition_in: Transition::Crossfade { secs: 0.5 },
+                ..photo_slot(photo.to_path_buf())
+            },
+            photo_slot(photo.to_path_buf()),
+        ]
+    }
+
+    fn argv(cmd: &Command) -> Vec<std::ffi::OsString> {
+        cmd.get_args().map(|a| a.to_os_string()).collect()
+    }
+
+    /// The `-vf` chain of a segment command.
+    fn vf(cmd: &Command) -> String {
+        let args = argv(cmd);
+        let at = args.iter().position(|a| a == "-vf").expect("has -vf");
+        args[at + 1].to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn h264_segment_command_is_unchanged() {
+        // The argument lists the per-slot encode inside `render` built for
+        // this cut list, captured from that code verbatim: a reordered
+        // filter or a changed flag shows up here.
+        let (clip, photo, dir) = (
+            Path::new("/media/clip.mp4"),
+            Path::new("/media/red.png"),
+            Path::new("/work"),
+        );
+        let slots = three_slot_cut(clip, photo);
+        let probe = eidetic_ingest::video::VideoProbe {
+            duration_secs: Some(10.0),
+            hdr: false,
+            ..Default::default()
+        };
+        let expected = |head: &[&str], source: &Path, tail: &[&str], out: &Path| {
+            let mut v: Vec<std::ffi::OsString> = head.iter().map(Into::into).collect();
+            v.push(source.into());
+            v.extend(tail.iter().map(Into::into));
+            v.push(out.into());
+            v
+        };
+        let encode = [
+            "-an", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+        ];
+        let cases = [
+            (
+                Some(&probe),
+                expected(
+                    &["-y", "-v", "error", "-ss", "1.000", "-i"],
+                    clip,
+                    &[
+                        &["-t", "2.000", "-vf",
+                          "crop='min(iw,ih*360/640)':'min(ih,iw*640/360)':'clip(iw*0.4000-ow/2,0,iw-ow)':'(ih-oh)/2',scale=360:640,fps=30,eq=contrast=1.08:saturation=0.82,curves=all='0/0.06 1/0.94',scale=out_range=tv,format=yuv420p,setsar=1"][..],
+                        &encode[..],
+                    ]
+                    .concat(),
+                    &dir.join("seg_000.mp4"),
+                ),
+                0.5,
+            ),
+            (
+                None,
+                expected(
+                    &["-y", "-v", "error", "-loop", "1", "-i"],
+                    photo,
+                    &[
+                        &["-t", "0.500", "-vf",
+                          "crop='min(iw,ih*360/640)':'min(ih,iw*640/360)':'(iw-ow)/2':'(ih-oh)/2',scale=360:640,zoompan=z='min(zoom+0.010000,1.15)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=15:s=360x640:fps=30,eq=contrast=1.08:saturation=0.82,curves=all='0/0.06 1/0.94',scale=out_range=tv,format=yuv420p,setsar=1"][..],
+                        &encode[..],
+                    ]
+                    .concat(),
+                    &dir.join("seg_001.mp4"),
+                ),
+                0.0,
+            ),
+            (
+                None,
+                expected(
+                    &["-y", "-v", "error", "-loop", "1", "-i"],
+                    photo,
+                    &[
+                        &["-t", "0.500", "-vf",
+                          "crop='min(iw,ih*360/640)':'min(ih,iw*640/360)':'(iw-ow)/2':'(ih-oh)/2',scale=360:640,zoompan=z='min(zoom+0.010000,1.15)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=15:s=360x640:fps=30,eq=contrast=1.08:saturation=0.82,curves=all='0/0.06 1/0.94',scale=out_range=tv,format=yuv420p,setsar=1,fade=t=out:st=0.250:d=0.250"][..],
+                        &encode[..],
+                    ]
+                    .concat(),
+                    &dir.join("seg_002.mp4"),
+                ),
+                0.0,
+            ),
+        ];
+        for (i, (probe, want, want_overlap)) in cases.into_iter().enumerate() {
+            let (cmd, path, overlap) = segment_command(
+                Path::new("ffmpeg"),
+                &slots,
+                i,
+                probe,
+                (360, 640),
+                Fit::Cover,
+                Look::Film,
+                true,
+                SegmentCodec::H264,
+                dir,
+            );
+            assert_eq!(cmd.get_program(), "ffmpeg", "slot {i}");
+            assert_eq!(argv(&cmd), want, "slot {i}");
+            assert_eq!(path, dir.join(format!("seg_{i:03}.mp4")), "slot {i}");
+            assert_eq!(overlap, want_overlap, "slot {i}");
+        }
+    }
+
+    #[test]
+    fn prores_segment_command_ends_in_bt709_tags() {
+        let dir = Path::new("/work");
+        let slots = three_slot_cut(Path::new("/media/clip.mp4"), Path::new("/media/red.png"));
+        let probe = eidetic_ingest::video::VideoProbe {
+            duration_secs: Some(10.0),
+            ..Default::default()
+        };
+        let (cmd, path, overlap) = segment_command(
+            Path::new("ffmpeg"),
+            &slots,
+            2,
+            Some(&probe),
+            (360, 640),
+            Fit::Cover,
+            Look::Film,
+            true,
+            SegmentCodec::ProRes,
+            dir,
+        );
+        assert_eq!(path, dir.join("seg_002.mov"));
+        assert_eq!(overlap, 0.0);
+        // The retag comes after the fade, the last step that writes frames.
+        assert!(
+            vf(&cmd).ends_with(
+                ",format=yuv422p10le,setsar=1,fade=t=out:st=0.250:d=0.250,\
+                 setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
+            ),
+            "{}",
+            vf(&cmd)
+        );
+        let args = argv(&cmd);
+        let at = args.iter().position(|a| a == "-an").expect("has -an");
+        let tail: Vec<_> = args[at..args.len() - 1]
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            tail.join(" "),
+            "-an -c:v prores_ks -profile:v 3 -vendor apl0 -pix_fmt yuv422p10le \
+             -color_primaries bt709 -color_trc bt709 -colorspace bt709 -color_range tv"
+        );
+    }
+
+    #[test]
+    fn sdr_segment_never_tone_maps() {
+        let slots = three_slot_cut(Path::new("/media/clip.mp4"), Path::new("/media/red.png"));
+        let sdr = eidetic_ingest::video::VideoProbe {
+            duration_secs: Some(10.0),
+            hdr: false,
+            ..Default::default()
+        };
+        for codec in [SegmentCodec::H264, SegmentCodec::ProRes] {
+            let (cmd, ..) = segment_command(
+                Path::new("ffmpeg"),
+                &slots,
+                0,
+                Some(&sdr),
+                (360, 640),
+                Fit::Cover,
+                Look::Natural,
+                false,
+                codec,
+                Path::new("/work"),
+            );
+            let chain = vf(&cmd);
+            assert!(
+                !chain.contains("zscale") && !chain.contains("tonemap"),
+                "{codec:?}: {chain}"
+            );
+        }
+    }
+
+    /// A 3 s 30 fps test-pattern clip, HLG/BT.2020-tagged with `hlg`, or
+    /// None when ffmpeg is not installed.
+    fn synthetic_clip(dir: &Path, hlg: bool) -> Option<PathBuf> {
+        let (ffmpeg, Some(_)) = (
+            eidetic_ingest::video::ffmpeg()?,
+            eidetic_ingest::video::ffprobe(),
+        ) else {
+            return None;
+        };
+        let path = dir.join(if hlg { "hlg.mp4" } else { "sdr.mp4" });
+        let mut cmd = Command::new(ffmpeg);
+        cmd.args(["-y", "-v", "error", "-f", "lavfi"])
+            .args(["-i", "testsrc2=s=320x240:r=30:d=3"]);
+        if hlg {
+            cmd.args([
+                "-vf",
+                "setparams=color_trc=arib-std-b67:color_primaries=bt2020:colorspace=bt2020nc",
+            ])
+            .args(["-pix_fmt", "yuv420p10le"]);
+        } else {
+            cmd.args(["-pix_fmt", "yuv420p"]);
+        }
+        subprocess::run(cmd.arg(&path), &path, Duration::from_secs(60))
+            .expect("ffmpeg makes a synthetic clip");
+        Some(path)
+    }
+
+    /// What ffprobe reports for a segment's video stream.
+    struct SegmentInfo {
+        codec: String,
+        pix_fmt: String,
+        primaries: String,
+        transfer: String,
+        space: String,
+        range: String,
+        size: (u64, u64),
+        fps: f64,
+        duration: f64,
+    }
+
+    fn segment_info(path: &Path) -> SegmentInfo {
+        let out = Command::new(eidetic_ingest::video::ffprobe().expect("ships with ffmpeg"))
+            .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
+            .arg(
+                "stream=codec_name,pix_fmt,color_primaries,color_transfer,color_space,\
+                 color_range,width,height,avg_frame_rate:format=duration",
+            )
+            .args(["-of", "json"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "ffprobe {}", path.display());
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let s = &json["streams"][0];
+        let text = |k: &str| s[k].as_str().unwrap_or_default().to_string();
+        let rate = text("avg_frame_rate");
+        let (num, den) = rate.split_once('/').expect("a frame rate fraction");
+        SegmentInfo {
+            codec: text("codec_name"),
+            pix_fmt: text("pix_fmt"),
+            primaries: text("color_primaries"),
+            transfer: text("color_transfer"),
+            space: text("color_space"),
+            range: text("color_range"),
+            size: (s["width"].as_u64().unwrap(), s["height"].as_u64().unwrap()),
+            fps: num.parse::<f64>().unwrap() / den.parse::<f64>().unwrap(),
+            duration: json["format"]["duration"]
+                .as_str()
+                .unwrap()
+                .parse()
+                .unwrap(),
+        }
+    }
+
+    /// Prepare the first of [a 1 s cut of `clip` from 0.5 s, a photo that
+    /// crossfades in over 0.5 s] at `size`, and check what ffprobe sees.
+    fn prepare_first_of_crossfade(
+        clip: &Path,
+        photo: &Path,
+        size: (u32, u32),
+        codec: SegmentCodec,
+        dir: &Path,
+    ) -> SegmentInfo {
+        let slots = vec![
+            Slot {
+                source: clip.to_path_buf(),
+                duration: 1.0,
+                ..video_at(AssetId::new(), 0.5)
+            },
+            Slot {
+                transition_in: Transition::Crossfade { secs: 0.5 },
+                ..photo_slot(photo.to_path_buf())
+            },
+        ];
+        let ffmpeg = eidetic_ingest::video::ffmpeg().unwrap();
+        let (path, overlap) = prepare_segment(
+            ffmpeg,
+            &slots,
+            0,
+            size,
+            Fit::Cover,
+            Look::Natural,
+            false,
+            codec,
+            dir,
+        )
+        .unwrap_or_else(|e| panic!("{codec:?}: {e:#}"));
+        assert_eq!(overlap, 0.5, "{codec:?}");
+        let info = segment_info(&path);
+        assert_eq!(
+            info.size,
+            (u64::from(size.0), u64::from(size.1)),
+            "{codec:?}"
+        );
+        assert!(
+            (info.duration - 1.5).abs() <= 1.0 / info.fps + 1e-6,
+            "{codec:?}: {} s at {} fps",
+            info.duration,
+            info.fps
+        );
+        info
+    }
+
+    fn assert_bt709_prores(info: &SegmentInfo, what: &str) {
+        assert_eq!(info.codec, "prores", "{what}");
+        assert_eq!(info.pix_fmt, "yuv422p10le", "{what}");
+        assert_eq!(
+            (
+                info.primaries.as_str(),
+                info.transfer.as_str(),
+                info.space.as_str(),
+                info.range.as_str()
+            ),
+            ("bt709", "bt709", "bt709", "tv"),
+            "{what}"
+        );
+    }
+
+    #[test]
+    fn prores_segments_come_out_bt709_from_sdr_and_hlg() {
+        let media = tempfile::tempdir().unwrap();
+        let (Some(sdr), Some(hlg), Some(photo)) = (
+            synthetic_clip(media.path(), false),
+            synthetic_clip(media.path(), true),
+            synthetic_photo(media.path()),
+        ) else {
+            eprintln!("skipping: ffmpeg/ffprobe not installed");
+            return;
+        };
+        let probe = |p: &Path| eidetic_ingest::video::probe(p).unwrap().unwrap();
+
+        let sdr_probe = probe(&sdr);
+        assert!(!sdr_probe.hdr);
+        assert!(eidetic_ingest::video::hdr_to_sdr(&sdr_probe).is_none());
+
+        let hlg_probe = probe(&hlg);
+        assert!(hlg_probe.hdr, "the fixture is tagged HLG");
+        assert!(
+            eidetic_ingest::video::hdr_to_sdr(&hlg_probe).is_some(),
+            "this ffmpeg has no zscale (libzimg); the HLG tone map cannot be tested"
+        );
+
+        let out = tempfile::tempdir().unwrap();
+        for (clip, probe, name) in [(&sdr, &sdr_probe, "SDR"), (&hlg, &hlg_probe, "HLG")] {
+            let dir = out.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            let info =
+                prepare_first_of_crossfade(clip, &photo, (180, 320), SegmentCodec::ProRes, &dir);
+            assert_bt709_prores(&info, name);
+            // The chain that produced it: tone-mapped exactly when HDR.
+            let slots = vec![
+                Slot {
+                    source: clip.clone(),
+                    duration: 1.0,
+                    ..video_at(AssetId::new(), 0.5)
+                },
+                photo_slot(photo.clone()),
+            ];
+            let (cmd, ..) = segment_command(
+                Path::new("ffmpeg"),
+                &slots,
+                0,
+                Some(probe),
+                (180, 320),
+                Fit::Cover,
+                Look::Natural,
+                false,
+                SegmentCodec::ProRes,
+                &dir,
+            );
+            assert_eq!(vf(&cmd).contains("tonemap=hable"), probe.hdr, "{name}");
+            assert_eq!(vf(&cmd).contains("zscale"), probe.hdr, "{name}");
+        }
+    }
+
+    #[test]
+    fn preview_size_reaches_both_codecs() {
+        let media = tempfile::tempdir().unwrap();
+        let (Some(clip), Some(photo)) = (
+            synthetic_clip(media.path(), false),
+            synthetic_photo(media.path()),
+        ) else {
+            eprintln!("skipping: ffmpeg/ffprobe not installed");
+            return;
+        };
+        let proj = crate::project::ReelProject::new(
+            "preview".into(),
+            (360, 640),
+            "auto".into(),
+            None,
+            None,
+            &media.path().join("reel.mp4"),
+            Vec::new(),
+        );
+        let target = proj.render_target(true);
+        let size = (target.width, target.height);
+        assert_eq!(size, (180, 320));
+        for codec in [SegmentCodec::H264, SegmentCodec::ProRes] {
+            let dir = media.path().join(format!("{codec:?}"));
+            std::fs::create_dir(&dir).unwrap();
+            let info = prepare_first_of_crossfade(&clip, &photo, size, codec, &dir);
+            let want = match codec {
+                SegmentCodec::H264 => "h264",
+                SegmentCodec::ProRes => "prores",
+            };
+            assert_eq!(info.codec, want);
+        }
+    }
+
+    #[test]
+    fn render_works_under_the_cache_dir_and_cleans_up() {
+        let media = tempfile::tempdir().unwrap();
+        let Some(photo) = synthetic_photo(media.path()) else {
+            eprintln!("skipping: ffmpeg not installed");
+            return;
+        };
+        let cache = tempfile::tempdir().unwrap();
+        let root = cache.path().join("render");
+        let output = media.path().join("reel.mp4");
+        let slots = vec![photo_slot(photo.clone()), photo_slot(photo.clone())];
+
+        // While the render runs, its work dir is one `reel-*` entry under
+        // <cache>/render holding the segments.
+        let seen = std::sync::Mutex::new(Vec::new());
+        let look = || -> Result<()> {
+            let work = names(&root);
+            assert_eq!(work.len(), 1, "{work:?}");
+            assert!(work[0].starts_with("reel-"), "{work:?}");
+            assert!(names(&root.join(&work[0])).contains(&"seg_000.mp4".to_string()));
+            seen.lock().unwrap().push(work[0].clone());
+            Ok(())
+        };
+        let watched = Publish {
+            tag: None,
+            check: Some(&look),
+        };
+        let run = |slots: &[Slot], publish: &Publish<'_>| {
+            render(
+                slots,
+                &output,
+                64,
+                36,
+                Fit::Blur,
+                Look::Natural,
+                None,
+                publish,
+                cache.path(),
+            )
+        };
+        run(&slots, &watched).unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1, "the check saw the work dir");
+        assert!(names(&root).is_empty(), "removed after success");
+
+        // A failing segment.
+        let broken = vec![
+            photo_slot(photo.clone()),
+            photo_slot(media.path().join("missing.png")),
+        ];
+        let err = run(&broken, &Publish::default()).unwrap_err();
+        assert!(err.to_string().contains("segment 2"), "{err:#}");
+        assert!(names(&root).is_empty(), "removed after a failed segment");
+
+        // A vetoing check, after it saw the work dir.
+        let veto = || -> Result<()> {
+            look()?;
+            bail!("not yours")
+        };
+        let vetoed = Publish {
+            tag: None,
+            check: Some(&veto),
+        };
+        let err = run(&slots, &vetoed).unwrap_err();
+        assert!(err.to_string().contains("not yours"), "{err:#}");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+        assert!(names(&root).is_empty(), "removed after a veto");
     }
 }
