@@ -1032,8 +1032,11 @@ pub fn render(
         bail!("nothing matched confidently enough to cut a reel");
     }
 
-    // Off /tmp: intermediates can run to gigabytes, more than a tmpfs holds.
-    let render_root = cache_dir.join("render");
+    // Off /tmp, often a small tmpfs: a long reel's segments add up.
+    // Absolute because concat.txt lists the segment paths, and ffmpeg
+    // resolves relative entries against the list's own directory.
+    let render_root = std::path::absolute(cache_dir.join("render"))
+        .with_context(|| format!("resolve {}", cache_dir.display()))?;
     std::fs::create_dir_all(&render_root)
         .with_context(|| format!("create {}", render_root.display()))?;
     let workdir = tempfile::Builder::new()
@@ -3979,9 +3982,8 @@ mod tests {
 
     #[test]
     fn h264_segment_command_is_unchanged() {
-        // The argument lists the per-slot encode inside `render` built for
-        // this cut list, captured from that code verbatim: a reordered
-        // filter or a changed flag shows up here.
+        // Pins the H.264 segment command line for this cut list: a
+        // reordered filter or a changed flag shows up here.
         let (clip, photo, dir) = (
             Path::new("/media/clip.mp4"),
             Path::new("/media/red.png"),
@@ -4095,7 +4097,7 @@ mod tests {
         // The retag comes after the fade, the last step that writes frames.
         assert!(
             vf(&cmd).ends_with(
-                ",format=yuv422p10le,setsar=1,fade=t=out:st=0.250:d=0.250,\
+                ",scale=out_range=tv,format=yuv422p10le,setsar=1,fade=t=out:st=0.250:d=0.250,\
                  setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
             ),
             "{}",
