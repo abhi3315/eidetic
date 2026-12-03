@@ -297,6 +297,12 @@ pub struct Opening {
     pub clip: Clip,
     /// Lines drawn along the new split, in frame pixels (x1, y1, x2, y2).
     pub strokes: Vec<[f64; 4]>,
+    /// The reel second its strokes start fading, and over how many seconds:
+    /// [`STROKE_HOLD`] after it opens over [`STROKE_FADE`], or over
+    /// [`STROKE_CUT_FADE`] from the next group's start when that comes
+    /// first, so a split's line is gone almost as soon as the shapes that
+    /// cover it start opening.
+    pub stroke_fade: (f64, f64),
 }
 
 /// Every opening of a range, and the slots whose point it could not place.
@@ -314,6 +320,14 @@ pub struct Layout {
 pub const FACE_Y: f64 = 40.0;
 /// The stroke's width in pixels at 1080x1920, scaled with smaller frames.
 pub const STROKE_PX: f64 = 7.0;
+
+/// Seconds a split's stroke stays fully drawn after its opening starts.
+pub const STROKE_HOLD: f64 = 0.9;
+/// Seconds a stroke takes to fade after [`STROKE_HOLD`] (power2-in).
+pub const STROKE_FADE: f64 = 0.35;
+/// Seconds a stroke takes to fade when the next group cuts it short: that
+/// group's first panel is about nine tenths open within 0.12 s.
+pub const STROKE_CUT_FADE: f64 = 0.1;
 
 /// Seconds a polygon takes to open (expo-out).
 pub const POLYGON_SECS: f64 = 0.32;
@@ -344,7 +358,11 @@ pub fn layout(
     let px = |[x1, y1, x2, y2]: [f64; 4]| [x1 * sx, y1 * sy, x2 * sx, y2 * sy];
     let mut openings = Vec::with_capacity(n);
     let mut unplaced = Vec::new();
-    for run in runs(&shapes) {
+    let groups = runs(&shapes);
+    // When each group starts opening (its first member's slot start).
+    let group_at: Vec<f64> = groups.iter().map(|r| starts[r.at + 1]).collect();
+    for (g, run) in groups.into_iter().enumerate() {
+        let next_group = group_at.get(g + 1).copied();
         let members: Vec<usize> = (run.at + 1..=run.at + run.len).collect();
         let shapes: Vec<Piece> = match run.shape {
             Shape::Wedge => vec![wedge(point(members[0]).is_some_and(main_diagonal))],
@@ -394,6 +412,11 @@ pub fn layout(
                 Shape::Iris => IRIS_SECS,
                 _ => POLYGON_SECS,
             };
+            let held = starts[m] + STROKE_HOLD;
+            let stroke_fade = match next_group {
+                Some(next) if next < held + STROKE_FADE => (next.min(held), STROKE_CUT_FADE),
+                _ => (held, STROKE_FADE),
+            };
             openings.push(Opening {
                 member: m,
                 shape: run.shape,
@@ -401,6 +424,7 @@ pub fn layout(
                 secs: full.min(secs[m]),
                 clip,
                 strokes: strokes.into_iter().map(px).collect(),
+                stroke_fade,
             });
         }
     }
@@ -848,6 +872,42 @@ mod tests {
         // Both diagonals, from the centre out.
         assert_eq!(l.openings[0].strokes.len(), 4);
         assert!(l.openings[1..].iter().all(|o| o.strokes.is_empty()));
+    }
+
+    #[test]
+    fn strokes_fade_before_the_next_group_covers_them() {
+        // Half-second beats: wedge, two slices, iris. The wedge's diagonal
+        // would stay drawn 0.9 s, across both slices, without the cut.
+        let p = params(Some(vec![
+            Shape::Wedge,
+            Shape::Slice,
+            Shape::Slice,
+            Shape::Iris,
+        ]));
+        let starts = [0.0, 0.5, 1.0, 1.5, 2.0];
+        let secs = [0.5; 5];
+        let l = layout(&p, 0, &starts, &secs, &[None; 5], (1080, 1920));
+        let fade: Vec<(f64, f64)> = l.openings.iter().map(|o| o.stroke_fade).collect();
+        // The wedge (group 1) and both slices (group 2, which keeps its own
+        // splits until the iris) are gone by the next group's start, or a
+        // tenth of a second after it.
+        assert_eq!(
+            fade,
+            [
+                (1.0, STROKE_CUT_FADE),
+                (1.0 + STROKE_HOLD, STROKE_CUT_FADE),
+                (2.0, STROKE_CUT_FADE),
+                (2.0 + STROKE_HOLD, STROKE_FADE)
+            ]
+        );
+        // Slow beats keep the prototype's 0.9 s hold and 0.35 s fade.
+        let starts = [0.0, 1.5, 3.0, 4.5, 6.0];
+        let l = layout(&p, 0, &starts, &[1.5; 5], &[None; 5], (1080, 1920));
+        assert!(
+            l.openings
+                .iter()
+                .all(|o| o.stroke_fade == (o.at + STROKE_HOLD, STROKE_FADE))
+        );
     }
 
     #[test]

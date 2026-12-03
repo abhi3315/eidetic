@@ -5,7 +5,8 @@
 // stacked over the panels already showing, its footage settling from 1.14x
 // to 1x (power3-out, 0.5 s). The strokes along each new split draw on with
 // stroke-dashoffset (expo-out, 0.28 s) and fade 0.9 s later (power2-in,
-// 0.35 s); the iris ring follows the circle and fades from 0.45 s in. The
+// 0.35 s), or as soon as the next group starts opening (0.1 s), given as
+// `stroke_fade` [at, secs]; the iris ring follows the circle and fades from 0.45 s in. The
 // composition writes the stroke lines into the range's group; the geometry
 // comes worked out in `use.openings`. Every value is a pure function of t.
 EideticFX.register('shape-split', (use, host, FX) => {
@@ -39,7 +40,8 @@ EideticFX.register('shape-split', (use, host, FX) => {
         for (const s of x.strokes) {
           const drawn = FX.expoOut(FX.progress(t, o.at, 0.28));
           s.el.setAttribute('stroke-dashoffset', String(s.len * (1 - drawn)));
-          s.el.setAttribute('opacity', String(shown ? 1 - FX.power2In(FX.progress(t, o.at + 0.9, 0.35)) : 0));
+          const [fadeAt, fadeSecs] = o.stroke_fade;
+          s.el.setAttribute('opacity', String(shown ? 1 - FX.power2In(FX.progress(t, fadeAt, fadeSecs)) : 0));
         }
         if (x.ring) {
           x.ring.setAttribute('r', String(FX.lerp(0, o.circle.r, p)));
