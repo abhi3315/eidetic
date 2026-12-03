@@ -2653,7 +2653,24 @@ async fn render_stoppable(
     }));
     let render = project::render_project(proj, &target, cache_dir, engine);
     match kill_groups_on_ctrl_c(render).await {
-        (Err(e), true) => Err(e.context("render interrupted (Ctrl-C)")),
+        (Err(e), true) => {
+            // A failed engine run keeps its composition to debug; one the
+            // user stopped is not a failure, and ProRes segments are large.
+            let kept = e.chain().find_map(|cause| match cause.downcast_ref() {
+                Some(eidetic_render::Error::Render {
+                    composition,
+                    source,
+                }) => Some((composition, source)),
+                _ => None,
+            });
+            if let Some((composition, source)) = kept {
+                let _ = std::fs::remove_dir_all(composition);
+                return Err(anyhow::anyhow!(
+                    "render interrupted (Ctrl-C); its composition was removed: {source}"
+                ));
+            }
+            Err(e.context("render interrupted (Ctrl-C)"))
+        }
         (result, interrupted) => result.map(|notes| {
             for note in notes {
                 eprintln!("note: {note}");
