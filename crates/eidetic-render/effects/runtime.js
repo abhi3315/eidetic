@@ -19,6 +19,9 @@
     },
     expoIn: p => (p <= 0 ? 0 : Math.pow(2, 10 * (p - 1))),
     expoOut: p => (p >= 1 ? 1 : 1 - Math.pow(2, -10 * p)),
+    expoInOut: p =>
+      p <= 0 ? 0 : p >= 1 ? 1 : p < 0.5 ? Math.pow(2, 20 * p - 10) / 2 : (2 - Math.pow(2, 10 - 20 * p)) / 2,
+    power2In: p => p * p,
     power3In: p => p * p * p,
     power3Out: p => 1 - Math.pow(1 - p, 3),
     // How far t is through [at, at + dur], clamped to 0..1.
@@ -26,6 +29,8 @@
     lerp: (a, b, p) => a + (b - a) * p,
     // Two polygons with the same number of [x, y] points.
     lerpPoly: (A, B, p) => A.map((a, i) => [FX.lerp(a[0], B[i][0], p), FX.lerp(a[1], B[i][1], p)]),
+    // [x, y] points in percent of the frame as a CSS clip-path polygon.
+    polyCss: P => 'polygon(' + P.map(([x, y]) => `${x}% ${y}%`).join(', ') + ')',
     // Two '#rrggbb' colours, channel by channel.
     lerpColour(a, b, p) {
       const [x, y] = [hex(a), hex(b)];

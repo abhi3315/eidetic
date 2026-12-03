@@ -373,8 +373,10 @@ enum ReelAction {
 
         /// Put a built-in effect over slots FIRST to LAST with its params
         /// as a JSON object: --add-effect title 2 3 '{"text":"Kashmir",
-        /// "subtitle":"2026"}'. Effects: title. At most one effect per
-        /// slot; the effects engine renders them. Repeatable.
+        /// "subtitle":"2026"}', or --add-effect shape-split 4 8 '{}'.
+        /// Effects: title, shape-split (a covering effect: the slots after
+        /// its first must join with cuts). At most one effect per slot; the
+        /// effects engine renders them. Repeatable.
         #[arg(long, num_args = 4, value_names = ["EFFECT", "FIRST", "LAST", "PARAMS"])]
         add_effect: Vec<String>,
 
@@ -2642,7 +2644,12 @@ async fn render_stoppable(
     let render = project::render_project(proj, &target, cache_dir, engine);
     match kill_groups_on_ctrl_c(render).await {
         (Err(e), true) => Err(e.context("render interrupted (Ctrl-C)")),
-        (result, interrupted) => result.map(|()| interrupted),
+        (result, interrupted) => result.map(|notes| {
+            for note in notes {
+                eprintln!("note: {note}");
+            }
+            interrupted
+        }),
     }
 }
 

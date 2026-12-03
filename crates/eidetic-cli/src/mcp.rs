@@ -408,7 +408,7 @@ impl EideticMcp {
     }
 
     #[tool(
-        description = "The built-in effects edit_reel's add_effect can put over a run of slots: per effect its id, version, a one-line summary, kind (overlay: drawn over the slots), the slot count and slot/total seconds it accepts, and params_schema (the JSON Schema of its params). Reads nothing. Effects render only with the effects engine (`eidetic engine install`); render's default engine picks it for a project with effects."
+        description = "The built-in effects edit_reel's add_effect can put over a run of slots: per effect its id, version, a one-line summary, kind (overlay: drawn over the slots, which play and join as usual; covering: composes its slots itself, so every slot after the range's first must join with a cut), the slot count and slot/total seconds it accepts, and params_schema (the JSON Schema of its params). Reads nothing. Effects render only with the effects engine (`eidetic engine install`); render's default engine picks it for a project with effects."
     )]
     async fn list_effects(
         &self,
@@ -433,7 +433,7 @@ impl EideticMcp {
             .collect();
         reply(Ok(json!({
             "effects": effects,
-            "note": "At most one effect per slot. A project with effects renders with the effects engine (render's engine auto picks it; ffmpeg is refused), which `eidetic engine install` sets up.",
+            "note": "At most one effect per slot. Inside a covering effect's range every slot after the first must have a cut transition. A project with effects renders with the effects engine (render's engine auto picks it; ffmpeg is refused), which `eidetic engine install` sets up.",
         })))
     }
 
@@ -536,7 +536,7 @@ impl EideticMcp {
             Pinned slots refuse swap and drop; pinning in the same call already protects, unpinning in the same call already releases. \
             A transition belongs to its shot and moves with it on reorder; the shot that ends up first has no joint, so its transition is ignored. \
             To put a transition into a NEW position, use two calls: first {\"op\":\"reorder\",\"order\":[3,1,2]}, then, against the returned numbering, {\"op\":\"transition\",\"slot\":2,\"style\":\"crossfade:0.8\"} (the joint between the new 1st and 2nd shots). \
-            Effects (see list_effects) sit on their own track over a run of slots: {\"op\":\"add_effect\",\"effect\":\"title\",\"first\":2,\"last\":3,\"params\":{\"text\":\"Kashmir\",\"subtitle\":\"2026\"}} (first/last are slot numbers like every other op; optional seed), {\"op\":\"set_effect_params\",\"effect\":1,\"params\":{...}} (replaces the params), {\"op\":\"remove_effect\",\"effect\":1}; effect numbers are the \"n\" of the cut list's effects BEFORE the call. At most one effect per slot, and each effect has its own slot and length limits. Swap, retime, transition, pin and rotate keep an effect on its slots; a drop shrinks its range, and dropping all its slots removes it (the result's notes say so); a reorder may shuffle slots inside a range or move the whole range, but one that would split a range or move another slot into it is refused naming the effect. \
+            Effects (see list_effects) sit on their own track over a run of slots: {\"op\":\"add_effect\",\"effect\":\"title\",\"first\":2,\"last\":3,\"params\":{\"text\":\"Kashmir\",\"subtitle\":\"2026\"}} (first/last are slot numbers like every other op; optional seed), {\"op\":\"set_effect_params\",\"effect\":1,\"params\":{...}} (replaces the params), {\"op\":\"remove_effect\",\"effect\":1}; effect numbers are the \"n\" of the cut list's effects BEFORE the call. At most one effect per slot, and each effect has its own slot and length limits. A covering effect such as shape-split composes its slots itself, so every slot after its first must have a cut transition (the transition into its first slot and out of its last are free): {\"op\":\"add_effect\",\"effect\":\"shape-split\",\"first\":4,\"last\":8,\"params\":{}} opens slots 5-8 as shapes over slot 4, each on its own beat; an edit that would put a non-cut transition inside the range is refused naming the slot. Swap, retime, transition, pin and rotate keep an effect on its slots; a drop shrinks its range, and dropping all its slots removes it (the result's notes say so); a reorder may shuffle slots inside a range or move the whole range, but one that would split a range or move another slot into it is refused naming the effect. \
             All-or-nothing: an invalid op (bad slot number, pinned slot, bad reorder, an effect out of its limits) changes nothing on disk. \
             On success saves the project and returns the new cut list, with notes when the edit changed more than it was asked to (an effect removed or shrunk, a retime clamped, an ignored transition). Render separately. \
             The project file is saved back where it was loaded, never through a symbolic link or into the library directory. \
@@ -591,6 +591,7 @@ impl EideticMcp {
 
     #[tool(
         description = "Render a reel project (H.264 + the audio track) and return the path written. engine picks the renderer: auto (the default: hyperframes when the project has effects, else ffmpeg), ffmpeg (refused for a project with effects, which only the effects engine draws), or hyperframes, the optional effects engine, which fails naming `eidetic engine install` until that has been run; rendered_with says which one ran. Full renders replace the project's output; preview=true renders half-resolution to a separate file whose extension is replaced by .preview.mp4 (output reel.mp4 → reel.preview.mp4), leaving the full-res output and the project file untouched. A failed render leaves any earlier file in place. \
+            notes, when present, say what an effect could not do as asked (e.g. a face a shape-split could not keep inside its shape); tell the human. \
             Replaces an existing file only if it is a render of this same project (renders carry the project id); never writes through a symbolic link or into the library directory. \
             A project without an id is refused until edit_reel with ops: [] adopts it."
     )]
@@ -625,23 +626,28 @@ impl EideticMcp {
                 target.before_publish = Some(std::sync::Arc::new(check));
                 let engine = p.engine.unwrap_or_default();
                 let rendered_with = engine.resolve(&proj.effects)?;
-                project::render_project(&proj, &target, &self.config.paths.cache_dir, engine)
-                    .await?;
-                Ok(json!({
+                let notes =
+                    project::render_project(&proj, &target, &self.config.paths.cache_dir, engine)
+                        .await?;
+                let mut out = json!({
                     "output": target.path,
                     "size": format!("{}x{}", target.width, target.height),
                     "seconds": round2(proj.total_secs()),
                     "preview": preview,
                     "engine": engine,
                     "rendered_with": rendered_with,
-                }))
+                });
+                if !notes.is_empty() {
+                    out["notes"] = json!(notes);
+                }
+                Ok(out)
             }
             .await,
         )
     }
 
     #[tool(
-        description = "Export a reel project as OpenTimelineIO (.otio) for hand-polish in Kdenlive 25.04+ or DaVinci Resolve 18.5+. Cuts only; transitions are re-added in the editor, and effects (titles) are not drawn: the timeline's metadata lists them so they can be rebuilt there. \
+        description = "Export a reel project as OpenTimelineIO (.otio) for hand-polish in Kdenlive 25.04+ or DaVinci Resolve 18.5+. Cuts only; transitions are re-added in the editor, and effects (titles, shape-splits) are not drawn: the timeline's metadata lists them so they can be rebuilt there, and a shape-split's slots arrive as plain cuts. \
             Writes beside the output (reel.mp4 → reel.otio), replacing an existing file only if it is an export of this same project (exports carry the project id in their metadata); never writes through a symbolic link or into the library directory. \
             A project without an id is refused until edit_reel with ops: [] adopts it."
     )]

@@ -97,13 +97,16 @@ not invented.
 7. Offer **`export_otio`** when the user wants polish beyond the tools
    (speed-ramps, grading, captions): the cut opens in Kdenlive 25.04+ /
    Resolve 18.5+ with every clip live. Effects are not drawn in it; the
-   timeline's metadata lists them so the editor can rebuild them.
+   timeline's metadata lists them so the editor can rebuild them (a
+   shape-split's slots come through as plain cuts).
 
 ## Titles and other effects
 
 Effects sit on their own track over a run of slots. `list_effects` names
-them (today: `title`) with their limits and a `params_schema`; read it
-before the first `add_effect`.
+them (today: `title` and `shape-split`) with their kind, limits and a
+`params_schema`; read it before the first `add_effect`. An **overlay**
+(`title`) draws over its slots, which play and join as usual. A
+**covering** effect (`shape-split`) composes its slots itself.
 
 - **Add one** with
   `{"op": "add_effect", "effect": "title", "first": 1, "last": 2,
@@ -136,6 +139,43 @@ before the first `add_effect`.
   would leave it under 1.5 s (a retime or a drop) is refused too.
 - **Render** with `engine` left out; the effects engine draws effects and
   needs `eidetic engine install` once.
+
+### Shape-split
+
+Each slot of the range after its first opens as a geometric panel over
+the ones already showing, at its own reel start, so on the beat the
+planner put it on: a wedge fanning from a diagonal, slanted slices, a
+shatter of triangles from the centre, an iris. A white stroke draws along
+each new split. It is the drop treatment.
+
+- **When.** On a drop, or any run of 3–10 short beat spans (0.25–3 s
+  each, at most 10 s in all) holding *distinct* shots: every panel stays
+  visible under the later ones, so near-duplicates read as a stutter.
+  Check `similar_to` on the range first and swap repeats out.
+- **Add it** with `{"op": "add_effect", "effect": "shape-split", "first":
+  4, "last": 8, "params": {}}`: slot 4 fills the frame, slots 5–8 open
+  over it.
+- **Inner transitions must be cuts.** The shapes are the joints. An
+  `add_effect` over a range with a crossfade inside, or a later
+  `transition` op inside it, is refused naming the slot; the transition
+  into the first slot and out of the last are free. A reorder that moves
+  a non-cut transition inside the range is refused the same way.
+- **Shapes are optional.** Leave `shapes` out and they are picked from the
+  seed: a wedge, slices, a shatter, an iris last on 4+ slots. To choose,
+  give one per slot after the first (`["wedge", "slice", "slice",
+  "iris"]`). Set `stroke: false` for no strokes, `stroke_colour` for
+  another colour. A drop inside the range that leaves the list the wrong
+  length resets it to the seed's pick, and the edit's `notes` say so.
+- **Faces are placed for you.** Slices and shatters turn or mirror so a
+  slot's face stays inside its own shape; the iris opens around the face.
+  When no arrangement can hold every face (two faces on the same side for
+  two slices), the render's `notes` name the slot: swap one of them or
+  reorder inside the range.
+- **Slot order is beat order.** Each slot's footage keeps playing until
+  the range ends; footage that runs out holds its last frame.
+- **It needs the effects engine** (`eidetic engine install`). Never remove
+  it just to make the ffmpeg engine render: ask the human to install the
+  engine instead.
 
 ## Editing conventions
 

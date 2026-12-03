@@ -448,6 +448,99 @@ fn list_effects_offers_title_with_its_params_schema() {
 }
 
 #[test]
+fn list_effects_offers_shape_split_as_a_covering_effect() {
+    let home = scratch();
+    let mut mcp = Mcp::start(home.path());
+    let out = mcp.call("list_effects", json!({})).unwrap();
+    let split = out["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == "shape-split")
+        .unwrap_or_else(|| panic!("no shape-split in {out}"))
+        .clone();
+    assert_eq!(split["version"], 1);
+    assert_eq!(split["kind"], "covering");
+    assert_eq!(
+        (split["slots"]["min"].clone(), split["slots"]["max"].clone()),
+        (json!(3), json!(10))
+    );
+    assert_eq!(
+        (
+            split["slot_secs"]["min"].clone(),
+            split["slot_secs"]["max"].clone()
+        ),
+        (json!(0.25), json!(3.0))
+    );
+    assert_eq!(split["total_secs"]["max"], 10.0);
+    let schema = &split["params_schema"];
+    for field in ["shapes", "stroke", "stroke_colour"] {
+        assert!(schema["properties"][field].is_object(), "{field}: {schema}");
+    }
+    assert_eq!(schema["additionalProperties"], json!(false), "{schema}");
+    assert!(
+        out["note"].as_str().unwrap().contains("cut transition"),
+        "{out}"
+    );
+}
+
+#[test]
+fn edit_reel_adds_a_shape_split_and_keeps_its_inner_joints_cuts() {
+    let home = scratch();
+    let dir = home.path();
+    let slots: Vec<SlotSpec> = (0..6)
+        .map(|i| photo(&dir.join(format!("p{i}.png")), 1.0))
+        .collect();
+    let project = write_project(dir, (320, 180), "auto", &slots);
+    let mut mcp = Mcp::start(dir);
+    let edit = |mcp: &mut Mcp, ops: Value| {
+        mcp.call(
+            "edit_reel",
+            json!({"project": project.to_str().unwrap(), "ops": ops}),
+        )
+    };
+    // A crossfade inside the range is refused with the effect, naming the
+    // slot, and nothing is written.
+    let before = std::fs::read(&project).unwrap();
+    let err = edit(
+        &mut mcp,
+        json!([
+            {"op": "transition", "slot": 4, "style": "crossfade:0.4"},
+            {"op": "add_effect", "effect": "shape-split", "first": 2, "last": 6, "params": {}},
+        ]),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains(
+            "effect 1 (shape-split): slot 4 joins slot 3 with a transition that is not a cut"
+        ),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(&project).unwrap(), before);
+
+    let out = edit(
+        &mut mcp,
+        json!([{"op": "add_effect", "effect": "shape-split", "first": 2, "last": 6,
+                "params": {"shapes": ["wedge", "slice", "slice", "iris"]}, "seed": 3}]),
+    )
+    .unwrap();
+    assert_eq!(out["effects"][0]["effect"], "shape-split");
+    let disk = saved(&project);
+    assert_eq!(disk["version"], 4);
+    assert_eq!(disk["effects"][0]["params"]["shapes"][3], "iris");
+
+    // A later transition inside the range is refused too.
+    let before = std::fs::read(&project).unwrap();
+    let err = edit(
+        &mut mcp,
+        json!([{"op": "transition", "slot": 5, "style": "dip"}]),
+    )
+    .unwrap_err();
+    assert!(err.contains("slot 5 joins slot 4"), "{err}");
+    assert_eq!(std::fs::read(&project).unwrap(), before);
+}
+
+#[test]
 fn edit_reel_adds_reparams_and_removes_effects_that_follow_the_cut() {
     let home = scratch();
     let dir = home.path();
@@ -4304,4 +4397,124 @@ fn a_title_draws_only_inside_its_range_and_safe_zone_identically_twice() {
         err.contains("eidetic engine install") && err.contains("title"),
         "{err}"
     );
+}
+
+/// A shape-split over slots 2-6 of six 1 s slots, each a solid colour from
+/// a 2 s clip (so the slots held to the range's end run out of footage and
+/// hold their last frame): each slot shows only from its own reel start,
+/// fills its final shape once opened, and grows from where its shape
+/// starts; two renders give the same frames; nothing in the range is black;
+/// with music only the composition's tail fade is.
+#[test]
+fn a_shape_split_opens_each_slot_on_its_beat_identically_twice() {
+    let Some(engine_dir) = test_engine() else {
+        return;
+    };
+    let home = scratch();
+    let dir = home.path();
+    let colours: [[u8; 3]; 6] = [
+        [255, 0, 0],
+        [0, 255, 0],
+        [0, 0, 255],
+        [255, 255, 0],
+        [0, 255, 255],
+        [255, 0, 255],
+    ];
+    let slots: Vec<SlotSpec> = colours
+        .iter()
+        .map(|c| {
+            let hex = format!("{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
+            let path = dir.join(format!("{hex}.mp4"));
+            ffmpeg(&[
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c=0x{hex}:s=360x640:r=30:d=2"),
+                "-pix_fmt",
+                "yuv420p",
+                path.to_str().unwrap(),
+            ]);
+            clip_slot(&path, 1.0, json!("cut"))
+        })
+        .collect();
+    let project = write_project(dir, (360, 640), "pad", &slots);
+    let mut v = saved(&project);
+    v["version"] = json!(4);
+    v["effects"] = json!([{"effect": "shape-split", "version": 1, "first": 2, "last": 6,
+                           "params": {"shapes": ["wedge", "slice", "slice", "iris"]}}]);
+    std::fs::write(&project, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+
+    let mut mcp = engine_mcp(dir, &engine_dir);
+    let first = render_aside(&mut mcp, &project, "hyperframes", false, "first");
+    let again = render_aside(&mut mcp, &project, "hyperframes", false, "again");
+    assert_eq!(framemd5(&first), framemd5(&again), "two renders differ");
+
+    // Per slot of the range: its index, reel start, opening seconds, a
+    // point well inside its final shape and off every stroke, and one near
+    // where it grows from (None for the base, which cuts in whole, and for
+    // the iris, whose expo-in-out start is too slow to show in a frame or
+    // two).
+    type Opening = (usize, f64, f64, (u32, u32), Option<(u32, u32)>);
+    let openings: [Opening; 5] = [
+        (1, 1.0, 0.0, (180, 320), None),
+        // The wedge fans out from the anti-diagonal.
+        (2, 2.0, 0.32, (300, 560), Some((200, 300))),
+        // Two slices: the left one opens down from the top, the right one
+        // up from the bottom.
+        (3, 3.0, 0.32, (72, 320), Some((72, 40))),
+        (4, 4.0, 0.32, (288, 320), Some((288, 600))),
+        // The iris opens from the centre.
+        (5, 5.0, 0.55, (180, 320), None),
+    ];
+    for (slot, at, secs, (x, y), early) in openings {
+        let colour = colours[slot];
+        let start = (at * 30.0).round() as u32;
+        let before = pixel_at_frame(&first, start - 1, x, y);
+        assert!(
+            !near(before, colour, 12),
+            "slot {} shows at frame {} before its start: {before:?}",
+            slot + 1,
+            start - 1
+        );
+        let open = ((at + secs) * 30.0).ceil() as u32 + 1;
+        let after = pixel_at_frame(&first, open, x, y);
+        assert!(
+            near(after, colour, 12),
+            "slot {}: frame {open} at ({x}, {y}) is {after:?}, want {colour:?}",
+            slot + 1
+        );
+        if let Some((ex, ey)) = early {
+            let shown = (start + 1..=start + 2)
+                .any(|n| near(pixel_at_frame(&first, n, ex, ey), colour, 12));
+            assert!(
+                shown,
+                "slot {} has not appeared at ({ex}, {ey}) by frame {}",
+                slot + 1,
+                start + 2
+            );
+        }
+    }
+    let blacks = black_starts(&first);
+    assert!(blacks.is_empty(), "black at {blacks:?}");
+
+    // With music the picture fades in the composition over the last 0.5 s,
+    // the range ending the reel.
+    let track = dir.join("track.wav");
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=44100:duration=7",
+        track.to_str().unwrap(),
+    ]);
+    v["audio"] = json!(track);
+    std::fs::write(&project, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    let music = render_aside(&mut mcp, &project, "hyperframes", false, "music");
+    let blacks = black_starts(&music);
+    assert!(
+        blacks.iter().all(|&s| s >= 5.5 - 1.0 / 30.0),
+        "black outside the tail fade at {blacks:?}"
+    );
+    let end = pixel_at_frame(&music, 179, 180, 320);
+    assert!(end.iter().all(|&c| c < 64), "the last frame is {end:?}");
 }
