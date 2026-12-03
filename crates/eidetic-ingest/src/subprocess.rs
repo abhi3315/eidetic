@@ -592,8 +592,10 @@ mod group_tests {
         panic!("stub never wrote {name}");
     }
 
-    /// Exists and is not a zombie (an orphan's reaping by init is
-    /// asynchronous, and a zombie runs nothing).
+    /// Exists and has not exited (an orphan's reaping by init is
+    /// asynchronous: a killed process shows as a zombie, `Z`, then briefly as
+    /// dead, `X`, while it is released, and `kill(pid, 0)` still succeeds for
+    /// both; neither runs anything).
     fn running(pid: libc::pid_t) -> bool {
         // SAFETY: signal 0 only checks for existence; no pointers.
         if unsafe { libc::kill(pid, 0) } != 0 {
@@ -602,7 +604,7 @@ mod group_tests {
         match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
             Ok(stat) => !stat
                 .rsplit_once(')')
-                .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
+                .is_some_and(|(_, rest)| rest.trim_start().starts_with(['Z', 'X'])),
             // No /proc (macOS): kill(pid, 0) is all there is.
             Err(_) => !Path::new("/proc/self").exists(),
         }
