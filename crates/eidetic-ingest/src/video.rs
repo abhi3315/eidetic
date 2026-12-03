@@ -64,6 +64,9 @@ pub struct VideoProbe {
     /// transfer, which every iPhone since the 12 records by default. Decoded
     /// as-is it looks washed out and grey; see [`hdr_to_sdr`].
     pub hdr: bool,
+    /// The video stream's colour matrix as ffprobe names it (`bt709`,
+    /// `bt470bg`, `smpte170m`, ...); `None` when the file does not say.
+    pub color_space: Option<String>,
 }
 
 /// The filter chain that tone-maps an HDR picture to SDR BT.709: linearise,
@@ -229,6 +232,10 @@ fn parse_probe(json: &serde_json::Value) -> VideoProbe {
             Some("smpte2084" | "arib-std-b67")
         )
     });
+    let color_space = video_stream
+        .and_then(|s| s["color_space"].as_str())
+        .filter(|c| !c.is_empty() && *c != "unknown")
+        .map(str::to_string);
     let (video_codec, width, height, frame_rate, rotation_cw) = match video_stream {
         Some(s) => {
             let rotation = stream_rotation(s);
@@ -272,6 +279,7 @@ fn parse_probe(json: &serde_json::Value) -> VideoProbe {
         frame_rate,
         rotation_cw,
         hdr,
+        color_space,
     }
 }
 

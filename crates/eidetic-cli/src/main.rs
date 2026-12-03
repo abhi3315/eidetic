@@ -12,6 +12,8 @@ use clap::{Parser, Subcommand};
 use eidetic_core::Config;
 use eidetic_ingest::ImportOutcome;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::{mpsc, oneshot};
 use tracing_subscriber::EnvFilter;
 
@@ -225,6 +227,11 @@ enum Command {
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=9))]
         variations: u32,
 
+        /// Renderer: auto (ffmpeg today), ffmpeg, or hyperframes (the
+        /// optional effects engine; needs `eidetic engine install`).
+        #[arg(long, default_value = "auto", value_parser = reel::Engine::parse)]
+        engine: reel::Engine,
+
         /// Print the cut list without rendering.
         #[arg(long)]
         dry_run: bool,
@@ -370,6 +377,11 @@ enum ReelAction {
         /// <output>.otio (opens in Kdenlive 25.04+ / Resolve 18.5+).
         #[arg(long, value_name = "FORMAT")]
         export: Option<String>,
+
+        /// Renderer: auto (ffmpeg today), ffmpeg, or hyperframes (the
+        /// optional effects engine; needs `eidetic engine install`).
+        #[arg(long, default_value = "auto", value_parser = reel::Engine::parse)]
+        engine: reel::Engine,
 
         /// Apply and save the edits and print the new cut list, but skip
         /// the render.
@@ -1488,6 +1500,7 @@ async fn main() -> anyhow::Result<()> {
                     reorder,
                     output,
                     export,
+                    engine,
                     dry_run,
                 }),
             ..
@@ -1505,6 +1518,7 @@ async fn main() -> anyhow::Result<()> {
                 reorder,
                 output,
                 export.as_deref(),
+                engine,
                 dry_run,
             )
             .await?;
@@ -1526,6 +1540,7 @@ async fn main() -> anyhow::Result<()> {
             export,
             min_sharpness,
             variations,
+            engine,
             dry_run,
         } => {
             // clap excuses `requires` here once the prompt is present, so
@@ -1568,6 +1583,10 @@ async fn main() -> anyhow::Result<()> {
             }
 
             let config = Config::from_env()?;
+            // Before planning, so a missing engine loads no model.
+            if !dry_run {
+                engine.check_installed(&config.paths.cache_dir)?;
+            }
             let spec = project::ReelSpec {
                 prompt,
                 recipe,
@@ -1607,8 +1626,10 @@ async fn main() -> anyhow::Result<()> {
                 }
                 let target = proj.render_target(preview);
                 println!("Rendering {}x{} @ 30fps…", target.width, target.height);
-                project::render_project(proj, &target, &config.paths.cache_dir).await?;
-                println!("Wrote {}", target.path.display());
+                let written = target.path.clone();
+                let interrupted =
+                    render_stoppable(proj, target, &config.paths.cache_dir, engine).await?;
+                println!("Wrote {}", written.display());
 
                 // Every render persists its cut list (goals-v0.8.md phase
                 // 0): the project file is what `reel edit` and agents
@@ -1619,6 +1640,9 @@ async fn main() -> anyhow::Result<()> {
                 if let Some(otio_path) = export_path(export.as_deref(), &proj.output)? {
                     otio::export(proj, &otio_path)?;
                     println!("OTIO    {}", otio_path.display());
+                }
+                if interrupted {
+                    anyhow::bail!("interrupted (Ctrl-C); stopped after this reel");
                 }
             }
             if preview && !dry_run {
@@ -1638,7 +1662,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Engine { action } => {
             use eidetic_render::engine::{self, EngineState};
             let config = Config::from_env()?;
-            let dir = engine::engine_dir(&config.paths);
+            let dir = engine::engine_dir(&config.paths.cache_dir);
             match action {
                 EngineAction::Status => {
                     let s = tokio::task::spawn_blocking(move || engine::status(&dir)).await?;
@@ -1673,25 +1697,12 @@ async fn main() -> anyhow::Result<()> {
                         engine::HYPERFRAMES_VERSION,
                         dir.display()
                     );
-                    let mut job = tokio::task::spawn_blocking(move || engine::install(&dir));
-                    let (result, interrupted) = tokio::select! {
-                        joined = &mut job => (joined?, false),
-                        _ = tokio::signal::ctrl_c() => {
-                            // The engine's processes lead their own groups, so
-                            // the terminal's Ctrl-C missed them. Keep killing
-                            // until the install returns: each later step would
-                            // start a fresh group.
-                            let joined = loop {
-                                eidetic_ingest::subprocess::kill_running_groups();
-                                tokio::select! {
-                                    joined = &mut job => break joined?,
-                                    _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
-                                }
-                            };
-                            (joined, true)
-                        }
-                    };
-                    let installed = match result {
+                    let (joined, interrupted) =
+                        kill_groups_on_ctrl_c(tokio::task::spawn_blocking(move || {
+                            engine::install(&dir)
+                        }))
+                        .await;
+                    let installed = match joined? {
                         Ok(installed) => installed,
                         // The marker is written last, so a failed install
                         // never counts as installed.
@@ -2399,6 +2410,7 @@ async fn reel_edit(
     reorder: Option<String>,
     output: Option<PathBuf>,
     export: Option<&str>,
+    engine: reel::Engine,
     dry_run: bool,
 ) -> anyhow::Result<()> {
     use anyhow::Context;
@@ -2461,6 +2473,12 @@ async fn reel_edit(
 
     let mut proj = project::ReelProject::load(project_path)?;
     let config = Config::from_env()?;
+    // Before the edit, so a missing engine saves nothing. A joint the
+    // engine cannot draw is refused only by the render, after the edit is
+    // saved: whether it fits depends on the edited cut.
+    if !dry_run {
+        engine.check_installed(&config.paths.cache_dir)?;
+    }
     project::apply_ops(&mut proj, &ops, &config).await?;
 
     let render_output = output.unwrap_or_else(|| proj.output.clone());
@@ -2486,9 +2504,83 @@ async fn reel_edit(
     }
 
     println!("Rendering {}x{} @ 30fps…", proj.width, proj.height);
-    project::render_project(&proj, &proj.render_target(false), &config.paths.cache_dir).await?;
+    let target = proj.render_target(false);
+    let interrupted = render_stoppable(&proj, target, &config.paths.cache_dir, engine).await?;
     println!("Wrote {}", proj.output.display());
+    if interrupted {
+        anyhow::bail!("interrupted (Ctrl-C) after the render had finished");
+    }
     Ok(())
+}
+
+/// Render `proj` to `target` with `engine`. An effects-engine render stops
+/// on Ctrl-C: its processes lead their own groups, which the terminal's
+/// Ctrl-C misses, so they are killed here, and the render may not publish
+/// after it (any earlier file at the target stays). `Ok(true)` means Ctrl-C
+/// came only once the render had been published; a Ctrl-C that arrived
+/// since an earlier effects-engine render (between variations, say) stops
+/// this one before it starts. Other engines keep Ctrl-C's default until an
+/// effects-engine render has taken it over: it ends the process.
+async fn render_stoppable(
+    proj: &project::ReelProject,
+    mut target: project::RenderTarget,
+    cache_dir: &std::path::Path,
+    engine: reel::Engine,
+) -> anyhow::Result<bool> {
+    anyhow::ensure!(
+        !CTRL_C.load(Ordering::SeqCst),
+        "interrupted (Ctrl-C) before rendering {}",
+        target.path.display()
+    );
+    if engine != reel::Engine::Hyperframes {
+        project::render_project(proj, &target, cache_dir, engine).await?;
+        return Ok(false);
+    }
+    let earlier = target.before_publish.take();
+    target.before_publish = Some(Arc::new(move || {
+        anyhow::ensure!(!CTRL_C.load(Ordering::SeqCst), "interrupted (Ctrl-C)");
+        earlier.as_ref().map_or(Ok(()), |check| check())
+    }));
+    let render = project::render_project(proj, &target, cache_dir, engine);
+    match kill_groups_on_ctrl_c(render).await {
+        (Err(e), true) => Err(e.context("render interrupted (Ctrl-C)")),
+        (result, interrupted) => result.map(|()| interrupted),
+    }
+}
+
+/// Set by the listener [`watch_ctrl_c`] starts, once Ctrl-C has arrived.
+static CTRL_C: AtomicBool = AtomicBool::new(false);
+
+/// Take Ctrl-C over for the rest of the process: tokio keeps its handler
+/// once installed, so from then on a Ctrl-C only sets [`CTRL_C`], also
+/// between renders. Starts the listener once.
+fn watch_ctrl_c() {
+    static WATCHING: std::sync::Once = std::sync::Once::new();
+    WATCHING.call_once(|| {
+        tokio::spawn(async {
+            while tokio::signal::ctrl_c().await.is_ok() {
+                CTRL_C.store(true, Ordering::SeqCst);
+            }
+        });
+    });
+}
+
+/// Run `fut`, and once Ctrl-C has arrived kill the effects engine's process
+/// groups every 100 ms until it returns: they lead their own groups, so the
+/// terminal's Ctrl-C misses them, and each later engine step starts a fresh
+/// one. Returns `fut`'s output and whether Ctrl-C had arrived.
+async fn kill_groups_on_ctrl_c<F: std::future::Future>(fut: F) -> (F::Output, bool) {
+    watch_ctrl_c();
+    tokio::pin!(fut);
+    loop {
+        if CTRL_C.load(Ordering::SeqCst) {
+            eidetic_ingest::subprocess::kill_running_groups();
+        }
+        tokio::select! {
+            out = &mut fut => return (out, CTRL_C.load(Ordering::SeqCst)),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+        }
+    }
 }
 
 /// `eidetic embed --backfill-sideways`: score embedded video moments of the

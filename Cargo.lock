@@ -1125,7 +1125,6 @@ dependencies = [
 name = "eidetic-render"
 version = "0.9.0"
 dependencies = [
- "eidetic-core",
  "eidetic-ingest",
  "libc",
  "serde_json",

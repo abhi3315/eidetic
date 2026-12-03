@@ -1517,11 +1517,12 @@ pub fn preview_path(output: &Path) -> PathBuf {
 
 /// Render a project's cut list to `target` (see
 /// [`ReelProject::render_target`]), tagged with the project's id, working
-/// in `cache_dir` (see [`reel::render`]).
+/// in `cache_dir`, with `engine` (see [`reel::render`]).
 pub async fn render_project(
     proj: &ReelProject,
     target: &RenderTarget,
     cache_dir: &Path,
+    engine: reel::Engine,
 ) -> Result<()> {
     let (w, h) = (target.width, target.height);
     let fit = reel::Fit::parse(&proj.frame, proj.height > proj.width)?;
@@ -1574,7 +1575,7 @@ pub async fn render_project(
             start: audio_start,
         });
         reel::render(
-            &slots, &output, w, h, fit, look, music, &publish, &cache_dir,
+            &slots, &output, w, h, fit, look, music, &publish, &cache_dir, engine,
         )
     })
     .await

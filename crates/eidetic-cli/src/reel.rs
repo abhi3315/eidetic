@@ -20,6 +20,7 @@ use eidetic_core::AssetId;
 use eidetic_db::SearchResult;
 use eidetic_ingest::beats::BeatGrid;
 use eidetic_ingest::subprocess::{self, Budget};
+use eidetic_render::{compose, engine};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -236,6 +237,41 @@ impl Look {
 
     pub fn is_natural(&self) -> bool {
         *self == Look::Natural
+    }
+}
+
+/// Which renderer turns a project into its mp4. The project file does not
+/// record it: every engine renders the same cut.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum Engine {
+    /// The ffmpeg engine, until projects can hold effects only the
+    /// effects engine draws.
+    #[default]
+    Auto,
+    /// ffmpeg's concat and xfade join.
+    Ffmpeg,
+    /// The optional HyperFrames effects engine (`eidetic engine install`).
+    Hyperframes,
+}
+
+impl Engine {
+    pub const NAMES: &'static str = "auto, ffmpeg, hyperframes";
+
+    pub fn parse(s: &str) -> Result<Engine> {
+        serde_json::from_value(serde_json::Value::String(s.to_string()))
+            .map_err(|_| anyhow::anyhow!("unknown engine {s:?}; valid: {}", Engine::NAMES))
+    }
+
+    /// Fail, naming `eidetic engine install`, when this engine needs the
+    /// effects engine and it is not installed under `cache_dir`.
+    pub fn check_installed(self, cache_dir: &Path) -> Result<()> {
+        if self == Engine::Hyperframes {
+            engine::require_installed(&engine::engine_dir(cache_dir))?;
+        }
+        Ok(())
     }
 }
 
@@ -572,17 +608,6 @@ impl Transition {
         }
     }
 
-    /// The ffmpeg xfade `transition` name.
-    fn xfade_name(self) -> &'static str {
-        match self {
-            Transition::Cut => "fade", // unreachable in practice; secs() == 0
-            Transition::Crossfade { .. } => "fade",
-            Transition::DipToBlack { .. } => "fadeblack",
-            Transition::Slide { .. } => "slideleft",
-            Transition::Whip { .. } => "slideright",
-        }
-    }
-
     /// Parse an edit-op style name, e.g. `crossfade` or `crossfade:0.8`
     /// (seconds suffix optional; each style has a tasteful default).
     pub fn parse(spec: &str) -> Result<Transition> {
@@ -622,6 +647,18 @@ impl Transition {
             );
         }
         Ok(t)
+    }
+}
+
+impl From<Transition> for compose::Joint {
+    fn from(t: Transition) -> Self {
+        match t {
+            Transition::Cut => compose::Joint::Cut,
+            Transition::Crossfade { .. } => compose::Joint::Crossfade,
+            Transition::DipToBlack { .. } => compose::Joint::DipToBlack,
+            Transition::Slide { .. } => compose::Joint::Slide,
+            Transition::Whip { .. } => compose::Joint::Whip,
+        }
     }
 }
 
@@ -991,6 +1028,9 @@ const SEGMENT_BUDGET: Budget = Budget::new(Duration::from_secs(300), 60.0);
 const JOIN_BUDGET: Budget = Budget::new(Duration::from_secs(300), 30.0);
 /// Laying the track under the joined video (video stream copied).
 const MUX_BUDGET: Budget = Budget::new(Duration::from_secs(120), 5.0);
+/// The effects engine's whole render: a headless browser draws every frame
+/// and ffmpeg encodes them.
+const ENGINE_BUDGET: Budget = Budget::new(Duration::from_secs(600), 60.0);
 /// What a render stamps into its output, and what must still hold before
 /// the output is replaced.
 #[derive(Default)]
@@ -1013,6 +1053,12 @@ pub struct Publish<'a> {
 ///
 /// The segments and other intermediates live in a `reel-*` directory under
 /// `<cache_dir>/render/`, removed when the render ends either way.
+///
+/// `engine` picks the join: ffmpeg's concat/xfade (`auto`, `ffmpeg`), or
+/// the effects engine composing ProRes segments (`hyperframes`), which is
+/// checked for, and for joints it cannot draw, before any segment is
+/// encoded. A failed effects-engine render keeps its `comp-*` composition
+/// under `<cache_dir>/render/`, named in the error and safe to delete.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     slots: &[Slot],
@@ -1024,12 +1070,18 @@ pub fn render(
     audio: Option<Music<'_>>,
     publish: &Publish<'_>,
     cache_dir: &Path,
+    engine: Engine,
 ) -> Result<()> {
     let Some(ffmpeg) = eidetic_ingest::video::ffmpeg() else {
         bail!("ffmpeg not found; install it (or set EIDETIC_FFMPEG_PATH) to render reels");
     };
     if slots.is_empty() {
         bail!("nothing matched confidently enough to cut a reel");
+    }
+    let effects = engine == Engine::Hyperframes;
+    if effects {
+        engine.check_installed(cache_dir)?;
+        refuse_nested_joints(slots)?;
     }
 
     // Off /tmp, often a small tmpfs: a long reel's segments add up.
@@ -1065,15 +1117,22 @@ pub fn render(
             fit,
             look,
             audio.is_some(),
-            SegmentCodec::H264,
+            if effects {
+                SegmentCodec::ProRes
+            } else {
+                SegmentCodec::H264
+            },
             workdir.path(),
         )?);
     }
 
     let total = total_secs(slots);
-    let silent = match audio {
-        None => staged.clone(),
-        Some(_) => workdir.path().join("silent.mp4"),
+    // The ffmpeg joins can write the tag themselves; the effects engine
+    // cannot, so its output always passes through one more ffmpeg run.
+    let silent = if audio.is_none() && !effects {
+        staged.clone()
+    } else {
+        workdir.path().join("silent.mp4")
     };
     let join_deadline = JOIN_BUDGET.deadline(Some(total));
     // Every ffmpeg run that can write `staged` sets the tag; on the silent
@@ -1082,7 +1141,32 @@ pub fn render(
         .tag
         .map(|t| vec!["-metadata".into(), format!("comment={t}")])
         .unwrap_or_default();
-    if seg_paths.iter().all(|(_, fade)| *fade == 0.0) {
+    if effects {
+        let timeline = compose::Timeline {
+            width,
+            height,
+            fps: 30,
+            segments: seg_paths
+                .iter()
+                .zip(slots)
+                .map(|((path, extra), slot)| compose::Segment {
+                    path: path.clone(),
+                    visible: slot.duration,
+                    extra: *extra,
+                    joint: slot.transition_in.into(),
+                })
+                .collect(),
+        };
+        // The composition shares `render_root` with the segments, so they
+        // are hard-linked into it, not copied.
+        compose::render(
+            &timeline,
+            &engine::engine_dir(cache_dir),
+            &render_root,
+            &silent,
+            ENGINE_BUDGET.deadline(Some(total)),
+        )?;
+    } else if seg_paths.iter().all(|(_, fade)| *fade == 0.0) {
         concat_copy(
             ffmpeg,
             &seg_paths,
@@ -1122,6 +1206,20 @@ pub fn render(
         )
         .context("ffmpeg audio mux failed")?;
         note_stderr("audio mux", &done.stderr);
+    } else if effects {
+        let done = subprocess::run(
+            Command::new(ffmpeg)
+                .args(["-y", "-v", "error"])
+                .arg("-i")
+                .arg(&silent)
+                .args(["-map", "0:v", "-c", "copy"])
+                .args(&tag)
+                .arg(&staged),
+            &silent,
+            MUX_BUDGET.deadline(Some(total)),
+        )
+        .context("ffmpeg tag remux failed")?;
+        note_stderr("tag remux", &done.stderr);
     }
     if let Some(check) = publish.check {
         check()?;
@@ -1138,7 +1236,6 @@ pub enum SegmentCodec {
     H264,
     /// 10-bit ProRes 422 HQ, BT.709 limited range, for an engine that
     /// composes the segments itself.
-    #[cfg_attr(not(test), allow(dead_code))] // no render engine composes ProRes yet
     ProRes,
 }
 
@@ -1188,6 +1285,12 @@ pub fn prepare_segment(
     Ok((seg_path, overlap))
 }
 
+/// An SDR video whose file names no colour matrix, at HD size or above.
+fn untagged_hd(p: &eidetic_ingest::video::VideoProbe) -> bool {
+    let short_side = p.width.zip(p.height).map(|(w, h)| w.min(h));
+    !p.hdr && p.color_space.is_none() && short_side.is_some_and(|s| s >= 720)
+}
+
 /// The ffmpeg run [`prepare_segment`] makes for slot `i`, given the slot's
 /// `probe` (videos only), with the segment path and its overlap.
 #[allow(clippy::too_many_arguments)]
@@ -1220,6 +1323,17 @@ fn segment_command(
         ),
         SlotKind::Video | SlotKind::PhotoScenic => still_filter(slot, width, height, fit),
     };
+    // ProRes segments end converted to the BT.709 matrix (below), and every
+    // conversion on the way reads an untagged frame as BT.601, swscale's
+    // default. Untagged HD video is BT.709 by convention (what players
+    // assume), so it is declared so first: read as BT.601, a red of
+    // (192, 48, 32) came out (174, 30, 30). SD stays BT.601.
+    if codec == SegmentCodec::ProRes
+        && slot.kind == SlotKind::Video
+        && probe.is_some_and(untagged_hd)
+    {
+        vf.insert_str(0, "setparams=colorspace=bt709,");
+    }
     // After the framing, so the tone map runs at output size: on 4K60
     // iPhone footage, at full size it took a segment 2.5x as long, after
     // the scale 7% longer. Left as decoded, an HDR segment came out grey,
@@ -1242,10 +1356,16 @@ fn segment_command(
     // synthetic test sources are always 1:1 already).
     // Limited range out of every segment (see DELIVERY_PIX_FMT): JPEG
     // sources decode full-range, and the range must be converted, not
-    // just retagged.
+    // just retagged. ProRes segments are tagged BT.709 below, so their
+    // data is converted to the BT.709 matrix here too: from BT.601 sources
+    // (SD video, JPEG stills, read by their own tags) and from RGB frames
+    // (RGB-only grades, PNG stills), which would otherwise be encoded with
+    // swscale's BT.601 default.
     vf.push_str(match codec {
         SegmentCodec::H264 => ",scale=out_range=tv,format=yuv420p,setsar=1",
-        SegmentCodec::ProRes => ",scale=out_range=tv,format=yuv422p10le,setsar=1",
+        SegmentCodec::ProRes => {
+            ",scale=out_range=tv:out_color_matrix=bt709,format=yuv422p10le,setsar=1"
+        }
     });
     // Dip-to-black as an ENDING is the one place it always earns its
     // keep: with music, the video tail fades with the audio's fade.
@@ -1262,7 +1382,7 @@ fn segment_command(
     // prores_ks writes the frame's own colour properties, not the
     // -color_* flags, so the frames are retagged BT.709 last: without it
     // an HLG source came out tagged HLG/BT.2020. This only tags: the tone
-    // map converts HDR sources to BT.709, SDR ones keep their matrix.
+    // map converts HDR sources to BT.709, the scale above SDR ones.
     if codec == SegmentCodec::ProRes {
         vf.push_str(",setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv");
     }
@@ -1382,13 +1502,12 @@ fn xfade_chain(
     for i in 1..seg_paths.len() {
         let out = format!("v{i}");
         let fade = seg_paths[i - 1].1;
-        if fade > 0.0 {
-            let name = slots[i].transition_in.xfade_name();
-            graph.push_str(&format!(
+        // The effects engine's composition draws the same xfade per joint.
+        match compose::Joint::from(slots[i].transition_in).xfade_name() {
+            Some(name) if fade > 0.0 => graph.push_str(&format!(
                 "[{acc}][s{i}]xfade=transition={name}:duration={fade:.3}:offset={offset:.3}[{out}];"
-            ));
-        } else {
-            graph.push_str(&format!("[{acc}][s{i}]concat=n=2:v=1:a=0[{out}];"));
+            )),
+            _ => graph.push_str(&format!("[{acc}][s{i}]concat=n=2:v=1:a=0[{out}];")),
         }
         offset += slots[i].duration;
         acc = out;
@@ -1432,6 +1551,29 @@ fn extendable_secs(
             .min(want),
     };
     if avail < 0.15 { 0.0 } else { avail }
+}
+
+/// Refuse, before anything is encoded, a joint the effects engine cannot
+/// draw: one that outlasts the slot it enters, so it would overlap the next
+/// joint (ffmpeg nests two xfades there). Probes only the video slots that
+/// feed such a joint, since their real overlap may be shorter.
+fn refuse_nested_joints(slots: &[Slot]) -> Result<()> {
+    for i in 1..slots.len() {
+        let want = slots[i].transition_in.secs();
+        // The overlap never exceeds the transition asked for, so only these
+        // joints can fail the check, and only their video slots need a probe.
+        if compose::check_joint(i + 1, want, slots[i].duration).is_ok() {
+            continue;
+        }
+        let prev = &slots[i - 1];
+        let probe = match prev.kind {
+            SlotKind::Video => eidetic_ingest::video::probe(&prev.source).ok().flatten(),
+            SlotKind::Photo | SlotKind::PhotoScenic => None,
+        };
+        let overlap = extendable_secs(prev, want, probe.as_ref());
+        compose::check_joint(i + 1, overlap, slots[i].duration)?;
+    }
+    Ok(())
 }
 
 /// Shortest span a cut may make; absorbs very fast tempi.
@@ -3800,6 +3942,7 @@ mod tests {
             None,
             &untagged,
             cache.path(),
+            Engine::Ffmpeg,
         )
         .unwrap_err();
         assert!(err.to_string().contains("segment 2"), "{err:#}");
@@ -3838,6 +3981,7 @@ mod tests {
             }),
             &untagged,
             cache.path(),
+            Engine::Ffmpeg,
         )
         .unwrap_err();
         assert!(err.to_string().contains("audio mux"), "{err:#}");
@@ -3861,6 +4005,7 @@ mod tests {
             None,
             &vetoed,
             cache.path(),
+            Engine::Ffmpeg,
         )
         .unwrap_err();
         assert!(err.to_string().contains("not yours"), "{err:#}");
@@ -3878,6 +4023,7 @@ mod tests {
             None,
             &untagged,
             cache.path(),
+            Engine::Ffmpeg,
         )
         .unwrap();
         let probe = eidetic_ingest::video::probe(&output)
@@ -3944,6 +4090,7 @@ mod tests {
                 }),
                 &tagged,
                 cache.path(),
+                Engine::Ffmpeg,
             )
             .unwrap();
             assert_eq!(comment(&out), "eidetic-project:test", "audio {audio:?}");
@@ -4097,7 +4244,8 @@ mod tests {
         // The retag comes after the fade, the last step that writes frames.
         assert!(
             vf(&cmd).ends_with(
-                ",scale=out_range=tv,format=yuv422p10le,setsar=1,fade=t=out:st=0.250:d=0.250,\
+                ",scale=out_range=tv:out_color_matrix=bt709,format=yuv422p10le,setsar=1,\
+                 fade=t=out:st=0.250:d=0.250,\
                  setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv"
             ),
             "{}",
@@ -4292,6 +4440,59 @@ mod tests {
     }
 
     #[test]
+    fn untagged_hd_video_keeps_its_colour_in_a_prores_segment() {
+        let Some(ffmpeg) = eidetic_ingest::video::ffmpeg() else {
+            eprintln!("skipping: ffmpeg not installed");
+            return;
+        };
+        let media = tempfile::tempdir().unwrap();
+        // BT.709-encoded red with every colour tag set to "unspecified", as
+        // many non-Apple phones and screen recorders write it.
+        let clip = media.path().join("untagged.mp4");
+        subprocess::run(
+            Command::new(ffmpeg)
+                .args(["-y", "-v", "error", "-f", "lavfi"])
+                .args(["-i", "color=c=0xC03020:s=1280x720:r=30:d=2"])
+                .args(["-vf", "scale=out_color_matrix=bt709,format=yuv420p"])
+                .args(["-c:v", "libx264", "-bsf:v"])
+                .arg("h264_metadata=colour_primaries=2:transfer_characteristics=2:matrix_coefficients=2")
+                .arg(&clip),
+            &clip,
+            Duration::from_secs(60),
+        )
+        .expect("ffmpeg makes an untagged clip");
+        let probe = eidetic_ingest::video::probe(&clip).unwrap().unwrap();
+        assert_eq!(probe.color_space, None, "the fixture is untagged");
+        assert!(untagged_hd(&probe));
+
+        let photo = synthetic_photo(media.path()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let info =
+            prepare_first_of_crossfade(&clip, &photo, (180, 320), SegmentCodec::ProRes, dir.path());
+        assert_bt709_prores(&info, "untagged");
+        let seg = dir.path().join("seg_000.mov");
+        let out = subprocess::run(
+            Command::new(ffmpeg)
+                .args(["-v", "error", "-i"])
+                .arg(&seg)
+                .args(["-frames:v", "1", "-vf"])
+                .arg("scale=in_color_matrix=bt709:in_range=tv,format=rgb24")
+                .args(["-f", "rawvideo", "-"]),
+            &seg,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let at = (160 * 180 + 90) * 3;
+        let rgb = &out.stdout[at..at + 3];
+        for (got, want) in rgb.iter().zip([192u8, 48, 32]) {
+            assert!(
+                got.abs_diff(want) <= 6,
+                "decoded {rgb:?}, want about (192, 48, 32)"
+            );
+        }
+    }
+
+    #[test]
     fn prores_segments_come_out_bt709_from_sdr_and_hlg() {
         let media = tempfile::tempdir().unwrap();
         let (Some(sdr), Some(hlg), Some(photo)) = (
@@ -4346,6 +4547,77 @@ mod tests {
             assert_eq!(vf(&cmd).contains("tonemap=hable"), probe.hdr, "{name}");
             assert_eq!(vf(&cmd).contains("zscale"), probe.hdr, "{name}");
         }
+    }
+
+    #[test]
+    fn prores_photo_segments_hold_bt709_colour_not_only_its_tags() {
+        let media = tempfile::tempdir().unwrap();
+        let Some(photo) = synthetic_photo(media.path()) else {
+            eprintln!("skipping: ffmpeg not installed");
+            return;
+        };
+        let ffmpeg = eidetic_ingest::video::ffmpeg().unwrap();
+        let (seg, _) = prepare_segment(
+            ffmpeg,
+            &[photo_slot(photo)],
+            0,
+            (64, 36),
+            Fit::Cover,
+            Look::Natural,
+            false,
+            SegmentCodec::ProRes,
+            media.path(),
+        )
+        .unwrap();
+        // Decoded with the BT.709 matrix named, not taken from the tags:
+        // pixels converted with BT.601 come back with green near 25.
+        let out = Command::new(ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&seg)
+            .args(["-frames:v", "1", "-vf"])
+            .arg("scale=in_color_matrix=bt709:in_range=tv,format=rgb24")
+            .args(["-f", "rawvideo", "-"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let at = (18 * 64 + 32) * 3;
+        let px = &out.stdout[at..at + 3];
+        assert!(
+            px[0] >= 240 && px[1] <= 12 && px[2] <= 12,
+            "red came out {px:?}"
+        );
+    }
+
+    #[test]
+    fn a_long_joint_is_refused_only_past_the_overlap_its_shot_has() {
+        let media = tempfile::tempdir().unwrap();
+        let (Some(clip), Some(photo)) = (
+            synthetic_clip(media.path(), false),
+            synthetic_photo(media.path()),
+        ) else {
+            eprintln!("skipping: ffmpeg/ffprobe not installed");
+            return;
+        };
+        let entered = Slot {
+            duration: 0.6,
+            transition_in: Transition::Crossfade { secs: 0.8 },
+            ..photo_slot(photo.clone())
+        };
+        // The 3 s clip cut from 0.5 s for 2.2 s has 0.3 s left past its
+        // out-point, so the 0.8 s crossfade overlaps only that much.
+        let clip_slot = Slot {
+            source: clip,
+            duration: 2.2,
+            ..video_at(AssetId::new(), 0.5)
+        };
+        refuse_nested_joints(&[clip_slot, entered.clone()]).unwrap();
+        // A photo extends as far as asked: the whole 0.8 s, past the 0.6 s.
+        let err = refuse_nested_joints(&[photo_slot(photo), entered]).unwrap_err();
+        assert!(err.to_string().contains("joint into segment 2"), "{err:#}");
     }
 
     #[test]
@@ -4420,6 +4692,7 @@ mod tests {
                 None,
                 publish,
                 cache.path(),
+                Engine::Ffmpeg,
             )
         };
         run(&slots, &watched).unwrap();

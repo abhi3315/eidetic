@@ -5,7 +5,6 @@
 //! in its own process group under a deadline.
 
 use crate::{Error, Result};
-use eidetic_core::Paths;
 use eidetic_ingest::subprocess::{self, Finished};
 use eidetic_ingest::video;
 use std::ffi::OsString;
@@ -36,9 +35,9 @@ const NPM_CI_DEADLINE: Duration = Duration::from_secs(15 * 60);
 const BROWSER_DEADLINE: Duration = Duration::from_secs(15 * 60);
 const QUERY_DEADLINE: Duration = Duration::from_secs(60);
 
-/// Where the engine lives for this configuration: `<cache_dir>/engine`.
-pub fn engine_dir(paths: &Paths) -> PathBuf {
-    paths.cache_dir.join("engine")
+/// Where the engine lives for a cache dir: `<cache_dir>/engine`.
+pub fn engine_dir(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("engine")
 }
 
 /// A finished [`install`].
@@ -188,10 +187,8 @@ pub fn run_render(
     output: &Path,
     deadline: Duration,
 ) -> Result<()> {
+    require_installed(engine_dir)?;
     let root = resolve_root(engine_dir)?;
-    if !is_installed(&root) {
-        return Err(Error::NotInstalled { dir: root });
-    }
     prepare_dirs(&root)?;
     let project = std::path::absolute(project_dir).map_err(io_at(project_dir))?;
     let output = std::path::absolute(output).map_err(io_at(output))?;
@@ -207,6 +204,16 @@ pub fn run_render(
                 "hyperframes render exited cleanly but wrote no output",
             ),
         });
+    }
+    Ok(())
+}
+
+/// Fail with [`Error::NotInstalled`] unless the pinned engine is installed
+/// in `engine_dir`. Reads a few files; runs nothing and writes nothing.
+pub fn require_installed(engine_dir: &Path) -> Result<()> {
+    let root = resolve_root(engine_dir)?;
+    if !is_installed(&root) {
+        return Err(Error::NotInstalled { dir: root });
     }
     Ok(())
 }
@@ -483,6 +490,18 @@ fn io_at(path: &Path) -> impl FnOnce(io::Error) -> Error + '_ {
     }
 }
 
+/// Lay out what [`is_installed`] checks in `root`, with `entry_js` as the
+/// CLI entry: an "engine" that runs whatever the test needs.
+#[cfg(test)]
+pub(crate) fn stub_install(root: &Path, entry_js: &str) {
+    let pkg = package_dir(root);
+    let entry = pkg.join(CLI_ENTRY);
+    std::fs::create_dir_all(entry.parent().expect("the entry is in a dir")).unwrap();
+    std::fs::write(&entry, entry_js).unwrap();
+    std::fs::write(pkg.join("package-lock.json"), PACKAGE_LOCK).unwrap();
+    std::fs::write(pkg.join(INSTALLED_MARKER), HYPERFRAMES_VERSION).unwrap();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -687,11 +706,13 @@ mod tests {
     fn a_marker_with_a_foreign_lockfile_is_not_installed() {
         let dir = tempfile::tempdir().unwrap();
         let pkg = package_dir(dir.path());
-        std::fs::create_dir_all(pkg.join("node_modules/hyperframes/bin")).unwrap();
-        std::fs::write(pkg.join(CLI_ENTRY), "").unwrap();
-        std::fs::write(pkg.join(INSTALLED_MARKER), HYPERFRAMES_VERSION).unwrap();
+        stub_install(dir.path(), "");
         std::fs::write(pkg.join("package-lock.json"), "{}").unwrap();
         assert!(!is_installed(dir.path()));
+        assert!(matches!(
+            require_installed(dir.path()),
+            Err(Error::NotInstalled { .. })
+        ));
         assert_eq!(status(dir.path()).engine, EngineState::NotInstalled);
         let err = run_render(
             dir.path(),
@@ -704,6 +725,7 @@ mod tests {
 
         std::fs::write(pkg.join("package-lock.json"), PACKAGE_LOCK).unwrap();
         assert!(is_installed(dir.path()), "the pinned lockfile counts");
+        require_installed(dir.path()).unwrap();
 
         // The CLI entry is empty: node prints no version and writes no
         // output, and without node nothing spawns. Neither may pass.
