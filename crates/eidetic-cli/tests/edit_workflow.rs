@@ -3221,16 +3221,17 @@ fn render_tool_takes_an_engine_and_reports_it() {
     assert_eq!(render_dir_listing(dir), Vec::<String>::new());
 }
 
-/// An "installed" engine in a hermetic home whose CLI exits 3: what
-/// `eidetic engine install` leaves, as far as the render can tell.
-fn failing_engine(home: &Path) {
+/// An "installed" engine in a hermetic home whose CLI is the ES module
+/// `entry_js`: what `eidetic engine install` leaves, as far as the render
+/// can tell.
+fn stub_engine(home: &Path, entry_js: &str) {
     let pkg = home.join(format!(
         "eidetic-cache/engine/hyperframes-{}",
         eidetic_render::engine::HYPERFRAMES_VERSION
     ));
     let bin = pkg.join("node_modules/hyperframes/bin");
     std::fs::create_dir_all(&bin).unwrap();
-    std::fs::write(bin.join("hyperframes.mjs"), "process.exit(3);\n").unwrap();
+    std::fs::write(bin.join("hyperframes.mjs"), entry_js).unwrap();
     std::fs::write(
         pkg.join("package-lock.json"),
         include_str!("../../eidetic-render/engine/package-lock.json"),
@@ -3263,7 +3264,7 @@ fn a_failed_effects_render_keeps_the_reel_and_names_its_composition() {
     mcp.call("render", json!({"project": project.to_str().unwrap()}))
         .unwrap();
     let reel = bytes(&output);
-    failing_engine(dir);
+    stub_engine(dir, "process.exit(3);\n");
 
     let err = render(&mut mcp).unwrap_err();
     assert!(!err.contains("not installed"), "{err}");
@@ -3287,8 +3288,10 @@ fn a_failed_effects_render_keeps_the_reel_and_names_its_composition() {
 
     // A transition longer than the shot it enters would overlap the next
     // joint: refused before anything is encoded, naming the ffmpeg engine.
+    // The first photo is gone, so encoding first would fail on segment 1.
     let mut v = saved(&project);
     v["slots"][1]["transition_in"] = json!({"crossfade": {"secs": 0.8}});
+    v["slots"][0]["source"] = json!(dir.join("gone.png"));
     std::fs::write(&project, serde_json::to_vec(&v).unwrap()).unwrap();
     let err = render(&mut mcp).unwrap_err();
     assert!(err.contains("joint into segment 2"), "{err}");
@@ -3297,6 +3300,110 @@ fn a_failed_effects_render_keeps_the_reel_and_names_its_composition() {
     assert_eq!(bytes(&output), reel);
     assert_eq!(render_litter(dir), Vec::<String>::new());
     assert_eq!(render_dir_listing(dir), Vec::<String>::new());
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_kills_an_effects_render_and_publishes_nothing() {
+    use std::time::{Duration, Instant};
+    if eidetic_ingest::video::ffmpeg().is_none() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    if Command::new("node").arg("--version").output().is_err() {
+        eprintln!("skipping: node not installed");
+        return;
+    }
+    let home = scratch();
+    let dir = home.path();
+    let project = two_photo_project(dir);
+    let p = project.to_str().unwrap();
+    let output = dir.join("reel.mp4");
+    let out = eidetic(dir, &["reel", "edit", p, "--engine", "ffmpeg"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let reel = bytes(&output);
+
+    // An engine that records its pid once it runs, then never finishes.
+    let started = dir.join("engine-started");
+    let writing = dir.join("engine-started.tmp");
+    stub_engine(
+        dir,
+        &format!(
+            "import {{ renameSync, writeFileSync }} from 'node:fs';\n\
+             writeFileSync({writing}, String(process.pid));\n\
+             renameSync({writing}, {started});\n\
+             setInterval(() => {{}}, 1000);\n",
+            writing = json!(writing),
+            started = json!(started),
+        ),
+    );
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_eidetic"));
+    cmd.args(["reel", "edit", p, "--engine", "hyperframes"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    hermetic(&mut cmd, dir);
+    let mut child = cmd.spawn().expect("run eidetic");
+    fn give_up(mut child: Child, why: &str) -> ! {
+        child.kill().ok();
+        let out = child.wait_with_output().unwrap();
+        panic!("{why}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let engine_pid = loop {
+        if let Ok(pid) = std::fs::read_to_string(&started) {
+            break pid.trim().to_string();
+        }
+        if Instant::now() > deadline || child.try_wait().unwrap().is_some() {
+            give_up(child, "the stub engine never started");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let sent = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success(), "kill -INT failed");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            give_up(child, "eidetic kept running after Ctrl-C");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let out = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("interrupted (Ctrl-C)"), "{stderr}");
+    assert_eq!(
+        bytes(&output),
+        reel,
+        "an interrupted render replaced the reel"
+    );
+    assert_eq!(render_litter(dir), Vec::<String>::new());
+
+    // The engine leads its own process group, out of the signal's reach:
+    // it must have been killed for the render, not left running.
+    let alive = || {
+        Command::new("kill")
+            .args(["-0", &engine_pid])
+            .stderr(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while alive() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !alive(),
+        "the engine (pid {engine_pid}) outlived the render"
+    );
 }
 
 // -- the two engines side by side (needs an installed effects engine) --------

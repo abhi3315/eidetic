@@ -8,7 +8,6 @@ authors.workspace = true
 description = "Effects rendering for Eidetic: the pinned HyperFrames engine and its compositions (ADR-0015)."
 
 [dependencies]
-eidetic-core = { path = "../eidetic-core" }
 # default-features = false keeps libheif out of --no-default-features builds.
 eidetic-ingest = { path = "../eidetic-ingest", default-features = false }
 thiserror = { workspace = true }

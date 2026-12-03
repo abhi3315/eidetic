@@ -608,17 +608,6 @@ impl Transition {
         }
     }
 
-    /// The ffmpeg xfade `transition` name.
-    fn xfade_name(self) -> &'static str {
-        match self {
-            Transition::Cut => "fade", // unreachable in practice; secs() == 0
-            Transition::Crossfade { .. } => "fade",
-            Transition::DipToBlack { .. } => "fadeblack",
-            Transition::Slide { .. } => "slideleft",
-            Transition::Whip { .. } => "slideright",
-        }
-    }
-
     /// Parse an edit-op style name, e.g. `crossfade` or `crossfade:0.8`
     /// (seconds suffix optional; each style has a tasteful default).
     pub fn parse(spec: &str) -> Result<Transition> {
@@ -1496,13 +1485,12 @@ fn xfade_chain(
     for i in 1..seg_paths.len() {
         let out = format!("v{i}");
         let fade = seg_paths[i - 1].1;
-        if fade > 0.0 {
-            let name = slots[i].transition_in.xfade_name();
-            graph.push_str(&format!(
+        // The effects engine's composition draws the same xfade per joint.
+        match compose::Joint::from(slots[i].transition_in).xfade_name() {
+            Some(name) if fade > 0.0 => graph.push_str(&format!(
                 "[{acc}][s{i}]xfade=transition={name}:duration={fade:.3}:offset={offset:.3}[{out}];"
-            ));
-        } else {
-            graph.push_str(&format!("[{acc}][s{i}]concat=n=2:v=1:a=0[{out}];"));
+            )),
+            _ => graph.push_str(&format!("[{acc}][s{i}]concat=n=2:v=1:a=0[{out}];")),
         }
         offset += slots[i].duration;
         acc = out;
@@ -4489,6 +4477,77 @@ mod tests {
             assert_eq!(vf(&cmd).contains("tonemap=hable"), probe.hdr, "{name}");
             assert_eq!(vf(&cmd).contains("zscale"), probe.hdr, "{name}");
         }
+    }
+
+    #[test]
+    fn prores_photo_segments_hold_bt709_colour_not_only_its_tags() {
+        let media = tempfile::tempdir().unwrap();
+        let Some(photo) = synthetic_photo(media.path()) else {
+            eprintln!("skipping: ffmpeg not installed");
+            return;
+        };
+        let ffmpeg = eidetic_ingest::video::ffmpeg().unwrap();
+        let (seg, _) = prepare_segment(
+            ffmpeg,
+            &[photo_slot(photo)],
+            0,
+            (64, 36),
+            Fit::Cover,
+            Look::Natural,
+            false,
+            SegmentCodec::ProRes,
+            media.path(),
+        )
+        .unwrap();
+        // Decoded with the BT.709 matrix named, not taken from the tags:
+        // pixels converted with BT.601 come back with green near 25.
+        let out = Command::new(ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&seg)
+            .args(["-frames:v", "1", "-vf"])
+            .arg("scale=in_color_matrix=bt709:in_range=tv,format=rgb24")
+            .args(["-f", "rawvideo", "-"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let at = (18 * 64 + 32) * 3;
+        let px = &out.stdout[at..at + 3];
+        assert!(
+            px[0] >= 240 && px[1] <= 12 && px[2] <= 12,
+            "red came out {px:?}"
+        );
+    }
+
+    #[test]
+    fn a_long_joint_is_refused_only_past_the_overlap_its_shot_has() {
+        let media = tempfile::tempdir().unwrap();
+        let (Some(clip), Some(photo)) = (
+            synthetic_clip(media.path(), false),
+            synthetic_photo(media.path()),
+        ) else {
+            eprintln!("skipping: ffmpeg/ffprobe not installed");
+            return;
+        };
+        let entered = Slot {
+            duration: 0.6,
+            transition_in: Transition::Crossfade { secs: 0.8 },
+            ..photo_slot(photo.clone())
+        };
+        // The 3 s clip cut from 0.5 s for 2.2 s has 0.3 s left past its
+        // out-point, so the 0.8 s crossfade overlaps only that much.
+        let clip_slot = Slot {
+            source: clip,
+            duration: 2.2,
+            ..video_at(AssetId::new(), 0.5)
+        };
+        refuse_nested_joints(&[clip_slot, entered.clone()]).unwrap();
+        // A photo extends as far as asked: the whole 0.8 s, past the 0.6 s.
+        let err = refuse_nested_joints(&[photo_slot(photo), entered]).unwrap_err();
+        assert!(err.to_string().contains("joint into segment 2"), "{err:#}");
     }
 
     #[test]

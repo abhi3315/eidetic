@@ -54,8 +54,9 @@ pub enum Joint {
 }
 
 impl Joint {
-    /// The xfade transition this joint reproduces; `renderAt` switches on it.
-    fn xfade_name(self) -> Option<&'static str> {
+    /// The xfade transition this joint reproduces (`None` for a cut). The
+    /// ffmpeg engine's join uses the same name, and `renderAt` switches on it.
+    pub fn xfade_name(self) -> Option<&'static str> {
         match self {
             Joint::Cut => None,
             Joint::Crossfade => Some("fade"),
@@ -654,7 +655,8 @@ console.log(JSON.stringify(out));
         let comp = tempfile::tempdir().unwrap();
         let p = src.path().join("seg.mov");
         std::fs::write(&p, b"x").unwrap();
-        // Joints at 1 s (dip, 0.8 s), 2 s (slide, 0.4 s), 3 s (whip, 0.4 s).
+        // Joints at 1 s (dip, 0.8 s), 2 s (slide, 0.4 s), 3 s (whip, 0.4 s),
+        // 4 s (crossfade, 0.5 s).
         let t = Timeline {
             width: 320,
             height: 180,
@@ -663,13 +665,14 @@ console.log(JSON.stringify(out));
                 segment(&p, 1.0, 0.8, Joint::Cut),
                 segment(&p, 1.0, 0.4, Joint::DipToBlack),
                 segment(&p, 1.0, 0.4, Joint::Slide),
-                segment(&p, 1.0, 0.0, Joint::Whip),
+                segment(&p, 1.0, 0.5, Joint::Whip),
+                segment(&p, 1.0, 0.0, Joint::Crossfade),
             ],
         };
         write(&t, comp.path()).unwrap();
         let html = std::fs::read_to_string(comp.path().join("index.html")).unwrap();
-        let times = [0.5, 1.2, 1.5, 2.2, 3.1, 3.9];
-        let Some(out) = run_render_at(&html, 4, &times) else {
+        let times = [0.5, 1.2, 1.5, 2.2, 3.1, 3.9, 4.1, 4.7];
+        let Some(out) = run_render_at(&html, 5, &times) else {
             return;
         };
         let at = |i: usize| &out[i];
@@ -686,7 +689,7 @@ console.log(JSON.stringify(out));
         let close = |a: f64, b: f64| (a - b).abs() < 1e-6;
 
         // Alone: only the first panel, untouched.
-        assert_eq!(opacity(0), [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(opacity(0), [1.0, 0.0, 0.0, 0.0, 0.0]);
         assert!(close(lift(0), 0.0) && at(0)["filter"] == "none", "{out}");
 
         // Dip, progress 0.75 and 0.375: the panels composite to wa * a +
@@ -697,25 +700,37 @@ console.log(JSON.stringify(out));
             let o = opacity(i);
             assert!(close(o[1], wb), "{i}: {o:?}");
             assert!(close((1.0 - o[1]) * o[0], wa), "{i}: {o:?}");
-            assert_eq!((o[2], o[3]), (0.0, 0.0));
+            assert_eq!((o[2], o[3], o[4]), (0.0, 0.0, 0.0));
             assert!(close(lift(i), (1.0 - wa - wb) * 16.0 / 219.0), "{out}");
             assert_eq!(at(i)["lift"][0], at(i)["lift"][2]);
             assert_eq!(at(i)["filter"], "url(#lift)");
         }
 
         // Slide at progress 0.5: z = 160; the incoming frame from the right.
-        assert_eq!(opacity(3), [0.0, 1.0, 1.0, 0.0]);
+        assert_eq!(opacity(3), [0.0, 1.0, 1.0, 0.0, 0.0]);
         assert_eq!(at(3)["x"][1], "translateX(-160px)");
         assert_eq!(at(3)["x"][2], "translateX(160px)");
         assert!(close(lift(3), 0.0) && at(3)["filter"] == "none");
 
         // Whip at progress 0.75: z = 240; the incoming frame from the left.
-        assert_eq!(opacity(4), [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(opacity(4), [0.0, 0.0, 1.0, 1.0, 0.0]);
         assert_eq!(at(4)["x"][2], "translateX(80px)");
         assert_eq!(at(4)["x"][3], "translateX(-240px)");
 
-        // After the last joint: the last panel alone, transforms reset.
-        assert_eq!(opacity(5), [0.0, 0.0, 0.0, 1.0]);
+        // Between joints: one panel alone, transforms reset.
+        assert_eq!(opacity(5), [0.0, 0.0, 0.0, 1.0, 0.0]);
         assert_eq!(at(5)["x"][3], "none");
+
+        // Crossfade at progress 0.8: the incoming panel at 1 - P over the
+        // outgoing one at full opacity, nothing moved, no lift.
+        let o = opacity(6);
+        assert_eq!(&o[..4], [0.0, 0.0, 0.0, 1.0]);
+        assert!(close(o[4], 0.2), "{o:?}");
+        assert_eq!(at(6)["x"][3], "none");
+        assert_eq!(at(6)["x"][4], "none");
+        assert!(close(lift(6), 0.0) && at(6)["filter"] == "none", "{out}");
+
+        // After the last joint: the last panel alone.
+        assert_eq!(opacity(7), [0.0, 0.0, 0.0, 0.0, 1.0]);
     }
 }
