@@ -2458,7 +2458,9 @@ pub async fn apply_ops(
     // Effects, in original slot numbers, then carried through the drops and
     // the reorder. Every length is final here (swaps keep them), so the
     // effects are checked against the edited cut list before a swap loads
-    // anything.
+    // anything: the ranges first, which is all the carrying needs, then the
+    // limits on the result, so a drop in the same batch can bring a range
+    // back inside them.
     let mut fx: Vec<EffectUse> = proj.effects.clone();
     // The op that set or added each use, kept in step with `fx`: those
     // are the uses whose footage is sampled below.
@@ -2485,15 +2487,14 @@ pub async fn apply_ops(
              remove_effect and add_effect, or remove it)"
         )
     };
-    // Ranges and lengths in the original numbering first (anchoring needs
-    // ranges inside the list), so slot counts and seconds must fit both
-    // before and after the edit; the rules that depend on order, joints and
-    // the shapes list only once the drops and the reorder are applied.
-    let secs: Vec<f64> = proj.slots.iter().map(|s| s.duration).collect();
-    effects::check_limits(&fx, &secs).map_err(refused)?;
+    // Only the ranges before the drops and the reorder (anchoring needs
+    // them inside the list), so a drop in the same batch can bring a range
+    // back inside its limits; slot counts, seconds, joints and the shapes
+    // list are checked once the edit is applied.
+    effects::check_ranges(&fx, n).map_err(refused)?;
     // Each text-behind-subject set, added or on a slot whose footage an op
     // changed, by its original 0-based slot (inside the list, now that the
-    // limits passed).
+    // ranges passed).
     let sampled: Vec<(usize, String)> = fx
         .iter()
         .zip(fresh)
@@ -3963,6 +3964,36 @@ mod tests {
             notes,
             ["effect 1 (title over slots 2-3) covered only dropped slots and was removed"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_drop_in_the_same_batch_can_bring_a_range_back_inside_its_limits() {
+        // Slots 2-3 run 3 + 4 s. Retimed to 9 + 4 = 13 s the title would be
+        // past its 12 s; dropping slot 3 in the same call leaves it at 9 s.
+        let mut p = four();
+        p.effects = vec![title("x", 2, 3)];
+        apply(
+            &mut p,
+            serde_json::json!([
+                {"op": "retime", "slot": 2, "secs": 9.0},
+                {"op": "drop", "slot": 3}
+            ]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(effect_ranges(&p), [(2, 2)]);
+
+        // Without the drop the batch is still refused.
+        let mut p = four();
+        p.effects = vec![title("x", 2, 3)];
+        let err = apply(
+            &mut p,
+            serde_json::json!([{"op": "retime", "slot": 2, "secs": 9.0}]),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("run 13.00 s"), "{err}");
     }
 
     #[tokio::test]

@@ -1393,6 +1393,12 @@ pub fn prepare_segment(
     Ok((seg_path, overlap))
 }
 
+/// An SDR video whose file names no colour matrix, at HD size or above.
+fn untagged_hd(p: &eidetic_ingest::video::VideoProbe) -> bool {
+    let short_side = p.width.zip(p.height).map(|(w, h)| w.min(h));
+    !p.hdr && p.color_space.is_none() && short_side.is_some_and(|s| s >= 720)
+}
+
 /// The ffmpeg run [`prepare_segment`] makes for slot `i`, given the slot's
 /// `probe` (videos only), with the segment path and its extra seconds.
 #[allow(clippy::too_many_arguments)]
@@ -1483,6 +1489,17 @@ fn segment_filter(
         vf.push_str(&format!(
             ",tpad=stop_mode=clone:stop_duration={rendered:.3}"
         ));
+    }
+    // ProRes segments end converted to the BT.709 matrix (below), and every
+    // conversion on the way reads an untagged frame as BT.601, swscale's
+    // default. Untagged HD video is BT.709 by convention (what players
+    // assume), so it is declared so first: read as BT.601, a red of
+    // (192, 48, 32) came out (174, 30, 30). SD stays BT.601.
+    if codec == SegmentCodec::ProRes
+        && slot.kind == SlotKind::Video
+        && probe.is_some_and(untagged_hd)
+    {
+        vf.insert_str(0, "setparams=colorspace=bt709,");
     }
     // After the framing, so the tone map runs at output size: on 4K60
     // iPhone footage, at full size it took a segment 2.5x as long, after
@@ -4991,6 +5008,59 @@ mod tests {
             "{what}: range {:?}",
             info.range
         );
+    }
+
+    #[test]
+    fn untagged_hd_video_keeps_its_colour_in_a_prores_segment() {
+        let Some(ffmpeg) = eidetic_ingest::video::ffmpeg() else {
+            eprintln!("skipping: ffmpeg not installed");
+            return;
+        };
+        let media = tempfile::tempdir().unwrap();
+        // BT.709-encoded red with every colour tag set to "unspecified", as
+        // many non-Apple phones and screen recorders write it.
+        let clip = media.path().join("untagged.mp4");
+        subprocess::run(
+            Command::new(ffmpeg)
+                .args(["-y", "-v", "error", "-f", "lavfi"])
+                .args(["-i", "color=c=0xC03020:s=1280x720:r=30:d=2"])
+                .args(["-vf", "scale=out_color_matrix=bt709,format=yuv420p"])
+                .args(["-c:v", "libx264", "-bsf:v"])
+                .arg("h264_metadata=colour_primaries=2:transfer_characteristics=2:matrix_coefficients=2")
+                .arg(&clip),
+            &clip,
+            Duration::from_secs(60),
+        )
+        .expect("ffmpeg makes an untagged clip");
+        let probe = eidetic_ingest::video::probe(&clip).unwrap().unwrap();
+        assert_eq!(probe.color_space, None, "the fixture is untagged");
+        assert!(untagged_hd(&probe));
+
+        let photo = synthetic_photo(media.path()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let info =
+            prepare_first_of_crossfade(&clip, &photo, (180, 320), SegmentCodec::ProRes, dir.path());
+        assert_bt709_prores(&info, "untagged");
+        let seg = dir.path().join("seg_000.mov");
+        let out = subprocess::run(
+            Command::new(ffmpeg)
+                .args(["-v", "error", "-i"])
+                .arg(&seg)
+                .args(["-frames:v", "1", "-vf"])
+                .arg("scale=in_color_matrix=bt709:in_range=tv,format=rgb24")
+                .args(["-f", "rawvideo", "-"]),
+            &seg,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let at = (160 * 180 + 90) * 3;
+        let rgb = &out.stdout[at..at + 3];
+        for (got, want) in rgb.iter().zip([192u8, 48, 32]) {
+            assert!(
+                got.abs_diff(want) <= 6,
+                "decoded {rgb:?}, want about (192, 48, 32)"
+            );
+        }
     }
 
     #[test]

@@ -384,7 +384,7 @@ enum ReelAction {
         add_effect: Vec<String>,
 
         /// Seed for the effects this call adds (default 0).
-        #[arg(long, value_name = "SEED")]
+        #[arg(long, value_name = "SEED", requires = "add_effect")]
         effect_seed: Option<u32>,
 
         /// Remove effect N, numbered as under "Effects:" in the cut list.

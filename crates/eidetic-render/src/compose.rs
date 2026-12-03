@@ -674,6 +674,7 @@ fn shape_split_parts(
                 "secs": o.secs,
                 "ease": if o.shape == Shape::Iris { "expoInOut" } else { "expoOut" },
                 "strokes": strokes,
+                "stroke_fade": [o.stroke_fade.0, o.stroke_fade.1],
                 "ring": null,
             });
             match &o.clip {
