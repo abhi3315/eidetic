@@ -1703,7 +1703,14 @@ async fn main() -> anyhow::Result<()> {
             let dir = engine::engine_dir(&config.paths.cache_dir);
             match action {
                 EngineAction::Status => {
-                    let s = tokio::task::spawn_blocking(move || engine::status(&dir)).await?;
+                    // The engine's `--version` and browser probes run in
+                    // their own process groups, which the terminal's Ctrl-C
+                    // misses.
+                    let (s, _) = kill_groups_on_ctrl_c(tokio::task::spawn_blocking(move || {
+                        engine::status(&dir)
+                    }))
+                    .await;
+                    let s = s?;
                     let engine_line = match &s.engine {
                         EngineState::Installed { version } => {
                             format!("hyperframes {version} in {}", s.dir.display())
@@ -1714,11 +1721,14 @@ async fn main() -> anyhow::Result<()> {
                         EngineState::Broken { error } => format!("broken: {error}"),
                     };
                     let (major, minor) = engine::MIN_NODE;
-                    println!(
-                        "Node     {}",
-                        s.node
-                            .unwrap_or_else(|| format!("not found (needs >= {major}.{minor})"))
-                    );
+                    let node_line = match s.node {
+                        Some(v) if engine::node_too_old(&v) => {
+                            format!("{v} (too old: needs >= {major}.{minor})")
+                        }
+                        Some(v) => v,
+                        None => format!("not found (needs >= {major}.{minor})"),
+                    };
+                    println!("Node     {node_line}");
                     println!("npm      {}", s.npm.as_deref().unwrap_or("not found"));
                     println!("Engine   {engine_line}");
                     let browser_line = match &s.browser {

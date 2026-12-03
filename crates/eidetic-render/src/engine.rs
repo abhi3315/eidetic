@@ -179,8 +179,9 @@ pub fn status(engine_dir: &Path) -> Status {
     }
 }
 
-/// Render the composition in `project_dir` to `output` with the installed
-/// engine, killing it and everything it started when `deadline` passes.
+/// Render the composition in `project_dir` to `output` (replaced if it
+/// exists) with the installed engine, killing it and everything it started
+/// when `deadline` passes.
 pub fn run_render(
     engine_dir: &Path,
     project_dir: &Path,
@@ -193,6 +194,11 @@ pub fn run_render(
     let project = std::path::absolute(project_dir).map_err(io_at(project_dir))?;
     let output = std::path::absolute(output).map_err(io_at(output))?;
 
+    // Removed first, so the check below proves this run wrote it.
+    match std::fs::remove_file(&output) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(io_at(&output)(e)),
+        _ => {}
+    }
     let mut args = vec![OsString::from(CLI_ENTRY)];
     args.extend(render_args(&project, &output));
     run_engine(&root, "node", &args, &output, deadline)?;
@@ -275,6 +281,12 @@ fn probe_version(program: &str) -> Option<String> {
     }
 }
 
+/// Whether `node --version` output names a Node older than [`MIN_NODE`]
+/// (or nothing readable).
+pub fn node_too_old(version: &str) -> bool {
+    parse_node_version(version).is_none_or(|(major, minor, _)| (major, minor) < MIN_NODE)
+}
+
 /// Node is checked first: without it, npm cannot run either.
 fn check_versions(node: Option<&str>, npm: Option<&str>) -> Result<()> {
     let node = node.ok_or(Error::NodeMissing)?;
@@ -353,15 +365,28 @@ fn prepare_dirs(root: &Path) -> Result<()> {
 /// system temp dir, for one) before downloading anything: HyperFrames would
 /// refuse to run from it only after the download.
 fn refuse_shared_ancestors(root: &Path) -> Result<()> {
+    // The real path: a symlinked ~/.cache into /tmp must not look private.
+    // Taken from the deepest part of `root` that exists; `root` itself is
+    // the engine's own dir and not checked.
     #[cfg(unix)]
-    for dir in root.ancestors().skip(1) {
+    let real: Vec<PathBuf> = match root
+        .ancestors()
+        .find_map(|a| std::fs::canonicalize(a).ok().map(|real| (a == root, real)))
+    {
+        Some((is_root, real)) => real
+            .ancestors()
+            .skip(usize::from(is_root))
+            .map(Path::to_path_buf)
+            .collect(),
+        None => root.ancestors().skip(1).map(Path::to_path_buf).collect(),
+    };
+    #[cfg(unix)]
+    for dir in &real {
         use std::os::unix::fs::PermissionsExt;
         if let Ok(meta) = std::fs::metadata(dir)
             && meta.permissions().mode() & 0o022 != 0
         {
-            return Err(Error::SharedEngineDir {
-                dir: dir.to_path_buf(),
-            });
+            return Err(Error::SharedEngineDir { dir: dir.clone() });
         }
     }
     #[cfg(not(unix))]
@@ -396,7 +421,10 @@ fn engine_env(
     env.push(("HYPERFRAMES_CACHE_DIR", root.join("cache").into()));
     env.push(("HYPERFRAMES_CONFIG_DIR", root.join("config").into()));
     env.push(("npm_config_cache", root.join("npm-cache").into()));
-    env.push(("TMPDIR", tmp.into()));
+    // TMPDIR on Unix; Node and Chrome read TEMP and TMP on Windows.
+    for key in ["TMPDIR", "TEMP", "TMP"] {
+        env.push((key, tmp.into()));
+    }
     if let Some(p) = ffmpeg {
         env.push(("HYPERFRAMES_FFMPEG_PATH", p.into()));
     }
@@ -420,7 +448,23 @@ fn tool_path(resolved: &Path, default_name: &str) -> Option<PathBuf> {
 /// `program` set up as an engine process: package dir as working dir, the
 /// [`engine_env`] variables, and no inherited browser override or injected
 /// Node options.
-fn engine_command(program: &str, root: &Path, tmp: &Path) -> Command {
+fn engine_command(program: &str, root: &Path, tmp: &Path) -> Result<Command> {
+    // A path Eidetic was given but cannot find would leave HyperFrames on
+    // whatever ffmpeg is on PATH, silently.
+    for (var, found) in [
+        ("EIDETIC_FFMPEG_PATH", video::ffmpeg().is_some()),
+        ("EIDETIC_FFPROBE_PATH", video::ffprobe().is_some()),
+    ] {
+        if let (Some(path), false) = (std::env::var_os(var), found) {
+            return Err(Error::Io {
+                path: PathBuf::from(path),
+                source: io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("{var} names no file; the engine would use the one on PATH instead"),
+                ),
+            });
+        }
+    }
     let ffmpeg = video::ffmpeg().and_then(|p| tool_path(p, "ffmpeg"));
     let ffprobe = video::ffprobe().and_then(|p| tool_path(p, "ffprobe"));
     let mut cmd = Command::new(program);
@@ -428,7 +472,7 @@ fn engine_command(program: &str, root: &Path, tmp: &Path) -> Command {
         .envs(engine_env(root, tmp, ffmpeg.as_deref(), ffprobe.as_deref()))
         .env_remove("HYPERFRAMES_BROWSER_PATH")
         .env_remove("NODE_OPTIONS");
-    cmd
+    Ok(cmd)
 }
 
 /// Run one engine process in its own process group with a private TMPDIR
@@ -445,7 +489,7 @@ fn run_engine(
         .prefix("run-")
         .tempdir_in(&tmp_root)
         .map_err(io_at(&tmp_root))?;
-    let mut cmd = engine_command(program, root, tmp.path());
+    let mut cmd = engine_command(program, root, tmp.path())?;
     cmd.args(args);
     Ok(subprocess::run_group(&mut cmd, subject, deadline)?)
 }
@@ -557,6 +601,25 @@ mod tests {
     }
 
     #[test]
+    fn node_too_old_reads_what_node_prints() {
+        assert!(!node_too_old("v22.19.0"));
+        assert!(!node_too_old("v24.1.0\n"));
+        assert!(node_too_old("v22.18.1"));
+        assert!(node_too_old("v20.11.1"));
+        assert!(node_too_old("not a version"));
+    }
+
+    #[test]
+    fn every_temp_variable_points_at_the_run_dir() {
+        let root = resolve_root(Path::new("/x/engine")).unwrap();
+        let tmp = root.join("tmp/run-1");
+        let env = engine_env(&root, &tmp, None, None);
+        for key in ["TMPDIR", "TEMP", "TMP"] {
+            assert_eq!(value(&env, key), Some(&OsString::from(&tmp)), "{key}");
+        }
+    }
+
+    #[test]
     fn a_relative_engine_dir_becomes_absolute_everywhere() {
         let root = resolve_root(Path::new("rel/engine")).unwrap();
         assert!(
@@ -653,7 +716,7 @@ mod tests {
     fn engine_command_runs_in_the_package_dir_without_overrides() {
         let root = resolve_root(Path::new("/srv/eidetic/engine")).unwrap();
         let tmp = root.join("tmp/run-x");
-        let cmd = engine_command("sh", &root, &tmp);
+        let cmd = engine_command("sh", &root, &tmp).unwrap();
         assert_eq!(cmd.get_current_dir(), Some(package_dir(&root).as_path()));
         let envs: Vec<_> = cmd.get_envs().collect();
         let get = |key: &str| {
@@ -771,8 +834,21 @@ mod tests {
         let Error::SharedEngineDir { dir: named } = &err else {
             panic!("expected a refusal, got {err}");
         };
-        assert_eq!(named, &shared);
+        let real = std::fs::canonicalize(&shared).unwrap();
+        assert_eq!(named, &real);
         assert!(err.to_string().contains("EIDETIC_CACHE_DIR"), "{err}");
+
+        // Reached through a symlink to a private dir inside it (a ~/.cache
+        // linked to /tmp/me), the real path's parents decide.
+        let private = shared.join("me");
+        std::fs::create_dir(&private).unwrap();
+        std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = dir.path().join("cache-link");
+        std::os::unix::fs::symlink(&private, &link).unwrap();
+        match refuse_shared_ancestors(&link.join("eidetic/engine")) {
+            Err(Error::SharedEngineDir { dir: named }) => assert_eq!(named, real),
+            other => panic!("expected a refusal through the link, got {other:?}"),
+        }
 
         // Tightened, it no longer counts (the system temp dir above it may).
         std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o700)).unwrap();
