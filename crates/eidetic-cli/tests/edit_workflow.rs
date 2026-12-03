@@ -3674,9 +3674,6 @@ fn render_tool_takes_an_engine_and_reports_it() {
     assert_eq!(render_dir_listing(dir), Vec::<String>::new());
 }
 
-/// An "installed" engine in a hermetic home whose CLI is the ES module
-/// `entry_js`: what `eidetic engine install` leaves, as far as the render
-/// can tell.
 /// The composition a failed effects render kept, as its error names it.
 fn kept_composition(err: &str) -> PathBuf {
     err.split_once("kept at ")
@@ -3685,6 +3682,9 @@ fn kept_composition(err: &str) -> PathBuf {
         .unwrap_or_else(|| panic!("no composition named in: {err}"))
 }
 
+/// An "installed" engine in a hermetic home whose CLI is the ES module
+/// `entry_js`: what `eidetic engine install` leaves, as far as the render
+/// can tell.
 fn stub_engine(home: &Path, entry_js: &str) {
     let pkg = home.join(format!(
         "eidetic-cache/engine/hyperframes-{}",

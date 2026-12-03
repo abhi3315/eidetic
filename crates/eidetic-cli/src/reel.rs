@@ -1067,6 +1067,20 @@ pub struct Publish<'a> {
     pub check: Option<&'a (dyn Fn() -> Result<()> + Send + Sync)>,
 }
 
+/// `slots` in order as the effect rules see them: each one's length and
+/// whether it joins the one before with a cut.
+pub fn effect_spans<'a>(
+    slots: impl IntoIterator<Item = &'a Slot>,
+) -> Vec<eidetic_render::effects::SlotSpan> {
+    slots
+        .into_iter()
+        .map(|s| eidetic_render::effects::SlotSpan {
+            secs: s.duration,
+            cut_in: s.transition_in == Transition::Cut,
+        })
+        .collect()
+}
+
 /// Render the cut list to `output` at `width`x`height`, 30fps, H.264. With
 /// `audio`, the track is laid under the cut, trimmed to the reel length
 /// with a one-second fade-out.
@@ -1116,14 +1130,7 @@ pub fn render(
     let effects = engine == Engine::Hyperframes;
     let secs: Vec<f64> = slots.iter().map(|s| s.duration).collect();
     let holds = if effects {
-        let spans: Vec<eidetic_render::effects::SlotSpan> = slots
-            .iter()
-            .map(|s| eidetic_render::effects::SlotSpan {
-                secs: s.duration,
-                cut_in: s.transition_in == Transition::Cut,
-            })
-            .collect();
-        eidetic_render::effects::check(fx, &spans)?;
+        eidetic_render::effects::check(fx, &effect_spans(slots))?;
         refuse_nested_joints(slots).map_err(|e| joint_refusal(e, fx))?;
         // Only a covering range's last slot is asked for its overlap out.
         eidetic_render::effects::holds(fx, &secs, |last| {

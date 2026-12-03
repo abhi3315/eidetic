@@ -1434,17 +1434,10 @@ console.log(JSON.stringify(out));
             .collect()
     }
 
-    /// Even-odd point in polygon over `[[x, y], ...]` JSON.
-    fn holds_point(poly: &serde_json::Value, [x, y]: [f64; 2]) -> bool {
+    /// Whether the `[[x, y], ...]` JSON polygon holds `point`.
+    fn holds_point(poly: &serde_json::Value, point: [f64; 2]) -> bool {
         let p: Vec<[f64; 2]> = serde_json::from_value(poly.clone()).unwrap();
-        let mut odd = false;
-        for i in 0..p.len() {
-            let ([xi, yi], [xj, yj]) = (p[i], p[(i + p.len() - 1) % p.len()]);
-            if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
-                odd = !odd;
-            }
-        }
-        odd
+        crate::effects::shape_split::inside(&p, point)
     }
 
     #[test]

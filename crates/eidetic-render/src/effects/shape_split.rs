@@ -550,7 +550,7 @@ fn shatter(k: usize, rotation: usize) -> Vec<Piece> {
 }
 
 /// Even-odd point in polygon.
-fn inside(poly: &[Pt], [x, y]: Pt) -> bool {
+pub(crate) fn inside(poly: &[Pt], [x, y]: Pt) -> bool {
     let mut odd = false;
     for (i, &[xi, yi]) in poly.iter().enumerate() {
         let [xj, yj] = poly[(i + poly.len() - 1) % poly.len()];

@@ -149,17 +149,6 @@ fn is_zero(x: &f64) -> bool {
     *x == 0.0
 }
 
-/// `slots` in order as the effect rules see them: each one's length and
-/// whether it joins the one before with a cut.
-fn spans<'a>(slots: impl Iterator<Item = &'a Slot>) -> Vec<effects::SlotSpan> {
-    slots
-        .map(|s| effects::SlotSpan {
-            secs: s.duration,
-            cut_in: matches!(s.transition_in, reel::Transition::Cut),
-        })
-        .collect()
-}
-
 /// A recipe and the parameter values a plan filled it with.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecipeUse {
@@ -312,7 +301,7 @@ impl ReelProject {
             total <= MAX_REEL_SECS,
             "the reel runs {total}s; at most {MAX_REEL_SECS}s"
         );
-        effects::check(&self.effects, &spans(self.slots.iter()))?;
+        effects::check(&self.effects, &reel::effect_spans(&self.slots))?;
         Ok(())
     }
 
@@ -2463,7 +2452,11 @@ pub async fn apply_ops(
     let secs: Vec<f64> = proj.slots.iter().map(|s| s.duration).collect();
     effects::check_limits(&fx, &secs).map_err(refused)?;
     let (fx, fx_notes) = anchor_effects(fx, n, &order)?;
-    effects::check(&fx, &spans(order.iter().map(|&i| &proj.slots[i]))).map_err(refused)?;
+    effects::check(
+        &fx,
+        &reel::effect_spans(order.iter().map(|&i| &proj.slots[i])),
+    )
+    .map_err(refused)?;
     proj.effects = fx;
     notes.extend(fx_notes);
 
