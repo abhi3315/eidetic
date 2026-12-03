@@ -77,7 +77,22 @@ pub fn timeline(project: &ReelProject) -> Result<Vec<u8>> {
     let mut metadata = json!({ "generator": concat!("eidetic ", env!("CARGO_PKG_VERSION")) });
     // No standard OTIO grade; name the look so a colourist can match it.
     if !project.look.is_natural() {
-        metadata["eidetic"] = json!({ "look": project.look });
+        metadata["eidetic"]["look"] = json!(project.look);
+    }
+    // OTIO has no titles either; list them so they can be rebuilt.
+    if !project.effects.is_empty() {
+        metadata["eidetic"]["effects"] = project
+            .effects
+            .iter()
+            .map(|u| {
+                json!({
+                    "effect": u.effect.kind(),
+                    "first": u.first,
+                    "last": u.last,
+                    "params": u.effect.params_json(),
+                })
+            })
+            .collect();
     }
     if let Some(id) = project.id {
         metadata[PROJECT_KEY] = json!(id);
@@ -302,6 +317,39 @@ mod tests {
         };
         let v: Value = serde_json::from_slice(&timeline(&legacy).unwrap()).unwrap();
         assert!(v["metadata"].get(PROJECT_KEY).is_none(), "{v}");
+        assert!(v["metadata"].get("eidetic").is_none(), "{v}");
+    }
+
+    #[test]
+    fn the_timeline_lists_the_effects_it_cannot_carry() {
+        let mut p = project();
+        p.look = crate::reel::Look::Warm;
+        p.effects = vec![eidetic_render::effects::EffectUse {
+            effect: eidetic_render::effects::Effect::new(
+                eidetic_render::effects::EffectKind::Title,
+                json!({"text": "Beach"}),
+            )
+            .unwrap(),
+            first: 1,
+            last: 2,
+            seed: 0,
+        }];
+        let v: Value = serde_json::from_slice(&timeline(&p).unwrap()).unwrap();
+        let eidetic = &v["metadata"]["eidetic"];
+        assert_eq!(eidetic["look"], "warm");
+        assert_eq!(
+            eidetic["effects"],
+            json!([{"effect": "title", "first": 1, "last": 2,
+                    "params": {"text": "Beach", "position": "centre", "accent": "#ffd166"}}])
+        );
+        // Cuts are unchanged.
+        assert_eq!(
+            v["tracks"]["children"][0]["children"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     #[cfg(unix)]

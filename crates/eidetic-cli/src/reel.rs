@@ -20,6 +20,7 @@ use eidetic_core::AssetId;
 use eidetic_db::SearchResult;
 use eidetic_ingest::beats::BeatGrid;
 use eidetic_ingest::subprocess::{self, Budget};
+use eidetic_render::effects::EffectUse;
 use eidetic_render::{compose, engine};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -241,14 +242,14 @@ impl Look {
 }
 
 /// Which renderer turns a project into its mp4. The project file does not
-/// record it: every engine renders the same cut.
+/// record it: every engine renders the same cut, and only the effects
+/// engine draws effects.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum Engine {
-    /// The ffmpeg engine, until projects can hold effects only the
-    /// effects engine draws.
+    /// The effects engine for a project with effects, else ffmpeg.
     #[default]
     Auto,
     /// ffmpeg's concat and xfade join.
@@ -263,6 +264,30 @@ impl Engine {
     pub fn parse(s: &str) -> Result<Engine> {
         serde_json::from_value(serde_json::Value::String(s.to_string()))
             .map_err(|_| anyhow::anyhow!("unknown engine {s:?}; valid: {}", Engine::NAMES))
+    }
+
+    /// The engine that renders a project with `effects`: `auto` picks the
+    /// effects engine when there are any, and `ffmpeg`, which cannot draw
+    /// them, is refused naming them.
+    pub fn resolve(self, effects: &[EffectUse]) -> Result<Engine> {
+        match self {
+            Engine::Auto if effects.is_empty() => Ok(Engine::Ffmpeg),
+            Engine::Auto => Ok(Engine::Hyperframes),
+            Engine::Ffmpeg if !effects.is_empty() => {
+                let names: Vec<String> = effects
+                    .iter()
+                    .enumerate()
+                    .map(|(k, u)| u.name(k + 1))
+                    .collect();
+                bail!(
+                    "this project has effects only the effects engine draws ({}); render with \
+                     --engine auto or hyperframes (engine: \"auto\" over MCP) once `eidetic \
+                     engine install` has run, or remove the effects",
+                    names.join(", ")
+                )
+            }
+            engine => Ok(engine),
+        }
     }
 
     /// Fail, naming `eidetic engine install`, when this engine needs the
@@ -1054,14 +1079,16 @@ pub struct Publish<'a> {
 /// The segments and other intermediates live in a `reel-*` directory under
 /// `<cache_dir>/render/`, removed when the render ends either way.
 ///
-/// `engine` picks the join: ffmpeg's concat/xfade (`auto`, `ffmpeg`), or
-/// the effects engine composing ProRes segments (`hyperframes`), which is
-/// checked for, and for joints it cannot draw, before any segment is
-/// encoded. A failed effects-engine render keeps its `comp-*` composition
-/// under `<cache_dir>/render/`, named in the error and safe to delete.
+/// `engine`, resolved against `fx` (see [`Engine::resolve`]), picks the
+/// join: ffmpeg's concat/xfade, or the effects engine composing ProRes
+/// segments and drawing `fx` over them, which is checked for, and for
+/// joints it cannot draw, before any segment is encoded. A failed
+/// effects-engine render keeps its `comp-*` composition under
+/// `<cache_dir>/render/`, named in the error and safe to delete.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     slots: &[Slot],
+    fx: &[EffectUse],
     output: &Path,
     width: u32,
     height: u32,
@@ -1072,6 +1099,8 @@ pub fn render(
     cache_dir: &Path,
     engine: Engine,
 ) -> Result<()> {
+    let engine = engine.resolve(fx)?;
+    engine.check_installed(cache_dir)?;
     let Some(ffmpeg) = eidetic_ingest::video::ffmpeg() else {
         bail!("ffmpeg not found; install it (or set EIDETIC_FFMPEG_PATH) to render reels");
     };
@@ -1080,8 +1109,7 @@ pub fn render(
     }
     let effects = engine == Engine::Hyperframes;
     if effects {
-        engine.check_installed(cache_dir)?;
-        refuse_nested_joints(slots)?;
+        refuse_nested_joints(slots).map_err(|e| joint_refusal(e, fx))?;
     }
 
     // Off /tmp, often a small tmpfs: a long reel's segments add up.
@@ -1156,6 +1184,7 @@ pub fn render(
                     joint: slot.transition_in.into(),
                 })
                 .collect(),
+            effects: fx.to_vec(),
         };
         // The composition shares `render_root` with the segments, so they
         // are hard-linked into it, not copied.
@@ -1551,6 +1580,23 @@ fn extendable_secs(
             .min(want),
     };
     if avail < 0.15 { 0.0 } else { avail }
+}
+
+/// `e` from [`refuse_nested_joints`], with its advice fitted to `fx`: the
+/// usual way out, the ffmpeg engine, cannot draw effects, so a project with
+/// effects is told to shorten the transition or remove them instead.
+fn joint_refusal(e: anyhow::Error, fx: &[EffectUse]) -> anyhow::Error {
+    match e.downcast_ref() {
+        Some(eidetic_render::Error::UnsupportedJoint { segment, reason }) if !fx.is_empty() => {
+            anyhow::anyhow!(
+                "the effects engine cannot render the joint into segment {segment}: \
+                 {reason}; this project has effects, which only the effects engine \
+                 draws, so shorten that transition (or make it a cut), or remove the \
+                 effects and render with --engine ffmpeg"
+            )
+        }
+        _ => e,
+    }
 }
 
 /// Refuse, before anything is encoded, a joint the effects engine cannot
@@ -3934,6 +3980,7 @@ mod tests {
         ];
         let err = render(
             &slots,
+            &[],
             &output,
             64,
             36,
@@ -3970,6 +4017,7 @@ mod tests {
         let slots = vec![photo_slot(photo.clone()), photo_slot(photo.clone())];
         let err = render(
             &slots,
+            &[],
             &output,
             64,
             36,
@@ -3997,6 +4045,7 @@ mod tests {
         };
         let err = render(
             &slots,
+            &[],
             &output,
             64,
             36,
@@ -4015,6 +4064,7 @@ mod tests {
         // Success publishes a real video over it, again without litter.
         render(
             &slots,
+            &[],
             &output,
             64,
             36,
@@ -4079,6 +4129,7 @@ mod tests {
             std::fs::remove_file(&out).ok();
             render(
                 slots,
+                &[],
                 &out,
                 64,
                 36,
@@ -4620,6 +4671,32 @@ mod tests {
         assert!(err.to_string().contains("joint into segment 2"), "{err:#}");
     }
 
+    /// A project without effects keeps the ffmpeg way out; one with effects,
+    /// which ffmpeg refuses, is told to shorten the joint instead.
+    #[test]
+    fn a_long_joint_refusal_advises_by_whether_the_project_has_effects() {
+        use eidetic_render::effects::{Effect, EffectKind};
+        let long = || anyhow::Error::new(compose::check_joint(2, 0.8, 0.6).unwrap_err());
+        let plain = joint_refusal(long(), &[]).to_string();
+        assert!(plain.contains("--engine ffmpeg"), "{plain}");
+        assert!(!plain.contains("shorten"), "{plain}");
+
+        let title = EffectUse {
+            effect: Effect::new(EffectKind::Title, serde_json::json!({"text": "Kashmir"})).unwrap(),
+            first: 1,
+            last: 2,
+            seed: 0,
+        };
+        let titled = joint_refusal(long(), &[title]).to_string();
+        assert!(titled.contains("joint into segment 2"), "{titled}");
+        assert!(titled.contains("shorten that transition"), "{titled}");
+        assert!(
+            titled.contains("remove the effects and render with --engine ffmpeg"),
+            "{titled}"
+        );
+        assert!(!titled.contains("engine: \"ffmpeg\""), "{titled}");
+    }
+
     #[test]
     fn preview_size_reaches_both_codecs() {
         let media = tempfile::tempdir().unwrap();
@@ -4684,6 +4761,7 @@ mod tests {
         let run = |slots: &[Slot], publish: &Publish<'_>| {
             render(
                 slots,
+                &[],
                 &output,
                 64,
                 36,

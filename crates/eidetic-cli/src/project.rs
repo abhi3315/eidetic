@@ -10,15 +10,27 @@ use crate::reel::{self, Slot};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use eidetic_ingest::beats::BeatGrid;
+use eidetic_render::effects::{self, Effect, EffectKind, EffectUse};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// Bumped when the schema changes incompatibly; loaders refuse newer files.
-/// The newest project format this build reads. Version 2 adds
-/// `audio_start`; a project is written as version 2 only when it uses it,
-/// so older builds keep reading every project that means the same to them
-/// and refuse the ones they would mis-sync.
-const VERSION: u32 = 2;
+/// The newest project format this build reads; loaders refuse newer files.
+/// Version 2 adds `audio_start`, version 3 `effects`. A project is written
+/// as the oldest version that holds what it uses (the newest
+/// [`format_for`] its effects, else 2 with a mid-track start, else 1), so
+/// older builds keep reading every project that means the same to them and
+/// refuse the ones they would mis-render. A new effect kind bumps it, so a build that does not know
+/// the kind says the project is newer rather than unreadable.
+const VERSION: u32 = 3;
+
+/// The oldest project format that holds an effect of `kind`. The match is
+/// exhaustive so a new kind has to name its format here (a new one, with
+/// `VERSION` raised to it).
+fn format_for(kind: EffectKind) -> u32 {
+    match kind {
+        EffectKind::Title => 3,
+    }
+}
 
 /// Refuse a render output that is not an `.mp4` path, so a render an agent
 /// asks for can never replace a file that is not a video.
@@ -50,7 +62,8 @@ const MAX_SIDE: u32 = 8192;
 const MAX_REEL_SECS: f64 = 3600.0;
 /// How to repair a project every MCP tool refuses to load, so outside MCP.
 const REPAIR_HINT: &str = "fix the project file by hand (`eidetic reel edit` can retime, \
-    drop or re-transition its slots), or plan the reel again with create_reel";
+    drop or re-transition its slots, and --remove-effect or --set-effect-params its effects), \
+    or plan the reel again with create_reel";
 
 /// Identifies one reel project in everything the pipeline writes for it: the
 /// project file, the mp4 `comment` tag of its renders and the metadata of
@@ -118,6 +131,10 @@ pub struct ReelProject {
     /// Where the last render was written.
     pub output: PathBuf,
     pub slots: Vec<Slot>,
+    /// Effects over runs of slots (a title, …), drawn by the effects
+    /// engine. Ranges are 1-based slot numbers and follow edits.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<EffectUse>,
     /// The recipe the cut was planned from, with the parameters it was
     /// given (a [`RecipeUse`] as JSON): provenance, never re-read to render
     /// (the slots are the cut). Kept as plain JSON so a project planned from
@@ -282,21 +299,38 @@ impl ReelProject {
             total <= MAX_REEL_SECS,
             "the reel runs {total}s; at most {MAX_REEL_SECS}s"
         );
+        effects::check(&self.effects, &self.durations())?;
         Ok(())
     }
 
+    /// Every slot's length, in cut-list order.
+    fn durations(&self) -> Vec<f64> {
+        self.slots.iter().map(|s| s.duration).collect()
+    }
+
     fn parse(path: &Path, bytes: &[u8]) -> Result<Self> {
-        let project: ReelProject = serde_json::from_slice(bytes)
-            .with_context(|| format!("{} is not a reel project file", path.display()))?;
-        if project.version > VERSION {
-            anyhow::bail!(
-                "{} is a version {} project; this build reads up to {}",
+        // The version first, so a newer file is called newer even when its
+        // schema (a new effect kind, say) would not parse here.
+        #[derive(Deserialize)]
+        struct Header {
+            version: u32,
+        }
+        if let Ok(Header { version }) = serde_json::from_slice(bytes) {
+            anyhow::ensure!(
+                version <= VERSION,
+                "{} is a version {version} project; this build reads up to {VERSION}",
                 path.display(),
-                project.version,
-                VERSION
             );
         }
-        Ok(project)
+        serde_json::from_slice(bytes).map_err(|e| match bad_effect(bytes) {
+            Some((n, why)) => anyhow::anyhow!(
+                "{} holds an effect this build refuses (effect {n}: {why}); fix or delete \
+                     it in the file by hand",
+                path.display()
+            ),
+            None => anyhow::Error::new(e)
+                .context(format!("{} is not a reel project file", path.display())),
+        })
     }
 
     /// Atomically replace the project using a complete, synced sibling file.
@@ -308,7 +342,13 @@ impl ReelProject {
     /// writes, but does not guarantee persistence of the rename after power loss.
     pub fn save(&self, path: &Path) -> Result<()> {
         let mut value = serde_json::to_value(self).context("serialize project")?;
-        value["version"] = serde_json::json!(if self.audio_start != 0.0 { 2 } else { 1 });
+        let version = self
+            .effects
+            .iter()
+            .map(|u| format_for(u.effect.kind()))
+            .max()
+            .unwrap_or(if self.audio_start != 0.0 { 2 } else { 1 });
+        value["version"] = serde_json::json!(version);
         let json = serde_json::to_vec_pretty(&value).context("serialize project")?;
         write_atomically(path, &json, ".eidetic-project-", "project file", false)
     }
@@ -340,6 +380,7 @@ impl ReelProject {
             grid,
             output: absolute(output),
             slots,
+            effects: Vec::new(),
             recipe: None,
         }
     }
@@ -363,7 +404,47 @@ impl ReelProject {
             };
             println!("  {:>2}. {}{similar}", i + 1, slot.describe());
         }
+        if self.effects.is_empty() {
+            return;
+        }
+        println!("Effects:");
+        for (k, u) in self.effects.iter().enumerate() {
+            let (start, end) = self.effect_span(u);
+            println!(
+                "  {:>2}. {} over slots {}-{} ({start:.1}–{end:.1}s): {}",
+                k + 1,
+                u.effect.kind(),
+                u.first,
+                u.last,
+                u.effect.describe()
+            );
+        }
     }
+
+    /// Where an effect use starts and ends on the reel, in seconds (a range
+    /// past the cut list is cut short rather than trusted).
+    pub fn effect_span(&self, u: &EffectUse) -> (f64, f64) {
+        let n = self.slots.len();
+        let first = u.first.saturating_sub(1).min(n);
+        let last = u.last.clamp(first, n);
+        let start = reel::total_secs(&self.slots[..first]);
+        (start, start + reel::total_secs(&self.slots[first..last]))
+    }
+}
+
+/// The first effect in a project file's JSON that does not parse, with why:
+/// what makes a project unreadable once its other fields are fine.
+fn bad_effect(bytes: &[u8]) -> Option<(usize, String)> {
+    let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    v.get("effects")?
+        .as_array()?
+        .iter()
+        .enumerate()
+        .find_map(|(k, e)| {
+            serde_json::from_value::<EffectUse>(e.clone())
+                .err()
+                .map(|why| (k + 1, why.to_string()))
+        })
 }
 
 fn absolute(p: &Path) -> PathBuf {
@@ -1560,6 +1641,7 @@ pub async fn render_project(
         }
     }
     let slots = proj.slots.clone();
+    let fx = proj.effects.clone();
     let output = target.path.clone();
     let (audio, audio_start, look) = (proj.audio.clone(), proj.audio_start, proj.look);
     let tag = proj.id.map(ProjectId::render_tag);
@@ -1575,7 +1657,7 @@ pub async fn render_project(
             start: audio_start,
         });
         reel::render(
-            &slots, &output, w, h, fit, look, music, &publish, &cache_dir, engine,
+            &slots, &fx, &output, w, h, fit, look, music, &publish, &cache_dir, engine,
         )
     })
     .await
@@ -1978,6 +2060,69 @@ pub enum EditOp {
     Reorder {
         order: Vec<usize>,
     },
+    /// Put a built-in effect (see list_effects) over the slots
+    /// `first..=last`, with its params (an object; see its params_schema).
+    /// At most one effect per slot. `seed` (default 0) seeds effects that
+    /// draw anything random.
+    AddEffect {
+        effect: EffectKind,
+        first: usize,
+        last: usize,
+        params: serde_json::Value,
+        seed: Option<u32>,
+    },
+    /// Remove effect N (1-based, as the cut list numbers effects).
+    RemoveEffect {
+        effect: usize,
+    },
+    /// Replace effect N's params with new ones (the whole object; fields
+    /// left out take their defaults).
+    SetEffectParams {
+        effect: usize,
+        params: serde_json::Value,
+    },
+}
+
+/// Carry `effects` through a batch's drops and reorder. `order` is the new
+/// cut list as original 0-based indices (dropped ones absent) over `n`
+/// slots. Each effect's surviving slots define its new range; one that
+/// lost every slot is removed, and a range that lost some is reported.
+/// Refuses, naming the effect, a reorder that would split a range or move
+/// another slot into it. Returns the effects and a note per change.
+pub(crate) fn anchor_effects(
+    effects: Vec<EffectUse>,
+    n: usize,
+    order: &[usize],
+) -> Result<(Vec<EffectUse>, Vec<String>)> {
+    let mut pos: Vec<Option<usize>> = vec![None; n];
+    for (new, &old) in order.iter().enumerate() {
+        pos[old] = Some(new);
+    }
+    let mut kept = Vec::with_capacity(effects.len());
+    let mut notes = Vec::new();
+    for (k, u) in effects.into_iter().enumerate() {
+        let name = u.name(k + 1);
+        let members: Vec<usize> = (u.first - 1..u.last).filter_map(|i| pos[i]).collect();
+        let (Some(&lo), Some(&hi)) = (members.iter().min(), members.iter().max()) else {
+            notes.push(format!("{name} covered only dropped slots and was removed"));
+            continue;
+        };
+        anyhow::ensure!(
+            hi - lo + 1 == members.len(),
+            "the reorder would split {name} or move another slot into it: keep its slots \
+             together (in any order among themselves), or remove the effect first"
+        );
+        let span = u.last - u.first + 1;
+        let (first, last) = (lo + 1, hi + 1);
+        if members.len() < span {
+            notes.push(format!(
+                "{name} lost {} dropped slot(s) and now covers slots {first}-{last}",
+                span - members.len()
+            ));
+        }
+        kept.push(EffectUse { first, last, ..u });
+    }
+    Ok((kept, notes))
 }
 
 /// The swap winner among `hits` (search order), taken from the first
@@ -2056,13 +2201,33 @@ pub(crate) fn choose_voiceover<'a>(
 /// pin/unpin → retime → transition → swap → rotate → drop → reorder, every slot
 /// number meaning the ORIGINAL position. Pins apply first, so a batch that
 /// pins a slot also refuses to swap or drop it, and one that unpins it
-/// allows both. Any error leaves `proj` partly mutated in memory; callers
-/// save only on success. Progress and swap decisions go to stderr; the
-/// caller prints (or returns) the new cut list.
-pub async fn apply_ops(proj: &mut ReelProject, ops: &[EditOp], config: &Config) -> Result<()> {
+/// allows both. Effect ops (numbered against the effect list before the
+/// call) apply as remove, set params, add, their ranges in original slot
+/// numbers too, and every range then follows the drops and the reorder
+/// (see [`anchor_effects`]); the effects are checked against the edited
+/// cut list before any swap searches. Any error leaves `proj` partly
+/// mutated in memory; callers save only on success. Progress and swap
+/// decisions go to stderr; what the caller should report about the edit
+/// (an effect removed or shrunk, a clamped retime, an ignored transition)
+/// is returned as notes, and the caller prints (or returns) the new cut
+/// list.
+pub async fn apply_ops(
+    proj: &mut ReelProject,
+    ops: &[EditOp],
+    config: &Config,
+) -> Result<Vec<String>> {
     use std::collections::HashSet;
 
     let n = proj.slots.len();
+    let fx_count = proj.effects.len();
+    let fx_idx = |op: &str, effect: usize| -> Result<usize> {
+        anyhow::ensure!(
+            (1..=fx_count).contains(&effect),
+            "{op}: no effect {effect}; the project has {fx_count} effect(s)"
+        );
+        Ok(effect - 1)
+    };
+    let mut notes = Vec::new();
     let idx = |slot: usize| -> Result<usize> {
         anyhow::ensure!(
             (1..=n).contains(&slot),
@@ -2082,8 +2247,52 @@ pub async fn apply_ops(proj: &mut ReelProject, ops: &[EditOp], config: &Config) 
     let mut drops: HashSet<usize> = HashSet::new();
     let mut reorder: Option<Vec<usize>> = None;
     let mut look: Option<reel::Look> = None;
+    let mut removed: HashSet<usize> = HashSet::new();
+    let mut set_params: Vec<(usize, Effect)> = Vec::new();
+    let mut added: Vec<EffectUse> = Vec::new();
     for op in ops {
         match op {
+            EditOp::AddEffect {
+                effect,
+                first,
+                last,
+                params,
+                seed,
+            } => {
+                anyhow::ensure!(
+                    params.is_object(),
+                    "add_effect {effect}: params must be a JSON object, got {params}"
+                );
+                added.push(EffectUse {
+                    effect: Effect::new(*effect, params.clone())
+                        .map_err(|e| anyhow::anyhow!("add_effect: {e}"))?,
+                    first: *first,
+                    last: *last,
+                    seed: seed.unwrap_or(0),
+                });
+            }
+            EditOp::RemoveEffect { effect } => {
+                let i = fx_idx("remove_effect", *effect)?;
+                anyhow::ensure!(
+                    removed.insert(i),
+                    "remove_effect: effect {effect} is removed twice"
+                );
+            }
+            EditOp::SetEffectParams { effect, params } => {
+                let i = fx_idx("set_effect_params", *effect)?;
+                anyhow::ensure!(
+                    !set_params.iter().any(|(j, _)| *j == i),
+                    "set_effect_params: effect {effect} is set twice"
+                );
+                anyhow::ensure!(
+                    params.is_object(),
+                    "set_effect_params {effect}: params must be a JSON object, got {params}"
+                );
+                let kind = proj.effects[i].effect.kind();
+                let e = Effect::new(kind, params.clone())
+                    .map_err(|e| anyhow::anyhow!("set_effect_params {effect}: {e}"))?;
+                set_params.push((i, e));
+            }
             EditOp::Pin { slot } => pins.push(idx(*slot)?),
             EditOp::Unpin { slot } => unpins.push(idx(*slot)?),
             EditOp::Retime { slot, secs } => {
@@ -2118,6 +2327,39 @@ pub async fn apply_ops(proj: &mut ReelProject, ops: &[EditOp], config: &Config) 
             }
         }
     }
+    if let Some((i, _)) = set_params.iter().find(|(i, _)| removed.contains(i)) {
+        anyhow::bail!(
+            "effect {} is both removed and given new params; do one",
+            i + 1
+        );
+    }
+
+    // Drops and the reorder both work over ORIGINAL indices: the reorder
+    // must name each surviving slot exactly once. Pure, so it is settled
+    // before anything changes.
+    let survivors: Vec<usize> = (0..n).filter(|i| !drops.contains(i)).collect();
+    let order = match reorder {
+        None => survivors,
+        Some(idxs) => {
+            let mut sorted = idxs.clone();
+            sorted.sort_unstable();
+            anyhow::ensure!(
+                sorted == survivors,
+                "the reorder must list each remaining slot exactly once ({} slot(s): {})",
+                survivors.len(),
+                survivors
+                    .iter()
+                    .map(|i| (i + 1).to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
+            idxs
+        }
+    };
+    anyhow::ensure!(
+        !order.is_empty(),
+        "every slot was dropped; nothing left to render"
+    );
 
     for i in pins {
         proj.slots[i].pinned = true;
@@ -2163,10 +2405,10 @@ pub async fn apply_ops(proj: &mut ReelProject, ops: &[EditOp], config: &Config) 
         if let Some(&d) = media_secs.get(&i) {
             let avail = (d - slot.start).max(0.3);
             if secs > avail {
-                eprintln!(
-                    "slot {}: only {avail:.1}s of media past the in-point; clamping",
+                notes.push(format!(
+                    "slot {}: only {avail:.1}s of media past the in-point; clamped to that",
                     i + 1
-                );
+                ));
                 secs = avail;
             }
         }
@@ -2179,6 +2421,35 @@ pub async fn apply_ops(proj: &mut ReelProject, ops: &[EditOp], config: &Config) 
     for (i, t) in transitions {
         proj.slots[i].transition_in = t;
     }
+
+    // Effects, in original slot numbers, then carried through the drops and
+    // the reorder. Every length is final here (swaps keep them), so the
+    // effects are checked against the edited cut list before a swap loads
+    // anything: the ranges first, which is all the carrying needs, then the
+    // limits on the result, so a drop in the same batch can bring a range
+    // back inside them.
+    let mut fx: Vec<EffectUse> = proj.effects.clone();
+    for (i, e) in set_params {
+        fx[i].effect = e;
+    }
+    let mut k = 0;
+    fx.retain(|_| {
+        k += 1;
+        !removed.contains(&(k - 1))
+    });
+    fx.extend(added);
+    let refused = |e: eidetic_render::Error| {
+        anyhow::anyhow!(
+            "{e}; nothing was changed (retime or drop slots, move the effect with \
+             remove_effect and add_effect, or remove it)"
+        )
+    };
+    effects::check_ranges(&fx, n).map_err(refused)?;
+    let (fx, fx_notes) = anchor_effects(fx, n, &order)?;
+    let after: Vec<f64> = order.iter().map(|&i| proj.slots[i].duration).collect();
+    effects::check(&fx, &after).map_err(refused)?;
+    proj.effects = fx;
+    notes.extend(fx_notes);
 
     // A retime moves a video slot's midpoint — the moment its motion and
     // similar_to are read at — and a swap changes which shots repeat, so
@@ -2294,36 +2565,11 @@ pub async fn apply_ops(proj: &mut ReelProject, ops: &[EditOp], config: &Config) 
         reel::annotate(&mut proj.slots, &signals);
     }
 
-    // Drops and the reorder both work over ORIGINAL indices: the reorder
-    // must name each surviving slot exactly once.
-    let survivors: Vec<usize> = (0..n).filter(|i| !drops.contains(i)).collect();
-    let order = match reorder {
-        None => survivors,
-        Some(idxs) => {
-            let mut sorted = idxs.clone();
-            sorted.sort_unstable();
-            anyhow::ensure!(
-                sorted == survivors,
-                "the reorder must list each remaining slot exactly once ({} slot(s): {})",
-                survivors.len(),
-                survivors
-                    .iter()
-                    .map(|i| (i + 1).to_string())
-                    .collect::<Vec<_>>()
-                    .join(",")
-            );
-            idxs
-        }
-    };
-    anyhow::ensure!(
-        !order.is_empty(),
-        "every slot was dropped; nothing left to render"
-    );
     if transitioned.contains(&order[0]) {
-        eprintln!(
+        notes.push(format!(
             "slot {} opens the reel and has no joint; its transition is ignored",
             order[0] + 1
-        );
+        ));
     }
     let mut old: Vec<Option<Slot>> = proj.slots.drain(..).map(Some).collect();
     proj.slots = order
@@ -2338,7 +2584,7 @@ pub async fn apply_ops(proj: &mut ReelProject, ops: &[EditOp], config: &Config) 
         proj.look = look;
     }
     proj.modified = Utc::now();
-    Ok(())
+    Ok(notes)
 }
 
 #[cfg(test)]
@@ -2840,7 +3086,7 @@ mod tests {
         p.slots.iter().map(|s| s.asset).collect()
     }
 
-    async fn apply(p: &mut ReelProject, ops: serde_json::Value) -> Result<()> {
+    async fn apply(p: &mut ReelProject, ops: serde_json::Value) -> Result<Vec<String>> {
         let dir = tempfile::tempdir().unwrap();
         let ops: Vec<EditOp> = serde_json::from_value(ops).unwrap();
         apply_ops(p, &ops, &config(dir.path())).await
@@ -3409,6 +3655,447 @@ mod tests {
         p.save(&path).unwrap();
         assert_eq!(read(&path)["version"], 2);
         assert_eq!(ReelProject::load(&path).unwrap().audio_start, 16.7);
+    }
+
+    fn title(text: &str, first: usize, last: usize) -> EffectUse {
+        EffectUse {
+            effect: Effect::new(EffectKind::Title, serde_json::json!({"text": text})).unwrap(),
+            first,
+            last,
+            seed: 0,
+        }
+    }
+
+    /// The newest format this build reads is the one its newest effect kind
+    /// needs, so adding a kind without raising `VERSION` fails here.
+    #[test]
+    fn version_is_the_format_the_newest_effect_kind_needs() {
+        assert_eq!(
+            EffectKind::ALL.iter().map(|&k| format_for(k)).max(),
+            Some(VERSION)
+        );
+    }
+
+    /// Effects write version 3; a project without them saves with exactly
+    /// the version it had before effects existed, and v1/v2 files load.
+    #[test]
+    fn only_effects_write_format_version_3() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.eidetic.json");
+        let read = |path: &Path| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let mut p = four();
+        p.save(&path).unwrap();
+        assert_eq!(read(&path)["version"], 1);
+        assert!(read(&path).get("effects").is_none());
+        let v1 = ReelProject::load(&path).unwrap();
+        v1.save(&path).unwrap();
+        assert_eq!(read(&path)["version"], 1);
+
+        p.audio_start = 2.0;
+        p.save(&path).unwrap();
+        assert_eq!(read(&path)["version"], 2);
+        let v2 = ReelProject::load(&path).unwrap();
+        assert!(v2.effects.is_empty());
+        v2.save(&path).unwrap();
+        assert_eq!(read(&path)["version"], 2);
+
+        p.effects = vec![EffectUse {
+            effect: Effect::new(
+                EffectKind::Title,
+                serde_json::json!({"text": "Kashmir", "subtitle": "2026", "position": "top"}),
+            )
+            .unwrap(),
+            first: 2,
+            last: 3,
+            seed: 9,
+        }];
+        p.save(&path).unwrap();
+        assert_eq!(read(&path)["version"], 3);
+        assert_eq!(read(&path)["effects"][0]["effect"], "title");
+        let back = ReelProject::load(&path).unwrap();
+        assert_eq!(back.effects, p.effects);
+        back.validate().unwrap();
+
+        // A version 3 file without effects (a hand edit) loads too.
+        let mut v = read(&path);
+        v.as_object_mut().unwrap().remove("effects");
+        let bare = ReelProject::parse(&path, &serde_json::to_vec(&v).unwrap()).unwrap();
+        assert!(bare.effects.is_empty());
+    }
+
+    /// A newer build's file is called newer even when an effect kind this
+    /// build does not know would stop it parsing.
+    #[test]
+    fn a_newer_project_is_refused_as_newer_before_its_effects_parse() {
+        let mut v = serde_json::to_value(four()).unwrap();
+        v["version"] = serde_json::json!(4);
+        v["effects"] = serde_json::json!([{"effect": "sparkle", "version": 1, "first": 1,
+                                            "last": 1, "params": {}}]);
+        let err = ReelProject::parse(Path::new("p.json"), &serde_json::to_vec(&v).unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("version 4 project; this build reads up to 3"),
+            "{err}"
+        );
+    }
+
+    /// A project naming an effect this build refuses says which one and
+    /// why, rather than only that the file is not a project.
+    #[test]
+    fn effect_params_out_of_range_are_refused_naming_the_effect_and_field() {
+        let long = "x".repeat(41);
+        for (params, want) in [
+            (
+                serde_json::json!({"text": "x", "colour": "#fff"}),
+                "unknown field `colour`",
+            ),
+            (
+                serde_json::json!({"text": long}),
+                "text is 41 characters; at most 40",
+            ),
+            (
+                serde_json::json!({"text": "x", "accent": "gold"}),
+                "accent \"gold\"",
+            ),
+        ] {
+            let mut v = serde_json::to_value(four()).unwrap();
+            v["version"] = serde_json::json!(3);
+            v["effects"] = serde_json::json!([{"effect": "title", "version": 1, "first": 1,
+                                                "last": 1, "params": params}]);
+            let err = ReelProject::parse(Path::new("p.json"), &serde_json::to_vec(&v).unwrap())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("effect 1: title: "), "{err}");
+            assert!(err.contains(want), "{err}");
+        }
+    }
+
+    #[test]
+    fn validate_refuses_effect_ranges_overlaps_and_limits_naming_the_effect() {
+        // four(): slots of 2, 3, 4 and 5 s.
+        let refused = |effects: Vec<EffectUse>, slots: Option<usize>| -> String {
+            let mut p = four();
+            if let Some(n) = slots {
+                p.slots = (0..n)
+                    .map(|_| Slot {
+                        duration: 0.5,
+                        ..p.slots[0].clone()
+                    })
+                    .collect();
+            }
+            p.effects = effects;
+            format!("{:#}", p.validate().unwrap_err())
+        };
+        let cases = [
+            (
+                refused(vec![title("x", 3, 5)], None),
+                "effect 1 (title): last is 5, past the cut list's 4",
+            ),
+            (
+                refused(vec![title("x", 3, 2)], None),
+                "effect 1 (title): first (3) is after last (2)",
+            ),
+            (
+                refused(vec![title("x", 1, 2), title("y", 2, 3)], None),
+                "effects 1 (title) and 2 (title) both cover slot 2",
+            ),
+            (
+                refused(vec![title("x", 1, 13)], Some(13)),
+                "effect 1 (title): covers 13 slots",
+            ),
+            (
+                refused(vec![title("x", 1, 4)], None),
+                "slots 1-4 run 14.00 s; a title needs 1.5 to 12 s",
+            ),
+            (
+                refused(vec![title("x", 1, 2)], Some(4)),
+                "slots 1-2 run 1.00 s",
+            ),
+        ];
+        for (got, want) in cases {
+            assert!(got.contains(want), "{got}");
+        }
+        let mut p = four();
+        p.effects = vec![title("x", 1, 2), title("y", 3, 3)];
+        p.validate().unwrap();
+    }
+
+    fn effect_ranges(p: &ReelProject) -> Vec<(usize, usize)> {
+        p.effects.iter().map(|u| (u.first, u.last)).collect()
+    }
+
+    #[tokio::test]
+    async fn a_drop_shrinks_an_effect_and_dropping_all_its_slots_removes_it() {
+        let mut p = four();
+        p.effects = vec![title("x", 2, 3)];
+        let notes = apply(&mut p, serde_json::json!([{"op": "drop", "slot": 2}]))
+            .await
+            .unwrap();
+        assert_eq!(effect_ranges(&p), [(2, 2)]);
+        assert!(
+            notes.iter().any(|n| n.contains("now covers slots 2-2")),
+            "{notes:?}"
+        );
+
+        let mut p = four();
+        p.effects = vec![title("x", 2, 3), title("y", 4, 4)];
+        let notes = apply(
+            &mut p,
+            serde_json::json!([{"op": "drop", "slot": 2}, {"op": "drop", "slot": 3}]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(effect_ranges(&p), [(2, 2)], "the second title moved up");
+        assert_eq!(
+            notes,
+            ["effect 1 (title over slots 2-3) covered only dropped slots and was removed"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_drop_in_the_same_batch_can_bring_a_range_back_inside_its_limits() {
+        // Slots 2-3 run 3 + 4 s. Retimed to 9 + 4 = 13 s the title would be
+        // past its 12 s; dropping slot 3 in the same call leaves it at 9 s.
+        let mut p = four();
+        p.effects = vec![title("x", 2, 3)];
+        apply(
+            &mut p,
+            serde_json::json!([
+                {"op": "retime", "slot": 2, "secs": 9.0},
+                {"op": "drop", "slot": 3}
+            ]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(effect_ranges(&p), [(2, 2)]);
+
+        // Without the drop the batch is still refused.
+        let mut p = four();
+        p.effects = vec![title("x", 2, 3)];
+        let err = apply(
+            &mut p,
+            serde_json::json!([{"op": "retime", "slot": 2, "secs": 9.0}]),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("run 13.00 s"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_reorder_may_move_a_range_whole_but_never_split_it() {
+        let mut p = four();
+        p.effects = vec![title("x", 2, 3)];
+        let a = assets(&p);
+        let err = apply(
+            &mut p,
+            serde_json::json!([{"op": "reorder", "order": [2, 1, 3, 4]}]),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("would split effect 1 (title over slots 2-3)"),
+            "{err}"
+        );
+        assert_eq!(assets(&p), a, "a refused reorder moved slots");
+
+        // Moving into the range is a split too.
+        let mut p = four();
+        p.effects = vec![title("x", 2, 3)];
+        let err = apply(
+            &mut p,
+            serde_json::json!([{"op": "reorder", "order": [2, 4, 3, 1]}]),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("effect 1 (title"), "{err}");
+
+        // The whole block moves, and shuffling inside it is fine.
+        let mut p = four();
+        p.effects = vec![title("x", 2, 3)];
+        let a = assets(&p);
+        apply(
+            &mut p,
+            serde_json::json!([{"op": "reorder", "order": [3, 2, 1, 4]}]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(effect_ranges(&p), [(1, 2)]);
+        apply(
+            &mut p,
+            serde_json::json!([{"op": "reorder", "order": [1, 2, 4, 3]}]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(effect_ranges(&p), [(1, 2)]);
+        assert_eq!(assets(&p), [a[2], a[1], a[3], a[0]]);
+    }
+
+    #[tokio::test]
+    async fn retime_transition_pin_and_rotate_keep_effects_on_their_slots() {
+        let mut p = four();
+        p.effects = vec![title("x", 2, 3)];
+        apply(
+            &mut p,
+            serde_json::json!([
+                {"op": "retime", "slot": 2, "secs": 1.0},
+                {"op": "transition", "slot": 3, "style": "crossfade:0.4"},
+                {"op": "pin", "slot": 2},
+                {"op": "rotate", "slot": 3, "degrees": 90},
+            ]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(effect_ranges(&p), [(2, 3)]);
+        assert_eq!(p.slots[1].duration, 1.0);
+    }
+
+    /// Swap keeps the slot's length and place, so the anchoring it goes
+    /// through (no drop, no reorder) leaves every range alone.
+    #[test]
+    fn an_identity_order_anchors_every_effect_in_place() {
+        let fx = vec![title("x", 1, 2), title("y", 4, 4)];
+        let (kept, notes) = anchor_effects(fx.clone(), 4, &[0, 1, 2, 3]).unwrap();
+        assert_eq!(kept, fx);
+        assert!(notes.is_empty());
+    }
+
+    /// An edit that would take an effect out of its limits is refused, the
+    /// way out named, and nothing changes.
+    #[tokio::test]
+    async fn edits_that_break_an_effects_limits_are_refused_with_the_way_out() {
+        let mut p = four();
+        p.effects = vec![title("x", 2, 3)];
+        let err = apply(
+            &mut p,
+            serde_json::json!([
+                {"op": "retime", "slot": 2, "secs": 0.5},
+                {"op": "retime", "slot": 3, "secs": 0.5},
+            ]),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("effect 1 (title): slots 2-3 run 1.00 s"),
+            "{err}"
+        );
+        assert!(err.contains("remove_effect"), "{err}");
+
+        let mut p = four();
+        p.slots[0].duration = 1.0;
+        p.effects = vec![title("x", 1, 2)];
+        let err = apply(&mut p, serde_json::json!([{"op": "drop", "slot": 2}]))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("effect 1 (title): slots 1-1 run 1.00 s"),
+            "{err}"
+        );
+        // Removing it in the same call lets the drop through.
+        apply(
+            &mut p,
+            serde_json::json!([{"op": "drop", "slot": 2}, {"op": "remove_effect", "effect": 1}]),
+        )
+        .await
+        .unwrap();
+        assert!(p.effects.is_empty());
+    }
+
+    #[tokio::test]
+    async fn effects_are_added_reparamed_and_removed_by_number() {
+        let mut p = four();
+        apply(
+            &mut p,
+            serde_json::json!([{"op": "add_effect", "effect": "title", "first": 2, "last": 3,
+                                "params": {"text": "Kashmir"}, "seed": 4}]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(effect_ranges(&p), [(2, 3)]);
+        assert_eq!(p.effects[0].seed, 4);
+        // Added ranges are original numbers, carried through a drop.
+        apply(
+            &mut p,
+            serde_json::json!([
+                {"op": "add_effect", "effect": "title", "first": 4, "last": 4,
+                 "params": {"text": "End"}},
+                {"op": "drop", "slot": 1},
+            ]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(effect_ranges(&p), [(1, 2), (3, 3)]);
+        apply(
+            &mut p,
+            serde_json::json!([{"op": "set_effect_params", "effect": 2,
+                                "params": {"text": "Fin", "position": "top"}}]),
+        )
+        .await
+        .unwrap();
+        let Effect::Title(t) = &p.effects[1].effect;
+        assert_eq!(
+            (t.text.as_str(), t.position),
+            ("Fin", effects::Position::Top)
+        );
+        apply(
+            &mut p,
+            serde_json::json!([{"op": "remove_effect", "effect": 1}]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(effect_ranges(&p), [(3, 3)]);
+
+        for (ops, want) in [
+            (
+                serde_json::json!([{"op": "remove_effect", "effect": 2}]),
+                "no effect 2; the project has 1",
+            ),
+            (
+                serde_json::json!([{"op": "set_effect_params", "effect": 0, "params": {"text": "x"}}]),
+                "no effect 0",
+            ),
+            (
+                serde_json::json!([{"op": "remove_effect", "effect": 1},
+                                   {"op": "remove_effect", "effect": 1}]),
+                "removed twice",
+            ),
+            (
+                serde_json::json!([{"op": "remove_effect", "effect": 1},
+                                   {"op": "set_effect_params", "effect": 1, "params": {"text": "x"}}]),
+                "both removed and given new params",
+            ),
+            (
+                serde_json::json!([{"op": "set_effect_params", "effect": 1, "params": {"txt": "x"}}]),
+                "set_effect_params 1: title: params: unknown field `txt`",
+            ),
+            (
+                serde_json::json!([{"op": "add_effect", "effect": "title", "first": 2, "last": 3,
+                                    "params": {"text": "x"}}]),
+                "both cover slot 3",
+            ),
+            (
+                serde_json::json!([{"op": "add_effect", "effect": "title", "first": 1, "last": 9,
+                                    "params": {"text": "x"}}]),
+                "past the cut list's 3 slot(s)",
+            ),
+            (
+                serde_json::json!([{"op": "add_effect", "effect": "title", "first": 1, "last": 1,
+                                    "params": "x"}]),
+                "params must be a JSON object",
+            ),
+        ] {
+            let before = effect_ranges(&p);
+            let err = apply(&mut p, ops.clone()).await.unwrap_err().to_string();
+            assert!(err.contains(want), "{ops}: {err}");
+            assert_eq!(effect_ranges(&p), before, "{ops}");
+        }
     }
 
     /// A hand-edited note that does not match the slot is refused: an

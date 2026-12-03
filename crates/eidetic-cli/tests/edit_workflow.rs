@@ -235,10 +235,17 @@ fn edit_reel_descriptions_state_the_contract_the_tests_check() {
         "moves with it on reorder",
         "use two calls",
         "changes nothing on disk",
+        "add_effect",
+        "remove_effect",
+        "set_effect_params",
+        "At most one effect per slot",
+        "refused naming the effect",
     ] {
         assert!(edit.contains(claim), "edit_reel description lost {claim:?}");
     }
     assert!(describe("render").contains("reel.mp4 → reel.preview.mp4"));
+    assert!(describe("render").contains("hyperframes when the project has effects"));
+    assert!(describe("export_otio").contains("effects"));
     // Every tool that writes for a project states the write rule.
     for tool in ["create_reel", "edit_reel", "render", "export_otio"] {
         let d = describe(tool);
@@ -406,6 +413,358 @@ fn reel_edit_cli_repairs_a_project_the_mcp_tools_refuse() {
 
     mcp.call("export_otio", json!({"project": arg})).unwrap();
     assert!(dir.join("reel.otio").is_file());
+}
+
+// ---------------------------------------------------------------------------
+// Effects (add_effect / set_effect_params / remove_effect, list_effects)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn list_effects_offers_title_with_its_params_schema() {
+    let home = scratch();
+    let mut mcp = Mcp::start(home.path());
+    let out = mcp.call("list_effects", json!({})).unwrap();
+    let title = out["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == "title")
+        .unwrap_or_else(|| panic!("no title in {out}"))
+        .clone();
+    assert_eq!(title["version"], 1);
+    assert_eq!(title["kind"], "overlay");
+    assert!(title["summary"].as_str().unwrap().len() > 20, "{title}");
+    assert_eq!(title["slots"]["min"], 1);
+    assert_eq!(title["total_secs"]["min"], 1.5);
+    let schema = &title["params_schema"];
+    assert!(schema["properties"]["text"].is_object(), "{schema}");
+    assert_eq!(schema["additionalProperties"], json!(false), "{schema}");
+    assert!(
+        out["note"]
+            .as_str()
+            .unwrap()
+            .contains("eidetic engine install")
+    );
+}
+
+#[test]
+fn edit_reel_adds_reparams_and_removes_effects_that_follow_the_cut() {
+    let home = scratch();
+    let dir = home.path();
+    // Slots of 1, 2, 3 and 4 s.
+    let project = four_photos(dir);
+    let mut mcp = Mcp::start(dir);
+    let edit = |mcp: &mut Mcp, ops: Value| {
+        mcp.call(
+            "edit_reel",
+            json!({"project": project.to_str().unwrap(), "ops": ops}),
+        )
+    };
+
+    let out = edit(
+        &mut mcp,
+        json!([{"op": "add_effect", "effect": "title", "first": 2, "last": 3,
+                "params": {"text": "Kashmir", "subtitle": "2026"}}]),
+    )
+    .unwrap();
+    let fx = &out["effects"][0];
+    assert_eq!(
+        (fx["n"].clone(), fx["effect"].clone()),
+        (json!(1), json!("title"))
+    );
+    assert_eq!(
+        (fx["first"].clone(), fx["last"].clone()),
+        (json!(2), json!(3))
+    );
+    assert_eq!(
+        (fx["start"].clone(), fx["end"].clone()),
+        (json!(1.0), json!(6.0))
+    );
+    assert_eq!(fx["params"]["subtitle"], "2026");
+    let disk = saved(&project);
+    assert_eq!(disk["version"], 3);
+    assert_eq!(disk["effects"][0]["params"]["text"], "Kashmir");
+
+    let out = edit(
+        &mut mcp,
+        json!([{"op": "set_effect_params", "effect": 1,
+                "params": {"text": "Ladakh", "position": "top"}}]),
+    )
+    .unwrap();
+    assert_eq!(out["effects"][0]["params"]["text"], "Ladakh");
+    assert_eq!(saved(&project)["version"], 3);
+    assert!(out.get("notes").is_none(), "{out}");
+
+    // Refusals name the effect and change nothing on disk.
+    let before = std::fs::read(&project).unwrap();
+    for (ops, want) in [
+        (
+            json!([{"op": "reorder", "order": [2, 1, 3, 4]}]),
+            "would split effect 1 (title over slots 2-3)",
+        ),
+        (
+            json!([{"op": "add_effect", "effect": "title", "first": 3, "last": 4,
+                    "params": {"text": "x"}}]),
+            "both cover slot 3",
+        ),
+        (
+            json!([{"op": "set_effect_params", "effect": 1, "params": {"text": "x", "size": 9}}]),
+            "unknown field `size`",
+        ),
+        (json!([{"op": "remove_effect", "effect": 2}]), "no effect 2"),
+    ] {
+        let err = edit(&mut mcp, ops.clone()).unwrap_err();
+        assert!(err.contains(want), "{ops}: {err}");
+        assert_eq!(std::fs::read(&project).unwrap(), before, "{ops} wrote");
+    }
+
+    // Swap-free edits keep it on its slots; moving the whole range moves it.
+    let out = edit(
+        &mut mcp,
+        json!([{"op": "retime", "slot": 2, "secs": 2.5}, {"op": "reorder", "order": [2, 3, 1, 4]}]),
+    )
+    .unwrap();
+    assert_eq!(
+        (
+            out["effects"][0]["first"].clone(),
+            out["effects"][0]["last"].clone()
+        ),
+        (json!(1), json!(2))
+    );
+    assert_eq!(out["effects"][0]["end"], json!(5.5));
+
+    // A drop inside the range shrinks it, and the result says so.
+    let out = edit(&mut mcp, json!([{"op": "drop", "slot": 1}])).unwrap();
+    assert_eq!(
+        (
+            out["effects"][0]["first"].clone(),
+            out["effects"][0]["last"].clone()
+        ),
+        (json!(1), json!(1))
+    );
+    let notes = out["notes"].to_string();
+    assert!(notes.contains("now covers slots 1-1"), "{notes}");
+
+    let out = edit(&mut mcp, json!([{"op": "remove_effect", "effect": 1}])).unwrap();
+    assert_eq!(out["effects"], json!([]));
+    let disk = saved(&project);
+    assert_eq!(
+        disk["version"], 1,
+        "a project without effects saves as before"
+    );
+    assert!(disk.get("effects").is_none());
+}
+
+#[test]
+fn reel_edit_cli_adds_reparams_and_removes_effects() {
+    let home = scratch();
+    let dir = home.path();
+    let project = four_photos(dir);
+    let reel_edit = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_eidetic"));
+        cmd.args(["reel", "edit"])
+            .arg(&project)
+            .args(args)
+            .arg("--dry-run");
+        hermetic(&mut cmd, dir);
+        cmd.output().expect("run eidetic reel edit")
+    };
+    let ok = |out: &std::process::Output| {
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    let stdout = ok(&reel_edit(&[
+        "--add-effect",
+        "title",
+        "2",
+        "3",
+        r#"{"text":"Kashmir"}"#,
+        "--effect-seed",
+        "7",
+    ]));
+    assert!(stdout.contains("Effects:"), "{stdout}");
+    assert!(
+        stdout.contains(r#"title over slots 2-3 (1.0–6.0s): "Kashmir""#),
+        "{stdout}"
+    );
+    let disk = saved(&project);
+    assert_eq!(disk["version"], 3);
+    assert_eq!(disk["effects"][0]["seed"], 7);
+
+    ok(&reel_edit(&[
+        "--set-effect-params",
+        "1",
+        r#"{"text":"Ladakh"}"#,
+    ]));
+    assert_eq!(saved(&project)["effects"][0]["params"]["text"], "Ladakh");
+
+    // Dropping every slot of the range removes the effect and says so.
+    let out = reel_edit(&["--drop", "2", "--drop", "3"]);
+    ok(&out);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("covered only dropped slots and was removed"),
+        "{stderr}"
+    );
+    assert_eq!(saved(&project)["version"], 1);
+
+    ok(&reel_edit(&[
+        "--add-effect",
+        "title",
+        "1",
+        "2",
+        r#"{"text":"Again"}"#,
+    ]));
+    ok(&reel_edit(&["--remove-effect", "1"]));
+    assert!(saved(&project).get("effects").is_none());
+
+    let before = std::fs::read(&project).unwrap();
+    for (args, want) in [
+        (
+            vec!["--add-effect", "sparkle", "1", "1", "{}"],
+            "valid: title",
+        ),
+        (
+            vec!["--add-effect", "title", "1", "1", "[1]"],
+            "--add-effect expects its params as a JSON object",
+        ),
+        (vec!["--set-effect-params", "1", "{}"], "no effect 1"),
+        (vec!["--remove-effect", "1"], "no effect 1"),
+    ] {
+        let out = reel_edit(&args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(stderr.contains(want), "{args:?}: {stderr}");
+        assert_eq!(std::fs::read(&project).unwrap(), before, "{args:?} wrote");
+    }
+}
+
+/// Four photo slots of 1 s with a title over slots 2-3, saved as the
+/// edit tools would save it.
+fn titled_project(dir: &Path) -> PathBuf {
+    let slots: Vec<SlotSpec> = (0..4)
+        .map(|i| photo(&dir.join(format!("p{i}.png")), 1.0))
+        .collect();
+    let project = write_project(dir, (160, 90), "auto", &slots);
+    let mut v = saved(&project);
+    v["version"] = json!(3);
+    v["effects"] = json!([{"effect": "title", "version": 1, "first": 2, "last": 3,
+                           "params": {"text": "Kashmir"}}]);
+    std::fs::write(&project, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    project
+}
+
+#[test]
+fn a_project_with_effects_refuses_the_ffmpeg_engine_and_needs_the_install() {
+    let home = scratch();
+    let dir = home.path();
+    let project = titled_project(dir);
+    let p = project.to_str().unwrap();
+    let output = dir.join("reel.mp4");
+    let before = bytes(&project);
+
+    // The CLI: ffmpeg is refused naming the effect; auto picks the effects
+    // engine, which is not installed. Neither saves the edit.
+    for (engine, want) in [
+        ("ffmpeg", "effect 1 (title over slots 2-3)"),
+        ("auto", "is not installed"),
+    ] {
+        let out = eidetic(
+            dir,
+            &["reel", "edit", p, "--engine", engine, "--look", "mono"],
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{engine}");
+        assert!(stderr.contains(want), "{engine}: {stderr}");
+        assert!(
+            stderr.contains("eidetic engine install"),
+            "{engine}: {stderr}"
+        );
+        if engine == "auto" {
+            assert!(
+                !stderr.contains("only the effects engine draws"),
+                "{stderr}"
+            );
+        }
+        assert_eq!(bytes(&project), before, "{engine}: the edit was saved");
+    }
+
+    // MCP render: the same refusals, before anything is written.
+    let mut mcp = Mcp::start(dir);
+    for engine in [Some("ffmpeg"), Some("auto"), None] {
+        let mut args = json!({"project": p});
+        if let Some(e) = engine {
+            args["engine"] = json!(e);
+        }
+        let err = mcp.call("render", args).unwrap_err();
+        assert!(err.contains("eidetic engine install"), "{engine:?}: {err}");
+        if engine == Some("ffmpeg") {
+            assert!(err.contains("title"), "{err}");
+        } else {
+            // auto picks the effects engine rather than refusing as ffmpeg.
+            assert!(err.contains("is not installed"), "{engine:?}: {err}");
+            assert!(
+                !err.contains("only the effects engine draws"),
+                "{engine:?}: {err}"
+            );
+        }
+    }
+    assert!(!output.exists());
+    assert_eq!(render_dir_listing(dir), Vec::<String>::new());
+    assert_eq!(render_litter(dir), Vec::<String>::new());
+    assert_eq!(bytes(&project), before);
+
+    // The engine is chosen for the project as edited. Removing the effect
+    // gets past the ffmpeg refusal in the same call and saves the edit
+    // (the render itself may then fail: the photos do not exist)...
+    let out = eidetic(
+        dir,
+        &[
+            "reel",
+            "edit",
+            p,
+            "--remove-effect",
+            "1",
+            "--engine",
+            "ffmpeg",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("only the effects engine draws"),
+        "{stderr}"
+    );
+    assert!(saved(&project).get("effects").is_none(), "{stderr}");
+    // ...and adding one to a project without effects is refused before
+    // anything is saved.
+    let bare = bytes(&project);
+    let out = eidetic(
+        dir,
+        &[
+            "reel",
+            "edit",
+            p,
+            "--add-effect",
+            "title",
+            "2",
+            "3",
+            r#"{"text":"Kashmir"}"#,
+            "--engine",
+            "ffmpeg",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("effect 1 (title over slots 2-3)"),
+        "{stderr}"
+    );
+    assert_eq!(bytes(&project), bare, "the added effect was saved");
 }
 
 // ---------------------------------------------------------------------------
@@ -3210,6 +3569,7 @@ fn render_tool_takes_an_engine_and_reports_it() {
     ] {
         let out = render(&mut mcp, engine).unwrap();
         assert_eq!(out["engine"], json!(reported), "{engine:?}");
+        assert_eq!(out["rendered_with"], json!("ffmpeg"), "{engine:?}");
         assert_eq!(size_of(&output), (160, 90));
     }
     let reel = bytes(&output);
@@ -3790,4 +4150,158 @@ fn dips_and_slides_match_ffmpegs_xfade() {
             }
         }
     }
+}
+
+/// Frame `n` of `video` as rgb24 rows.
+fn frame_rgb(video: &Path, n: u32) -> Vec<u8> {
+    let out = Command::new(eidetic_ingest::video::ffmpeg().unwrap())
+        .args(["-v", "error", "-i"])
+        .arg(video)
+        .args([
+            "-vf",
+            &format!("select=eq(n\\,{n}),format=rgb24"),
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out.stdout.is_empty(),
+        "no frame {n} in {}",
+        video.display()
+    );
+    out.stdout
+}
+
+/// Every decoded frame's MD5, as ffmpeg's framemd5 muxer lists them.
+fn framemd5(video: &Path) -> String {
+    let out = Command::new(eidetic_ingest::video::ffmpeg().unwrap())
+        .args(["-v", "error", "-i"])
+        .arg(video)
+        .args(["-map", "0:v", "-f", "framemd5", "-"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A title over slots 2-3 of four 1 s grey clips, at full size and as a
+/// preview: its bright pixels appear only inside the range (frames 15 and
+/// 105 are plain grey, frame 60 is not) and only inside the safe zone, even
+/// for a word of wide capitals, and two renders give the same frames.
+#[test]
+fn a_title_draws_only_inside_its_range_and_safe_zone_identically_twice() {
+    let Some(engine_dir) = test_engine() else {
+        return;
+    };
+    let home = scratch();
+    let dir = home.path();
+    let grey = dir.join("grey.mp4");
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x303030:s=1080x1920:r=30:d=2",
+        "-pix_fmt",
+        "yuv420p",
+        grey.to_str().unwrap(),
+    ]);
+    let slots: Vec<SlotSpec> = (0..4)
+        .map(|_| clip_slot(&grey, 1.0, json!("cut")))
+        .collect();
+    let project = write_project(dir, (1080, 1920), "pad", &slots);
+    let mut v = saved(&project);
+    v["version"] = json!(3);
+    v["effects"] = json!([{"effect": "title", "version": 1, "first": 2, "last": 3,
+                           "params": {"text": "Kashmir in winter", "subtitle": "2026"}}]);
+    std::fs::write(&project, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+
+    let mut mcp = engine_mcp(dir, &engine_dir);
+    // auto picks the effects engine for a project with effects.
+    let out = mcp
+        .call("render", json!({"project": project.to_str().unwrap()}))
+        .unwrap();
+    assert_eq!(out["engine"], "auto");
+    assert_eq!(out["rendered_with"], "hyperframes");
+    let first = PathBuf::from(out["output"].as_str().unwrap()).with_file_name("first.mp4");
+    std::fs::rename(dir.join("reel.mp4"), &first).unwrap();
+    let again = render_aside(&mut mcp, &project, "hyperframes", false, "again");
+    assert_eq!(framemd5(&first), framemd5(&again), "two renders differ");
+    let preview = render_aside(&mut mcp, &project, "hyperframes", true, "preview");
+    // Wide capitals run wider than the per-character width the first size
+    // assumes, so only the measured shrink keeps them in the safe zone.
+    v["effects"][0]["params"] = json!({"text": "WMWMWMWMWMWM"});
+    std::fs::write(&project, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    let wide = render_aside(&mut mcp, &project, "hyperframes", false, "wide");
+
+    for (video, (w, h)) in [
+        (&first, (1080usize, 1920usize)),
+        (&preview, (540, 960)),
+        (&wide, (1080, 1920)),
+    ] {
+        let what = video.file_name().unwrap().to_string_lossy().into_owned();
+        // The safe zone scaled to this frame, with a pixel of slack for
+        // antialiased edges.
+        let (sx, sy) = (w as f64 / 1080.0, h as f64 / 1920.0);
+        let (x0, y0, x1, y1) = (
+            120.0 * sx - 1.0,
+            288.0 * sy - 1.0,
+            888.0 * sx + 1.0,
+            1248.0 * sy + 1.0,
+        );
+        let bright = |frame: &[u8]| -> Vec<(usize, usize)> {
+            assert_eq!(frame.len(), w * h * 3, "{what}");
+            frame
+                .chunks(3)
+                .enumerate()
+                .filter(|(_, px)| px.iter().any(|&c| c >= 160))
+                .map(|(i, _)| (i % w, i / w))
+                .collect()
+        };
+        for n in [15, 105] {
+            let frame = frame_rgb(video, n);
+            assert!(
+                bright(&frame).is_empty(),
+                "{what}: title pixels in frame {n}"
+            );
+            let off = frame.iter().filter(|&&c| c.abs_diff(0x30) > 12).count();
+            assert_eq!(off, 0, "{what}: frame {n} is not the plain grey clip");
+        }
+        let lit = bright(&frame_rgb(video, 60));
+        assert!(
+            lit.len() > 500,
+            "{what}: frame 60 shows no title ({} px)",
+            lit.len()
+        );
+        let outside: Vec<_> = lit
+            .iter()
+            .filter(|&&(x, y)| {
+                let (x, y) = (x as f64, y as f64);
+                x < x0 || x > x1 || y < y0 || y > y1
+            })
+            .take(5)
+            .collect();
+        assert!(
+            outside.is_empty(),
+            "{what}: title pixels outside the safe zone at {outside:?}"
+        );
+    }
+
+    // The ffmpeg engine cannot draw it.
+    let err = mcp
+        .call(
+            "render",
+            json!({"project": project.to_str().unwrap(), "engine": "ffmpeg"}),
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("eidetic engine install") && err.contains("title"),
+        "{err}"
+    );
 }

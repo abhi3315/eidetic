@@ -45,8 +45,10 @@ not invented.
    `reorder`: with 4 slots, dropping 2 and reordering is
    `drop 2` + `order [4, 1, 3]`, never the post-drop numbers. Ops apply
    in a fixed order whatever order you list them: pin/unpin → retime →
-   transition → swap → rotate → drop → reorder. A bad op fails the whole
-   call and nothing is saved.
+   transition → swap → rotate → drop → reorder. Effect ops (see "Titles
+   and other effects" below) use the same slot numbers, and their ranges
+   follow the drops and the reorder. A bad op fails the whole call and
+   nothing is saved.
    - **Sideways or upside-down content.** Phones filming with orientation
      lock on record clips whose metadata says upright while the picture
      lies on its side (sky on the left or right edge), and a phone held
@@ -85,12 +87,55 @@ not invented.
    The preview's extension is replaced, not appended to: output
    `reel.mp4` previews to `reel.preview.mp4` (the `output` the tool
    returns); it never replaces the full-res reel or changes the project.
-   Leave `engine` out (auto). Pass `engine: "hyperframes"` only when the
-   human asks for the effects engine and has run `eidetic engine install`.
+   Leave `engine` out (auto): it renders a project with effects on the
+   effects engine and everything else with ffmpeg (`rendered_with` in the
+   result says which). `engine: "ffmpeg"` is refused for a project with
+   effects; if the effects engine is missing, the error names
+   `eidetic engine install` — ask the human to run it, don't drop the
+   effects to get a render through.
 6. Apply follow-ups to the same project; render full-res once, at the end.
 7. Offer **`export_otio`** when the user wants polish beyond the tools
    (speed-ramps, grading, captions): the cut opens in Kdenlive 25.04+ /
-   Resolve 18.5+ with every clip live.
+   Resolve 18.5+ with every clip live. Effects are not drawn in it; the
+   timeline's metadata lists them so the editor can rebuild them.
+
+## Titles and other effects
+
+Effects sit on their own track over a run of slots. `list_effects` names
+them (today: `title`) with their limits and a `params_schema`; read it
+before the first `add_effect`.
+
+- **Add one** with
+  `{"op": "add_effect", "effect": "title", "first": 1, "last": 2,
+  "params": {"text": "Kashmir", "subtitle": "Winter 2026", "position":
+  "top"}}`. `first`/`last` are slot numbers from the same cut list as
+  every other op. Re-word it with `set_effect_params` (the whole params
+  object; effect numbers are the `n` of the cut list's `effects`), drop it
+  with `remove_effect`.
+- **At most one effect per slot.** Two titles need two separate runs of
+  slots.
+- **Title timing.** A title spans 1.5–12 s of slots. Its words rise in
+  over about half a second, the subtitle a beat later, and everything
+  leaves upward in the last quarter second of the range, so give it at
+  least two short beat slots or one long one, and end it where the music
+  turns. Opening titles belong on slot 1 (or 1–2). A closing title over the
+  last slots does not fade with the picture: it stays at full strength and
+  leaves upward on its own in its last quarter second, over the video's
+  tail fade when there is music (without music there is no fade).
+- **Keep it short.** Up to 40 characters each for text and subtitle; Latin,
+  Greek and Cyrillic letters, digits and punctuation (the bundled font has
+  no Devanagari, CJK or emoji, and those are refused rather than drawn in
+  some other font). It stays inside the safe zone that platform buttons
+  and captions leave free, so it is legible on a phone.
+- **Edits move it with its slots.** Swap, retime, transition, pin and
+  rotate leave it on its slots. A drop shrinks its range; dropping all of
+  its slots removes it, and the result's `notes` say so — tell the human.
+  A reorder can shuffle slots inside the range or move the whole range,
+  but one that would split it, or move another slot into it, is refused
+  naming the effect: reorder around it, or remove it first. An edit that
+  would leave it under 1.5 s (a retime or a drop) is refused too.
+- **Render** with `engine` left out; the effects engine draws effects and
+  needs `eidetic engine install` once.
 
 ## Editing conventions
 

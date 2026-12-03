@@ -227,7 +227,8 @@ enum Command {
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=9))]
         variations: u32,
 
-        /// Renderer: auto (ffmpeg today), ffmpeg, or hyperframes (the
+        /// Renderer: auto (hyperframes when the project has effects, else
+        /// ffmpeg; a new reel has none), ffmpeg, or hyperframes (the
         /// optional effects engine; needs `eidetic engine install`).
         #[arg(long, default_value = "auto", value_parser = reel::Engine::parse)]
         engine: reel::Engine,
@@ -315,7 +316,9 @@ enum ReelAction {
     /// then applied as pin/unpin → retime → transition → swap → rotate →
     /// drop → reorder. A transition belongs to its shot and moves with it on
     /// --reorder; to set the joint into a NEW position, reorder first and
-    /// transition in a second edit.
+    /// transition in a second edit. Effect edits use the same slot numbers;
+    /// effect ranges then follow --drop (an effect whose slots are all
+    /// dropped is removed) and --reorder (refused if it would split one).
     Edit {
         /// The project file a previous render wrote (reel.eidetic.json).
         project: PathBuf,
@@ -368,6 +371,27 @@ enum ReelAction {
         #[arg(long)]
         reorder: Option<String>,
 
+        /// Put a built-in effect over slots FIRST to LAST with its params
+        /// as a JSON object: --add-effect title 2 3 '{"text":"Kashmir",
+        /// "subtitle":"2026"}'. Effects: title. At most one effect per
+        /// slot; the effects engine renders them. Repeatable.
+        #[arg(long, num_args = 4, value_names = ["EFFECT", "FIRST", "LAST", "PARAMS"])]
+        add_effect: Vec<String>,
+
+        /// Seed for the effects this call adds (default 0).
+        #[arg(long, value_name = "SEED", requires = "add_effect")]
+        effect_seed: Option<u32>,
+
+        /// Remove effect N, numbered as under "Effects:" in the cut list.
+        /// Repeatable.
+        #[arg(long, value_name = "N")]
+        remove_effect: Vec<usize>,
+
+        /// Replace effect N's params with a new JSON object:
+        /// --set-effect-params 1 '{"text":"Ladakh"}'. Repeatable.
+        #[arg(long, num_args = 2, value_names = ["N", "PARAMS"])]
+        set_effect_params: Vec<String>,
+
         /// Render target. Defaults to overwriting the project's own
         /// output; any other existing path is refused.
         #[arg(long, short)]
@@ -378,8 +402,10 @@ enum ReelAction {
         #[arg(long, value_name = "FORMAT")]
         export: Option<String>,
 
-        /// Renderer: auto (ffmpeg today), ffmpeg, or hyperframes (the
-        /// optional effects engine; needs `eidetic engine install`).
+        /// Renderer: auto (hyperframes when the project has effects, else
+        /// ffmpeg), ffmpeg (refused for a project with effects), or
+        /// hyperframes (the optional effects engine; needs `eidetic engine
+        /// install`).
         #[arg(long, default_value = "auto", value_parser = reel::Engine::parse)]
         engine: reel::Engine,
 
@@ -1498,6 +1524,10 @@ async fn main() -> anyhow::Result<()> {
                     rotate,
                     look,
                     reorder,
+                    add_effect,
+                    effect_seed,
+                    remove_effect,
+                    set_effect_params,
                     output,
                     export,
                     engine,
@@ -1516,6 +1546,12 @@ async fn main() -> anyhow::Result<()> {
                 &rotate,
                 look,
                 reorder,
+                EffectFlags {
+                    add: &add_effect,
+                    seed: effect_seed,
+                    remove: &remove_effect,
+                    set: &set_effect_params,
+                },
                 output,
                 export.as_deref(),
                 engine,
@@ -2391,11 +2427,34 @@ fn check_recipe(path: &std::path::Path, params: &[String]) -> anyhow::Result<()>
     Ok(())
 }
 
+/// `reel edit`'s effect flags, as clap gathered them.
+struct EffectFlags<'a> {
+    /// `--add-effect`, four values per use.
+    add: &'a [String],
+    seed: Option<u32>,
+    remove: &'a [usize],
+    /// `--set-effect-params`, two values per use.
+    set: &'a [String],
+}
+
+/// A `--add-effect`/`--set-effect-params` PARAMS value: a JSON object.
+fn params_arg(flag: &str, s: &str) -> anyhow::Result<serde_json::Value> {
+    use anyhow::Context;
+    let v: serde_json::Value = serde_json::from_str(s)
+        .with_context(|| format!("--{flag} expects its params as a JSON object, got {s:?}"))?;
+    anyhow::ensure!(
+        v.is_object(),
+        "--{flag} expects its params as a JSON object, got {s:?}"
+    );
+    Ok(v)
+}
+
 /// `eidetic reel edit` (goals-v0.8.md phase 0): structured mutations of a
 /// persisted cut list, then a re-render. Slot numbers are 1-based against
 /// the cut list as last printed; combined ops are resolved against that
 /// same numbering, then applied as pin/unpin → retime → transition → swap
-/// → rotate → drop → reorder (see `project::apply_ops`).
+/// → rotate → drop → reorder, effect ranges following the drops and the
+/// reorder (see `project::apply_ops`).
 #[allow(clippy::too_many_arguments)]
 async fn reel_edit(
     project_path: &std::path::Path,
@@ -2408,6 +2467,7 @@ async fn reel_edit(
     rotate: &[String],
     look: Option<reel::Look>,
     reorder: Option<String>,
+    fx: EffectFlags<'_>,
     output: Option<PathBuf>,
     export: Option<&str>,
     engine: reel::Engine,
@@ -2470,6 +2530,29 @@ async fn reel_edit(
             .collect::<anyhow::Result<Vec<usize>>>()?;
         ops.push(EditOp::Reorder { order });
     }
+    for &effect in fx.remove {
+        ops.push(EditOp::RemoveEffect { effect });
+    }
+    for c in fx.set.chunks(2) {
+        ops.push(EditOp::SetEffectParams {
+            effect: c[0].parse().with_context(|| {
+                format!(
+                    "--set-effect-params expects an effect number, got {:?}",
+                    c[0]
+                )
+            })?,
+            params: params_arg("set-effect-params", &c[1])?,
+        });
+    }
+    for c in fx.add.chunks(4) {
+        ops.push(EditOp::AddEffect {
+            effect: eidetic_render::effects::EffectKind::parse(&c[0])?,
+            first: parse_slot("add-effect", &c[1])?,
+            last: parse_slot("add-effect", &c[2])?,
+            params: params_arg("add-effect", &c[3])?,
+            seed: fx.seed,
+        });
+    }
 
     let mut proj = project::ReelProject::load(project_path)?;
     let config = Config::from_env()?;
@@ -2479,7 +2562,19 @@ async fn reel_edit(
     if !dry_run {
         engine.check_installed(&config.paths.cache_dir)?;
     }
-    project::apply_ops(&mut proj, &ops, &config).await?;
+    let notes = project::apply_ops(&mut proj, &ops, &config).await?;
+    // What renders the edited project (effects may have come or gone), so
+    // a render that would be refused saves nothing either.
+    let engine = if dry_run {
+        engine
+    } else {
+        let resolved = engine.resolve(&proj.effects)?;
+        resolved.check_installed(&config.paths.cache_dir)?;
+        resolved
+    };
+    for note in &notes {
+        eprintln!("{note}");
+    }
 
     let render_output = output.unwrap_or_else(|| proj.output.clone());
     let render_output =
@@ -2513,7 +2608,9 @@ async fn reel_edit(
     Ok(())
 }
 
-/// Render `proj` to `target` with `engine`. An effects-engine render stops
+/// Render `proj` to `target` with `engine`, resolved against the project's
+/// effects (`auto` picks the effects engine for them). An effects-engine
+/// render stops
 /// on Ctrl-C: its processes lead their own groups, which the terminal's
 /// Ctrl-C misses, so they are killed here, and the render may not publish
 /// after it (any earlier file at the target stays). `Ok(true)` means Ctrl-C
@@ -2532,6 +2629,7 @@ async fn render_stoppable(
         "interrupted (Ctrl-C) before rendering {}",
         target.path.display()
     );
+    let engine = engine.resolve(&proj.effects)?;
     if engine != reel::Engine::Hyperframes {
         project::render_project(proj, &target, cache_dir, engine).await?;
         return Ok(false);

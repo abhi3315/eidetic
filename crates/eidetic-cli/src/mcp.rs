@@ -196,9 +196,12 @@ struct EditReelParams {
     /// Path to the project file (reel.eidetic.json).
     project: String,
     /// Mutations, applied as one all-or-nothing batch. Every slot number
-    /// (reorder included) is 1-based against the cut list as it was BEFORE
-    /// this call, whatever order the ops are listed in; they then apply as
-    /// pin/unpin → retime → transition → swap → rotate → drop → reorder.
+    /// (reorder and effect ranges included) is 1-based against the cut list
+    /// as it was BEFORE this call, whatever order the ops are listed in;
+    /// they then apply as pin/unpin → retime → transition → swap → rotate →
+    /// drop → reorder. Effect numbers (remove_effect, set_effect_params) are
+    /// the 1-based "n" of the effects list before the call; effect ranges
+    /// follow the drops and the reorder.
     ops: Vec<EditOp>,
 }
 
@@ -208,9 +211,10 @@ struct RenderParams {
     project: String,
     /// Render a fast half-resolution preview instead of full size.
     preview: Option<bool>,
-    /// Renderer: auto (the default; ffmpeg today), ffmpeg, or hyperframes
-    /// (the optional effects engine; fails naming `eidetic engine install`
-    /// when it is not installed).
+    /// Renderer: auto (the default: hyperframes when the project has
+    /// effects, else ffmpeg), ffmpeg (refused for a project with effects),
+    /// or hyperframes (the optional effects engine; fails naming `eidetic
+    /// engine install` when it is not installed).
     engine: Option<reel::Engine>,
 }
 
@@ -404,6 +408,36 @@ impl EideticMcp {
     }
 
     #[tool(
+        description = "The built-in effects edit_reel's add_effect can put over a run of slots: per effect its id, version, a one-line summary, kind (overlay: drawn over the slots), the slot count and slot/total seconds it accepts, and params_schema (the JSON Schema of its params). Reads nothing. Effects render only with the effects engine (`eidetic engine install`); render's default engine picks it for a project with effects."
+    )]
+    async fn list_effects(
+        &self,
+        Parameters(_): Parameters<EmptyParams>,
+    ) -> Result<CallToolResult, ErrorData> {
+        use eidetic_render::effects::EffectKind;
+        let effects: Vec<Value> = EffectKind::ALL
+            .iter()
+            .map(|&k| {
+                let l = k.limits();
+                json!({
+                    "id": k.id(),
+                    "version": k.version(),
+                    "summary": k.summary(),
+                    "kind": k.role(),
+                    "slots": {"min": l.slots.start(), "max": l.slots.end()},
+                    "slot_secs": {"min": l.slot_secs.start(), "max": l.slot_secs.end()},
+                    "total_secs": {"min": l.total_secs.start(), "max": l.total_secs.end()},
+                    "params_schema": k.params_schema(),
+                })
+            })
+            .collect();
+        reply(Ok(json!({
+            "effects": effects,
+            "note": "At most one effect per slot. A project with effects renders with the effects engine (render's engine auto picks it; ffmpeg is refused), which `eidetic engine install` sets up.",
+        })))
+    }
+
+    #[tool(
         description = "Library totals: asset counts, size, date range, and embedding readiness. embedded counts assets with a stored vector from any model; model is the active embedding model, ready is how many assets search can rank under it, and pending.images/pending.videos are what `eidetic embed` would process for it."
     )]
     async fn library_stats(
@@ -493,7 +527,7 @@ impl EideticMcp {
     }
 
     #[tool(
-        description = "Mutate a reel project: swap a slot for a fresh search, drop, pin/unpin, retime, set transitions (cut/crossfade/dip/slide/whip, e.g. \"crossfade:0.8\"), rotate, reorder. \
+        description = "Mutate a reel project: swap a slot for a fresh search, drop, pin/unpin, retime, set transitions (cut/crossfade/dip/slide/whip, e.g. \"crossfade:0.8\"), rotate, reorder, and add, re-param or remove effects such as titles. \
             Index basis: every slot number in one call — reorder included — is the 1-based \"n\" from the cut list BEFORE the call; a drop does not renumber later ops. \
             Ops apply in a fixed order regardless of how they are listed: pin/unpin, retime, transition, swap, rotate, drop, reorder. \
             look grades the whole reel (natural, vivid, warm, cool, film, mono; {\"op\":\"look\",\"look\":\"warm\"}, no slot). \
@@ -502,8 +536,9 @@ impl EideticMcp {
             Pinned slots refuse swap and drop; pinning in the same call already protects, unpinning in the same call already releases. \
             A transition belongs to its shot and moves with it on reorder; the shot that ends up first has no joint, so its transition is ignored. \
             To put a transition into a NEW position, use two calls: first {\"op\":\"reorder\",\"order\":[3,1,2]}, then, against the returned numbering, {\"op\":\"transition\",\"slot\":2,\"style\":\"crossfade:0.8\"} (the joint between the new 1st and 2nd shots). \
-            All-or-nothing: an invalid op (bad slot number, pinned slot, bad reorder) changes nothing on disk. \
-            On success saves the project and returns the new cut list. Render separately. \
+            Effects (see list_effects) sit on their own track over a run of slots: {\"op\":\"add_effect\",\"effect\":\"title\",\"first\":2,\"last\":3,\"params\":{\"text\":\"Kashmir\",\"subtitle\":\"2026\"}} (first/last are slot numbers like every other op; optional seed), {\"op\":\"set_effect_params\",\"effect\":1,\"params\":{...}} (replaces the params), {\"op\":\"remove_effect\",\"effect\":1}; effect numbers are the \"n\" of the cut list's effects BEFORE the call. At most one effect per slot, and each effect has its own slot and length limits. Swap, retime, transition, pin and rotate keep an effect on its slots; a drop shrinks its range, and dropping all its slots removes it (the result's notes say so); a reorder may shuffle slots inside a range or move the whole range, but one that would split a range or move another slot into it is refused naming the effect. \
+            All-or-nothing: an invalid op (bad slot number, pinned slot, bad reorder, an effect out of its limits) changes nothing on disk. \
+            On success saves the project and returns the new cut list, with notes when the edit changed more than it was asked to (an effect removed or shrunk, a retime clamped, an ignored transition). Render separately. \
             The project file is saved back where it was loaded, never through a symbolic link or into the library directory. \
             A project planned before Eidetic recorded project ids gets one on save (adopted: true); ops: [] adopts without changing the cut."
     )]
@@ -530,7 +565,7 @@ impl EideticMcp {
                     }
                 };
                 blocking(check.clone()).await?;
-                project::apply_ops(&mut proj, &p.ops, &self.config).await?;
+                let notes = project::apply_ops(&mut proj, &p.ops, &self.config).await?;
                 // An edit must not save what the next load would refuse.
                 proj.validate()
                     .context("the edit would leave the project out of range; nothing was saved")?;
@@ -539,6 +574,9 @@ impl EideticMcp {
                 let mut out = cut_list_json(&proj, &path);
                 if adopted {
                     out["adopted"] = json!(true);
+                }
+                if !notes.is_empty() {
+                    out["notes"] = json!(notes);
                 }
                 blocking(move || {
                     check()?;
@@ -552,7 +590,7 @@ impl EideticMcp {
     }
 
     #[tool(
-        description = "Render a reel project (H.264 + the audio track) and return the path written. engine picks the renderer: auto (the default, ffmpeg today), ffmpeg, or hyperframes, the optional effects engine, which fails naming `eidetic engine install` until that has been run. Full renders replace the project's output; preview=true renders half-resolution to a separate file whose extension is replaced by .preview.mp4 (output reel.mp4 → reel.preview.mp4), leaving the full-res output and the project file untouched. A failed render leaves any earlier file in place. \
+        description = "Render a reel project (H.264 + the audio track) and return the path written. engine picks the renderer: auto (the default: hyperframes when the project has effects, else ffmpeg), ffmpeg (refused for a project with effects, which only the effects engine draws), or hyperframes, the optional effects engine, which fails naming `eidetic engine install` until that has been run; rendered_with says which one ran. Full renders replace the project's output; preview=true renders half-resolution to a separate file whose extension is replaced by .preview.mp4 (output reel.mp4 → reel.preview.mp4), leaving the full-res output and the project file untouched. A failed render leaves any earlier file in place. \
             Replaces an existing file only if it is a render of this same project (renders carry the project id); never writes through a symbolic link or into the library directory. \
             A project without an id is refused until edit_reel with ops: [] adopts it."
     )]
@@ -586,6 +624,7 @@ impl EideticMcp {
                 blocking(check.clone()).await?;
                 target.before_publish = Some(std::sync::Arc::new(check));
                 let engine = p.engine.unwrap_or_default();
+                let rendered_with = engine.resolve(&proj.effects)?;
                 project::render_project(&proj, &target, &self.config.paths.cache_dir, engine)
                     .await?;
                 Ok(json!({
@@ -594,6 +633,7 @@ impl EideticMcp {
                     "seconds": round2(proj.total_secs()),
                     "preview": preview,
                     "engine": engine,
+                    "rendered_with": rendered_with,
                 }))
             }
             .await,
@@ -601,7 +641,7 @@ impl EideticMcp {
     }
 
     #[tool(
-        description = "Export a reel project as OpenTimelineIO (.otio) for hand-polish in Kdenlive 25.04+ or DaVinci Resolve 18.5+. Cuts only; transitions are re-added in the editor. \
+        description = "Export a reel project as OpenTimelineIO (.otio) for hand-polish in Kdenlive 25.04+ or DaVinci Resolve 18.5+. Cuts only; transitions are re-added in the editor, and effects (titles) are not drawn: the timeline's metadata lists them so they can be rebuilt there. \
             Writes beside the output (reel.mp4 → reel.otio), replacing an existing file only if it is an export of this same project (exports carry the project id in their metadata); never writes through a symbolic link or into the library directory. \
             A project without an id is refused until edit_reel with ops: [] adopts it."
     )]
@@ -948,7 +988,27 @@ fn claim_new(output: &Path, library_dir: &Path) -> anyhow::Result<()> {
 
 /// The compact cut-list shape every edit-loop tool returns.
 fn cut_list_json(proj: &ReelProject, project_path: &Path) -> Value {
+    let effects: Vec<Value> = proj
+        .effects
+        .iter()
+        .enumerate()
+        .map(|(k, u)| {
+            let (start, end) = proj.effect_span(u);
+            json!({
+                "n": k + 1,
+                "effect": u.effect.kind(),
+                "version": u.effect.kind().version(),
+                "first": u.first,
+                "last": u.last,
+                "start": round2(start),
+                "end": round2(end),
+                "params": u.effect.params_json(),
+                "seed": u.seed,
+            })
+        })
+        .collect();
     json!({
+        "effects": effects,
         "project": project_path,
         "output": proj.output,
         "prompt": proj.prompt,
