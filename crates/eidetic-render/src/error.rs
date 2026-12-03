@@ -36,6 +36,10 @@ pub enum Error {
     NotInstalled { dir: PathBuf },
     #[error("invalid composition timeline: {reason}")]
     InvalidTimeline { reason: String },
+    /// An effect use whose params, range or limits are out of bounds; the
+    /// reason names the effect and the field.
+    #[error("{reason}")]
+    InvalidEffect { reason: String },
     #[error(
         "the effects engine cannot render the joint into segment {segment}: {reason}; render \
          this reel with the ffmpeg engine (--engine ffmpeg, or engine: \"ffmpeg\" over MCP)"

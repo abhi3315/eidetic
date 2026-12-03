@@ -7,7 +7,15 @@
 //! start, so the joint into segment `i` spans
 //! `[start_i, start_i + segments[i-1].extra)`. One inline script with a
 //! pure `renderAt(t)` draws every frame: no GSAP, no timeline, no network.
+//!
+//! A timeline with effect uses also gets the effect runtime (`runtime.js`),
+//! each used effect's module (`effects/<id>.js`) and the bundled font
+//! (`fonts/InterVariable.woff2`), all loaded by relative path. Effects draw
+//! in their own layer above the stage, after the joints, from the same
+//! `renderAt(t)`. A timeline without effects writes exactly what it did
+//! before effects existed.
 
+use crate::effects::{self, EffectKind, EffectUse};
 use crate::{Error, Result, engine};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -20,6 +28,9 @@ pub struct Timeline {
     pub height: u32,
     pub fps: u32,
     pub segments: Vec<Segment>,
+    /// Effects over the segments, their ranges in 1-based segment numbers
+    /// (one segment per slot).
+    pub effects: Vec<EffectUse>,
 }
 
 /// One prepared segment on a [`Timeline`]. Its reel start is the sum of the
@@ -129,7 +140,19 @@ fn validate(t: &Timeline) -> Result<()> {
     for (i, _, d) in t.joints() {
         check_joint(i + 1, d, t.segments[i].visible)?;
     }
-    Ok(())
+    let visible: Vec<f64> = t.segments.iter().map(|s| s.visible).collect();
+    effects::check(&t.effects, &visible)
+}
+
+/// The effect kinds `t` uses, each once, in order of first use.
+fn kinds(t: &Timeline) -> Vec<EffectKind> {
+    let mut kinds: Vec<EffectKind> = Vec::new();
+    for u in &t.effects {
+        if !kinds.contains(&u.effect.kind()) {
+            kinds.push(u.effect.kind());
+        }
+    }
+    kinds
 }
 
 /// Refuse a joint of `secs` into segment `segment` (1-based) that lasts
@@ -165,12 +188,30 @@ fn secs(x: f64) -> String {
 }
 
 /// Write the composition for `t` into `dir`: the segments as
-/// `assets/NNN.<ext>` (hard-linked, or copied across filesystems) and
-/// `index.html`.
+/// `assets/NNN.<ext>` (hard-linked, or copied across filesystems),
+/// `index.html`, and, when `t` has effects, `runtime.js`, one
+/// `effects/<id>.js` per effect used and `fonts/InterVariable.woff2`.
 pub fn write(t: &Timeline, dir: &Path) -> Result<()> {
     validate(t)?;
     let assets = dir.join("assets");
     std::fs::create_dir_all(&assets).map_err(io_at(&assets))?;
+    if !t.effects.is_empty() {
+        let put = |rel: &str, bytes: &[u8]| -> Result<()> {
+            let path = dir.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(io_at(parent))?;
+            }
+            std::fs::write(&path, bytes).map_err(io_at(&path))
+        };
+        put("runtime.js", effects::RUNTIME.as_bytes())?;
+        put(FONT_PATH, effects::FONT)?;
+        for kind in kinds(t) {
+            put(
+                &format!("effects/{}.js", kind.id()),
+                kind.module().as_bytes(),
+            )?;
+        }
+    }
     let mut names = Vec::with_capacity(t.segments.len());
     for (i, s) in t.segments.iter().enumerate() {
         let ext = asset_ext(&s.path).expect("validated above");
@@ -211,8 +252,95 @@ pub fn render(
     })
 }
 
+/// Where a composition with effects keeps the bundled font.
+const FONT_PATH: &str = "fonts/InterVariable.woff2";
+
+/// What a composition with effects adds to the page: the `@font-face`
+/// rule, the effects layer (outside `#stage`, so the dip's filter never
+/// reaches it) holding one host per use, the scripts to load before the
+/// inline one, and the inline script's `FX` (the uses) and `FXS` (the
+/// mounted effects). Without effects everything is empty but `FXS`.
+struct EffectParts {
+    style: String,
+    layer: String,
+    scripts: String,
+    uses: String,
+}
+
+fn effect_parts(t: &Timeline) -> EffectParts {
+    if t.effects.is_empty() {
+        return EffectParts {
+            style: String::new(),
+            layer: String::new(),
+            scripts: String::new(),
+            uses: "const FXS=[];".into(),
+        };
+    }
+    let starts = t.starts();
+    let safe = effects::safe_zone(t.width, t.height);
+    let uses: Vec<serde_json::Value> = t
+        .effects
+        .iter()
+        .map(|u| {
+            let last = &t.segments[u.last - 1];
+            serde_json::json!({
+                "id": u.effect.kind().id(),
+                "start": starts[u.first - 1],
+                "end": starts[u.last - 1] + last.visible,
+                "panels": (u.first - 1..u.last).map(|i| format!("p{i}")).collect::<Vec<_>>(),
+                "params": u.effect.params_json(),
+                "seed": u.seed,
+                "width": t.width,
+                "height": t.height,
+                "safe": safe,
+            })
+        })
+        .collect();
+    let hosts: String = (0..t.effects.len())
+        .map(|k| format!(r#"<div id="fx{k}" class="fx"></div>"#))
+        .collect();
+    let scripts: String = kinds(t)
+        .iter()
+        .map(|k| format!("<script src=\"effects/{}.js\"></script>\n", k.id()))
+        .collect();
+    EffectParts {
+        style: format!(
+            r#"
+@font-face{{font-family:"Eidetic Inter";src:url("{FONT_PATH}") format("woff2");font-weight:100 900;font-style:normal;font-display:block}}"#
+        ),
+        layer: format!(
+            "<div id=\"effects\" style=\"position:absolute;inset:0;z-index:{};pointer-events:none\">{hosts}</div>\n",
+            t.segments.len() + 1
+        ),
+        scripts: format!("<script src=\"runtime.js\"></script>\n{scripts}"),
+        uses: format!(
+            "const FX={};\nconst FXS=FX.map((u,k)=>EideticFX.mount(u,document.getElementById('fx'+k)));",
+            script_safe(&serde_json::Value::Array(uses).to_string())
+        ),
+    }
+}
+
+/// JSON that cannot end the `<script>` it sits in or open markup there:
+/// `<`, `>` and `&` as `\u` escapes, and the two line separators JavaScript
+/// once refused in string literals. The value is unchanged.
+fn script_safe(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        match c {
+            '<' | '>' | '&' | '\u{2028}' | '\u{2029}' => {
+                write!(out, "\\u{:04x}", c as u32).expect("writing to a String")
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// The page: a black root the size of the reel, one panel per segment
-/// stacked in order, and the script that places them.
+/// stacked in order, the effects layer and its scripts when there are
+/// effects, and the script that places them. The effect hosts exist
+/// before any script runs, and `FX`/`FXS` are defined before the first
+/// `renderAt`, which draws the effects last.
 fn index_html(t: &Timeline, names: &[String]) -> String {
     let (w, h, fps) = (t.width, t.height, t.fps);
     let starts = t.starts();
@@ -242,20 +370,22 @@ fn index_html(t: &Timeline, names: &[String]) -> String {
             )
         })
         .collect();
+    let fx = effect_parts(t);
     format!(
         r#"<!doctype html>
 <html><head><meta charset="utf-8">
 <style>html,body{{margin:0;background:#000}}#root{{width:{w}px;height:{h}px;position:relative;overflow:hidden;background:#000}}
-#stage,.panel{{position:absolute;inset:0}}#stage{{background:#000}}.panel video{{position:absolute;inset:0;width:{w}px;height:{h}px;object-fit:fill}}</style></head>
+#stage,.panel{{position:absolute;inset:0}}#stage{{background:#000}}.panel video{{position:absolute;inset:0;width:{w}px;height:{h}px;object-fit:fill}}{fx_style}</style></head>
 <body>
 <div id="root" data-composition-id="root" data-start="0" data-duration="{total}" data-width="{w}" data-height="{h}" data-fps="{fps}" data-no-timeline>
 <svg width="0" height="0" style="position:absolute"><filter id="lift" color-interpolation-filters="sRGB"><feComponentTransfer><feFuncR type="linear" slope="1" intercept="0"/><feFuncG type="linear" slope="1" intercept="0"/><feFuncB type="linear" slope="1" intercept="0"/></feComponentTransfer></filter></svg>
 <div id="stage">
 {panels}</div>
-<script>
+{fx_layer}{fx_scripts}<script>
 {script}
 const S=[{windows}];
 const J=[{joints}];
+{fx_uses}
 window.addEventListener('hf-seek', e => renderAt(e.detail.time));
 renderAt(0);
 </script>
@@ -265,6 +395,10 @@ renderAt(0);
         windows = windows.join(","),
         joints = joints.join(","),
         script = SCRIPT.replace("WIDTH", &w.to_string()),
+        fx_style = fx.style,
+        fx_layer = fx.layer,
+        fx_scripts = fx.scripts,
+        fx_uses = fx.uses,
     )
 }
 
@@ -293,6 +427,8 @@ renderAt(0);
 /// the first frame at or after it), in float32 from microsecond timestamps
 /// (its AV_TIME_BASE pts), so for a frame at the same time `z` lands on the
 /// same pixel even where a double would round the other way.
+///
+/// Last, every mounted effect draws itself at `t` (`FXS`).
 const SCRIPT: &str = r#"const W=WIDTH, LIFT=16/219;
 const panel=[...document.querySelectorAll('.panel')];
 const funcs=[...document.querySelectorAll('#lift feComponentTransfer > *')];
@@ -325,6 +461,7 @@ function renderAt(t){
   }
   funcs.forEach(f=>f.setAttribute('intercept',String(-lift)));
   stage.style.filter=lift>0?'url(#lift)':'none';
+  for(const e of FXS)e.renderAt(t);
 }"#;
 
 fn io_at(path: &Path) -> impl FnOnce(std::io::Error) -> Error + '_ {
@@ -365,6 +502,7 @@ mod tests {
                 segment(&paths[1], 1.5, 0.5, Joint::Cut),
                 segment(&paths[2], 2.0, 0.0, Joint::Crossfade),
             ],
+            effects: vec![],
         }
     }
 
@@ -454,6 +592,7 @@ mod tests {
                 segment(&p, 1.0, 0.0, Joint::Whip),
                 segment(&p, 1.0, 0.0, Joint::Crossfade),
             ],
+            effects: vec![],
         };
         write(&t, comp.path()).unwrap();
         let html = std::fs::read_to_string(comp.path().join("index.html")).unwrap();
@@ -616,19 +755,41 @@ mod tests {
         k * k * (3.0 - 2.0 * k)
     }
 
-    /// The page's own script, run by Node over a stub DOM at `times`: per
-    /// time, every panel's opacity and transform, the lift and the stage
-    /// filter. `None` without Node.
-    fn run_render_at(html: &str, panels: usize, times: &[f64]) -> Option<serde_json::Value> {
-        let script = &html[html.find("<script>").unwrap() + 8..html.find("</script>").unwrap()];
+    /// What [`run_page`] records per time for the joints: every panel's
+    /// opacity and transform, the lift and the stage filter.
+    const PANELS: &str = "({o:hPanels.map(p=>Number(p.style.opacity)),x:hPanels.map(p=>p.style.transform),lift:hFuncs.map(f=>-Number(f.attrs.intercept)),filter:hStage.style.filter})";
+
+    /// The composition in `comp` run by Node over a stub DOM: the scripts
+    /// `index.html` loads by path, in order, then its inline script; then
+    /// `renderAt` at each of `times`, recording the JS expression `observe`
+    /// (which sees `hPanels`, `hFuncs`, `hStage` and `hosts`, the effect
+    /// hosts by id). `None` without Node.
+    fn run_page(
+        comp: &Path,
+        panels: usize,
+        times: &[f64],
+        observe: &str,
+    ) -> Option<serde_json::Value> {
+        let html = std::fs::read_to_string(comp.join("index.html")).unwrap();
+        let mut scripts = String::new();
+        for (at, _) in html.match_indices("<script src=\"") {
+            let rel = &html[at + 13..];
+            let rel = &rel[..rel.find('"').unwrap()];
+            scripts.push_str(&std::fs::read_to_string(comp.join(rel)).unwrap());
+            scripts.push('\n');
+        }
+        let inline = html.find("<script>\n").unwrap() + 9;
+        let script = &html[inline..inline + html[inline..].find("</script>").unwrap()];
         let harness = format!(
-            r#"const mk=()=>({{style:{{}},attrs:{{}},setAttribute(k,v){{this.attrs[k]=v;}}}});
-const hPanels=Array.from({{length:{panels}}},mk), hFuncs=[mk(),mk(),mk()], hStage=mk();
-globalThis.document={{querySelectorAll:s=>s==='.panel'?hPanels:hFuncs,getElementById:()=>hStage}};
-globalThis.window={{addEventListener(){{}}}};
+            r#"const mk=(tag)=>({{tag,style:{{}},attrs:{{}},children:[],textContent:'',setAttribute(k,v){{this.attrs[k]=v;}},appendChild(c){{this.children.push(c);return c;}}}});
+const hPanels=Array.from({{length:{panels}}},()=>mk('div')), hFuncs=[mk(),mk(),mk()], hStage=mk('div'), hosts={{}};
+globalThis.window=globalThis;
+globalThis.addEventListener=()=>{{}};
+globalThis.document={{querySelectorAll:s=>s==='.panel'?hPanels:hFuncs,getElementById:id=>id==='stage'?hStage:(hosts[id]??=mk('div')),createElement:mk}};
+{scripts}
 {script}
 const out=[];
-for(const t of {times:?}){{renderAt(t);out.push({{o:hPanels.map(p=>Number(p.style.opacity)),x:hPanels.map(p=>p.style.transform),lift:hFuncs.map(f=>-Number(f.attrs.intercept)),filter:hStage.style.filter}});}}
+for(const t of {times:?}){{renderAt(t);out.push({observe});}}
 console.log(JSON.stringify(out));
 "#
         );
@@ -668,11 +829,11 @@ console.log(JSON.stringify(out));
                 segment(&p, 1.0, 0.5, Joint::Whip),
                 segment(&p, 1.0, 0.0, Joint::Crossfade),
             ],
+            effects: vec![],
         };
         write(&t, comp.path()).unwrap();
-        let html = std::fs::read_to_string(comp.path().join("index.html")).unwrap();
         let times = [0.5, 1.2, 1.5, 2.2, 3.1, 3.9, 4.1, 4.7];
-        let Some(out) = run_render_at(&html, 5, &times) else {
+        let Some(out) = run_page(comp.path(), 5, &times, PANELS) else {
             return;
         };
         let at = |i: usize| &out[i];
@@ -732,5 +893,256 @@ console.log(JSON.stringify(out));
 
         // After the last joint: the last panel alone.
         assert_eq!(opacity(7), [0.0, 0.0, 0.0, 0.0, 1.0]);
+    }
+
+    fn title_over(first: usize, last: usize, params: serde_json::Value) -> EffectUse {
+        EffectUse {
+            effect: crate::effects::Effect::new(EffectKind::Title, params).unwrap(),
+            first,
+            last,
+            seed: 0,
+        }
+    }
+
+    /// The `FX` array the page's script mounts its effects from.
+    fn fx(html: &str) -> serde_json::Value {
+        let at = html.find("const FX=").expect("no FX in the page") + 9;
+        let end = at + html[at..].find(";\nconst FXS=").unwrap();
+        serde_json::from_str(&html[at..end]).unwrap()
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    }
+
+    #[test]
+    fn a_title_loads_its_runtime_module_and_font_by_relative_path() {
+        let src = tempfile::tempdir().unwrap();
+        let comp = tempfile::tempdir().unwrap();
+        let mut t = three(src.path());
+        t.effects = vec![title_over(
+            1,
+            2,
+            serde_json::json!({"text": "Kashmir", "subtitle": "2026"}),
+        )];
+        write(&t, comp.path()).unwrap();
+        let html = read(&comp.path().join("index.html"));
+        let runtime = read(&comp.path().join("runtime.js"));
+        let module = read(&comp.path().join("effects/title.js"));
+        assert_eq!(runtime, crate::effects::RUNTIME);
+        assert_eq!(module, EffectKind::Title.module());
+        assert!(html.contains("<script src=\"runtime.js\"></script>\n<script src=\"effects/title.js\"></script>\n<script>\n"), "{html}");
+        assert_eq!(
+            std::fs::read(comp.path().join("fonts/InterVariable.woff2")).unwrap(),
+            crate::effects::FONT
+        );
+        assert!(
+            html.contains(r#"@font-face{font-family:"Eidetic Inter";src:url("fonts/InterVariable.woff2") format("woff2")"#),
+            "{html}"
+        );
+        for (name, text) in [
+            ("index.html", &html),
+            ("runtime.js", &runtime),
+            ("title.js", &module),
+        ] {
+            assert!(
+                !text.contains("http://") && !text.contains("https://"),
+                "{name} names a URL"
+            );
+        }
+        // Blurred shadows and CSS filters change frames between renders.
+        for (name, text) in [("runtime.js", &runtime), ("title.js", &module)] {
+            for banned in ["text-shadow", "textShadow", "filter"] {
+                assert!(!text.contains(banned), "{name} uses {banned}");
+            }
+        }
+
+        let fx = fx(&html);
+        assert_eq!(fx.as_array().unwrap().len(), 1);
+        let u = &fx[0];
+        assert_eq!(u["id"], "title");
+        // Slots 1-2 of three(): reel 0 to 1.0 + 1.5.
+        assert_eq!(u["start"], 0.0);
+        assert_eq!(u["end"], 2.5);
+        assert_eq!(u["panels"], serde_json::json!(["p0", "p1"]));
+        assert_eq!(u["params"]["text"], "Kashmir");
+        assert_eq!(u["params"]["subtitle"], "2026");
+        assert_eq!(u["seed"], 0);
+        assert_eq!(
+            (u["width"].clone(), u["height"].clone()),
+            (320.into(), 180.into())
+        );
+        let safe: Vec<f64> = serde_json::from_value(u["safe"].clone()).unwrap();
+        assert_eq!(safe, crate::effects::safe_zone(320, 180));
+
+        // The layer sits outside #stage (the dip's filter), above every
+        // panel, and its hosts exist before any script runs; FX and FXS
+        // exist before the first renderAt.
+        let stage_end = html
+            .find("</div>\n<div id=\"effects\"")
+            .expect("effects after #stage");
+        assert!(html.find("<div id=\"stage\">").unwrap() < stage_end);
+        assert!(html.contains(r#"<div id="effects" style="position:absolute;inset:0;z-index:4;pointer-events:none"><div id="fx0" class="fx"></div></div>"#), "{html}");
+        assert!(html.find("id=\"fx0\"").unwrap() < html.find("<script").unwrap());
+        assert!(html.find("const FXS=").unwrap() < html.find("renderAt(0);").unwrap());
+        assert!(html.contains("for(const e of FXS)e.renderAt(t);"));
+    }
+
+    #[test]
+    fn effect_text_cannot_break_out_of_the_script() {
+        let src = tempfile::tempdir().unwrap();
+        let comp = tempfile::tempdir().unwrap();
+        let mut t = three(src.path());
+        let text = "</script><b>&amp;";
+        t.effects = vec![title_over(2, 3, serde_json::json!({"text": text}))];
+        write(&t, comp.path()).unwrap();
+        let html = read(&comp.path().join("index.html"));
+        assert!(!html.contains("</script><b>"), "{html}");
+        assert!(!html.contains("&amp;"), "{html}");
+        let fx = fx(&html);
+        assert_eq!(fx[0]["params"]["text"], text);
+        assert_eq!(
+            (fx[0]["start"].clone(), fx[0]["end"].clone()),
+            (1.0.into(), 4.5.into())
+        );
+        assert_eq!(fx[0]["panels"], serde_json::json!(["p1", "p2"]));
+    }
+
+    #[test]
+    fn a_landscape_frame_scales_the_safe_zone_per_axis() {
+        let src = tempfile::tempdir().unwrap();
+        let comp = tempfile::tempdir().unwrap();
+        let mut t = three(src.path());
+        (t.width, t.height) = (1920, 1080);
+        t.effects = vec![title_over(1, 3, serde_json::json!({"text": "Wide"}))];
+        write(&t, comp.path()).unwrap();
+        let fx = fx(&read(&comp.path().join("index.html")));
+        let safe: Vec<f64> = serde_json::from_value(fx[0]["safe"].clone()).unwrap();
+        let want = crate::effects::safe_zone(1920, 1080);
+        assert!(
+            safe.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9),
+            "{safe:?}"
+        );
+        assert_eq!(safe[1], 162.0);
+        assert_eq!(safe[3], 702.0);
+    }
+
+    #[test]
+    fn a_timeline_without_effects_writes_no_effect_files_or_markup() {
+        let src = tempfile::tempdir().unwrap();
+        let comp = tempfile::tempdir().unwrap();
+        write(&three(src.path()), comp.path()).unwrap();
+        let mut entries: Vec<_> = std::fs::read_dir(comp.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, ["assets", "index.html"]);
+        let html = read(&comp.path().join("index.html"));
+        for absent in [
+            "@font-face",
+            "<script src",
+            "id=\"effects\"",
+            "const FX=",
+            "EideticFX",
+        ] {
+            assert!(!html.contains(absent), "{absent} in {html}");
+        }
+        assert!(html.contains("const FXS=[];"), "{html}");
+    }
+
+    #[test]
+    fn bad_effect_uses_are_refused_before_anything_is_written() {
+        let src = tempfile::tempdir().unwrap();
+        let good = three(src.path());
+        for (n, uses) in [
+            vec![title_over(3, 4, serde_json::json!({"text": "x"}))],
+            vec![
+                title_over(1, 2, serde_json::json!({"text": "x"})),
+                title_over(2, 3, serde_json::json!({"text": "y"})),
+            ],
+            // 1.0 s: under a title's 1.5 s.
+            vec![title_over(1, 1, serde_json::json!({"text": "x"}))],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut t = good.clone();
+            t.effects = uses;
+            let comp = src.path().join(format!("comp-{n}"));
+            let err = write(&t, &comp).unwrap_err();
+            assert!(matches!(err, Error::InvalidEffect { .. }), "{n}: {err}");
+            assert!(err.to_string().contains("(title)"), "{n}: {err}");
+            assert!(!comp.exists(), "{n}: wrote {comp:?}");
+        }
+    }
+
+    /// Per time: the title host's visibility and background, the scrim's
+    /// opacity, and each line's words (text and transform).
+    const TITLE: &str = "(()=>{const h=hosts.fx0, block=h.children[0].children[0];\
+        return {vis:h.style.visibility,bg:h.style.background??null,scrim:Number(block.children[0].style.opacity),\
+        lines:block.children.slice(1).map(r=>r.children.map(c=>[c.children[0].textContent,c.children[0].style.transform??null]))};})()";
+
+    #[test]
+    fn the_title_rises_in_holds_and_leaves_before_its_range_ends() {
+        let src = tempfile::tempdir().unwrap();
+        let comp = tempfile::tempdir().unwrap();
+        let mut t = three(src.path());
+        // Slots 2-3: reel 1.0 to 4.5 s.
+        t.effects = vec![title_over(
+            2,
+            3,
+            serde_json::json!({"text": "Kashmir in winter", "subtitle": "2026", "position": "top"}),
+        )];
+        write(&t, comp.path()).unwrap();
+        let times = [0.5, 1.0, 1.1, 1.6, 2.5, 4.3, 4.49, 4.5, 5.0];
+        let Some(out) = run_page(comp.path(), 3, &times, TITLE) else {
+            return;
+        };
+        let at = |i: usize| &out[i];
+        let y = |i: usize, line: usize, word: usize| -> f64 {
+            let tr = at(i)["lines"][line][word][1]
+                .as_str()
+                .unwrap_or_else(|| panic!("{out}"));
+            tr.trim_start_matches("translateY(")
+                .trim_end_matches("%)")
+                .parse()
+                .unwrap()
+        };
+        let words: Vec<_> = at(4)["lines"][0]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|w| w[0].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(words, ["Kashmir", "in", "winter"]);
+        assert_eq!(at(4)["lines"][1][0][0], "2026");
+
+        // Hidden before the range, and from its end on.
+        for i in [0, 7, 8] {
+            assert_eq!(at(i)["vis"], "hidden", "{i}: {out}");
+        }
+        // At the start: shown, every word still below its clip.
+        assert_eq!(at(1)["vis"], "visible");
+        assert_eq!(at(1)["bg"], "transparent", "the font guard fired: {out}");
+        assert_eq!(y(1, 0, 0), 110.0);
+        assert_eq!(at(1)["scrim"], 0.0);
+        // 0.1 s in: the first word well on its way, later ones behind it,
+        // the subtitle not started.
+        assert!(y(2, 0, 0) < y(2, 0, 1) && y(2, 0, 1) < y(2, 0, 2), "{out}");
+        assert!(y(2, 0, 0) < 40.0, "{out}");
+        assert_eq!(y(2, 1, 0), 110.0);
+        // 0.6 s in: the title has landed; the subtitle is rising.
+        assert!(y(3, 0, 0).abs() < 0.5 && y(3, 0, 2).abs() < 2.0, "{out}");
+        assert!(y(3, 1, 0) > 0.5 && y(3, 1, 0) < 50.0, "{out}");
+        // Mid-range: everything at rest, the scrim fully up.
+        for (line, word) in [(0, 0), (0, 1), (0, 2), (1, 0)] {
+            assert!(y(4, line, word).abs() < 1e-9, "{out}");
+        }
+        assert_eq!(at(4)["scrim"], 1.0);
+        // Leaving upward over the last 0.25 s.
+        assert!(y(5, 0, 0) < 0.0 && y(5, 0, 0) > -110.0, "{out}");
+        assert!(y(6, 0, 0) < y(5, 0, 0), "{out}");
+        assert!(at(5)["scrim"].as_f64().unwrap() < 1.0);
     }
 }
