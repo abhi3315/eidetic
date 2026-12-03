@@ -354,6 +354,13 @@ impl Reaped {
         // Reap and deregister under the lock, so a concurrent
         // kill_running_groups never signals a reaped leader's group.
         let mut running = running_groups();
+        // A member left behind (holding stderr open, say) would outlive
+        // the run once the leader is reaped and deregistered, so the tree
+        // is killed while the unreaped leader still pins the group id.
+        #[cfg(unix)]
+        if exited_unreaped(self.child.id())? {
+            kill_tree(self.child.id());
+        }
         let status = self.child.try_wait()?;
         if status.is_some() {
             let pid = self.child.id();
@@ -388,6 +395,21 @@ fn running_groups() -> MutexGuard<'static, Vec<u32>> {
     RUNNING_GROUPS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether `pid`, a child of this process, has exited, without reaping it.
+#[cfg(unix)]
+fn exited_unreaped(pid: u32) -> io::Result<bool> {
+    let id = libc::id_t::from(pid);
+    // SAFETY: a zeroed siginfo_t is a valid out-parameter for waitid, which
+    // leaves si_pid 0 under WNOHANG when the child has not exited.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+    if unsafe { libc::waitid(libc::P_PID, id, &mut info, flags) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: waitid filled `info` (or left it zeroed) for a child event.
+    Ok(unsafe { info.si_pid() } != 0)
 }
 
 /// SIGKILL the process group `leader` leads and, on Linux, every descendant
@@ -643,6 +665,29 @@ mod group_tests {
         );
         assert!(start.elapsed() < Duration::from_secs(8));
         assert_gone(&[grandchild]);
+        assert!(running_groups().is_empty(), "the run deregistered itself");
+    }
+
+    #[test]
+    fn a_group_run_kills_members_left_behind_when_the_leader_exits() {
+        let _turn = serial();
+        let dir = tempfile::tempdir().unwrap();
+        // The leftover keeps the run's stderr pipe open after the leader
+        // exits cleanly.
+        let mut cmd = stub(
+            dir.path(),
+            "sleep 600 </dev/null >/dev/null & echo $! > \"$1/leftover.pid\"\n\
+             exit 0\n",
+        );
+        let start = Instant::now();
+        let out = run_group(&mut cmd, &dir.path().join("out.mp4"), DEADLINE);
+        let leftover = read_pid(dir.path(), "leftover.pid");
+        assert_gone(&[leftover]);
+        assert!(out.is_ok(), "the leader succeeded: {:?}", out.err());
+        assert!(
+            start.elapsed() < DEADLINE,
+            "noticed without waiting out the deadline"
+        );
         assert!(running_groups().is_empty(), "the run deregistered itself");
     }
 

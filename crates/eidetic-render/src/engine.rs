@@ -106,7 +106,7 @@ pub fn install(engine_dir: &Path) -> Result<Installed> {
 
     run_engine(
         &root,
-        "npm",
+        NPM,
         &["ci", "--ignore-scripts", "--no-audit", "--no-fund"].map(OsString::from),
         &pkg,
         NPM_CI_DEADLINE,
@@ -242,8 +242,12 @@ pub fn check_toolchain() -> Result<()> {
 }
 
 fn probe_toolchain() -> (Option<String>, Option<String>) {
-    (probe_version("node"), probe_version("npm"))
+    (probe_version("node"), probe_version(NPM))
 }
+
+/// npm's launcher: a batch script on Windows, which `Command` only finds on
+/// PATH by its full name (it appends `.exe` to a bare one).
+const NPM: &str = if cfg!(windows) { "npm.cmd" } else { "npm" };
 
 /// `<program> --version`, trimmed; `None` when it is absent, fails, times
 /// out or prints nothing.
