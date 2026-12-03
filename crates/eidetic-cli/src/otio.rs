@@ -81,18 +81,9 @@ pub fn timeline(project: &ReelProject) -> Result<Vec<u8>> {
     }
     // OTIO has no titles either; list them so they can be rebuilt.
     if !project.effects.is_empty() {
-        metadata["eidetic"]["effects"] = project
-            .effects
-            .iter()
-            .map(|u| {
-                json!({
-                    "effect": u.effect.kind(),
-                    "first": u.first,
-                    "last": u.last,
-                    "params": u.effect.params_json(),
-                })
-            })
-            .collect();
+        // As the project file stores them: version and seed included, so
+        // an effect can be redrawn exactly.
+        metadata["eidetic"]["effects"] = json!(project.effects);
     }
     if let Some(id) = project.id {
         metadata[PROJECT_KEY] = json!(id);
@@ -332,14 +323,14 @@ mod tests {
             .unwrap(),
             first: 1,
             last: 2,
-            seed: 0,
+            seed: 7,
         }];
         let v: Value = serde_json::from_slice(&timeline(&p).unwrap()).unwrap();
         let eidetic = &v["metadata"]["eidetic"];
         assert_eq!(eidetic["look"], "warm");
         assert_eq!(
             eidetic["effects"],
-            json!([{"effect": "title", "first": 1, "last": 2,
+            json!([{"effect": "title", "version": 1, "first": 1, "last": 2, "seed": 7,
                     "params": {"text": "Beach", "position": "centre", "accent": "#ffd166"}}])
         );
         // Cuts are unchanged.
