@@ -369,24 +369,25 @@ fn refuse_shared_ancestors(root: &Path) -> Result<()> {
     // Taken from the deepest part of `root` that exists; `root` itself is
     // the engine's own dir and not checked.
     #[cfg(unix)]
-    let real: Vec<PathBuf> = match root
-        .ancestors()
-        .find_map(|a| std::fs::canonicalize(a).ok().map(|real| (a == root, real)))
     {
-        Some((is_root, real)) => real
+        let real: Vec<PathBuf> = match root
             .ancestors()
-            .skip(usize::from(is_root))
-            .map(Path::to_path_buf)
-            .collect(),
-        None => root.ancestors().skip(1).map(Path::to_path_buf).collect(),
-    };
-    #[cfg(unix)]
-    for dir in &real {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = std::fs::metadata(dir)
-            && meta.permissions().mode() & 0o022 != 0
+            .find_map(|a| std::fs::canonicalize(a).ok().map(|real| (a == root, real)))
         {
-            return Err(Error::SharedEngineDir { dir: dir.clone() });
+            Some((is_root, real)) => real
+                .ancestors()
+                .skip(usize::from(is_root))
+                .map(Path::to_path_buf)
+                .collect(),
+            None => root.ancestors().skip(1).map(Path::to_path_buf).collect(),
+        };
+        for dir in &real {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = std::fs::metadata(dir)
+                && meta.permissions().mode() & 0o022 != 0
+            {
+                return Err(Error::SharedEngineDir { dir: dir.clone() });
+            }
         }
     }
     #[cfg(not(unix))]
@@ -451,9 +452,10 @@ fn tool_path(resolved: &Path, default_name: &str) -> Option<PathBuf> {
 fn engine_command(program: &str, root: &Path, tmp: &Path) -> Result<Command> {
     // A path Eidetic was given but cannot find would leave HyperFrames on
     // whatever ffmpeg is on PATH, silently.
+    let (ffmpeg, ffprobe) = (video::ffmpeg(), video::ffprobe());
     for (var, found) in [
-        ("EIDETIC_FFMPEG_PATH", video::ffmpeg().is_some()),
-        ("EIDETIC_FFPROBE_PATH", video::ffprobe().is_some()),
+        ("EIDETIC_FFMPEG_PATH", ffmpeg.is_some()),
+        ("EIDETIC_FFPROBE_PATH", ffprobe.is_some()),
     ] {
         if let (Some(path), false) = (std::env::var_os(var), found) {
             return Err(Error::Io {
@@ -465,8 +467,8 @@ fn engine_command(program: &str, root: &Path, tmp: &Path) -> Result<Command> {
             });
         }
     }
-    let ffmpeg = video::ffmpeg().and_then(|p| tool_path(p, "ffmpeg"));
-    let ffprobe = video::ffprobe().and_then(|p| tool_path(p, "ffprobe"));
+    let ffmpeg = ffmpeg.and_then(|p| tool_path(p, "ffmpeg"));
+    let ffprobe = ffprobe.and_then(|p| tool_path(p, "ffprobe"));
     let mut cmd = Command::new(program);
     cmd.current_dir(package_dir(root))
         .envs(engine_env(root, tmp, ffmpeg.as_deref(), ffprobe.as_deref()))

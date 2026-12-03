@@ -2437,24 +2437,24 @@ pub async fn apply_ops(
     // anything: the ranges first, which is all the carrying needs, then the
     // limits on the result, so a drop in the same batch can bring a range
     // back inside them.
-    let mut fx: Vec<EffectUse> = proj.effects.clone();
-    let mut asked = vec![false; fx.len()];
+    // Each effect with whether its params come from this edit.
+    let mut fx: Vec<(EffectUse, bool)> = proj.effects.iter().cloned().map(|u| (u, false)).collect();
     for (i, e) in set_params {
-        fx[i].effect = e;
-        asked[i] = true;
+        fx[i] = (
+            EffectUse {
+                effect: e,
+                ..fx[i].0.clone()
+            },
+            true,
+        );
     }
-    let mut k = 0;
-    fx.retain(|_| {
-        k += 1;
-        !removed.contains(&(k - 1))
-    });
-    let mut k = 0;
-    asked.retain(|_| {
-        k += 1;
-        !removed.contains(&(k - 1))
-    });
-    asked.extend(added.iter().map(|_| true));
-    fx.extend(added);
+    let (fx, asked): (Vec<EffectUse>, Vec<bool>) = fx
+        .into_iter()
+        .enumerate()
+        .filter(|(k, _)| !removed.contains(k))
+        .map(|(_, p)| p)
+        .chain(added.into_iter().map(|u| (u, true)))
+        .unzip();
     let refused = |e: eidetic_render::Error| {
         anyhow::anyhow!(
             "{e}; nothing was changed (retime or drop slots, move the effect with \
