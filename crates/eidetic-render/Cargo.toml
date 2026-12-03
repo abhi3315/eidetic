@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "Effects rendering for Eidetic: the pinned HyperFrames engine (ADR-0015)."
+description = "Effects rendering for Eidetic: the pinned HyperFrames engine and its compositions (ADR-0015)."
 
 [dependencies]
 eidetic-core = { path = "../eidetic-core" }

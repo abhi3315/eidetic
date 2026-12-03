@@ -3044,3 +3044,643 @@ fn centre_pixel(video: &Path, at: f64) -> [u8; 3] {
     );
     [out.stdout[0], out.stdout[1], out.stdout[2]]
 }
+
+// ---------------------------------------------------------------------------
+// Render engines (--engine, the MCP render tool's engine parameter)
+// ---------------------------------------------------------------------------
+
+/// `eidetic <args>` in `home`'s hermetic environment.
+fn eidetic(home: &Path, args: &[&str]) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_eidetic"));
+    cmd.args(args);
+    hermetic(&mut cmd, home);
+    cmd.output().expect("run eidetic")
+}
+
+fn bytes(path: &Path) -> Vec<u8> {
+    std::fs::read(path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()))
+}
+
+/// What a hermetic test's `<EIDETIC_CACHE_DIR>/render` holds (nothing when
+/// it was never created).
+fn render_dir_listing(home: &Path) -> Vec<String> {
+    let work = home.join("eidetic-cache/render");
+    if work.exists() {
+        listing(&work)
+    } else {
+        Vec::new()
+    }
+}
+
+#[test]
+fn reel_edit_cli_takes_an_engine_and_hyperframes_needs_the_install() {
+    if eidetic_ingest::video::ffmpeg().is_none() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let home = scratch();
+    let dir = home.path();
+    let project = two_photo_project(dir);
+    let p = project.to_str().unwrap();
+    let output = dir.join("reel.mp4");
+
+    // auto and ffmpeg render without any effects engine installed.
+    for engine in ["auto", "ffmpeg"] {
+        std::fs::remove_file(&output).ok();
+        let out = eidetic(dir, &["reel", "edit", p, "--engine", engine]);
+        assert!(
+            out.status.success(),
+            "{engine}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(size_of(&output), (160, 90), "{engine}");
+        assert_eq!(video_format(&output), "High,yuv420p", "{engine}");
+    }
+    let (reel, saved_project) = (bytes(&output), bytes(&project));
+
+    // hyperframes without the engine: refused before the edit is saved or
+    // anything renders.
+    let out = eidetic(
+        dir,
+        &[
+            "reel",
+            "edit",
+            p,
+            "--engine",
+            "hyperframes",
+            "--look",
+            "mono",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(stderr.contains("eidetic engine install"), "{stderr}");
+    assert_eq!(bytes(&output), reel);
+    assert_eq!(bytes(&project), saved_project, "the edit was saved");
+    assert_eq!(render_dir_listing(dir), Vec::<String>::new());
+    assert_eq!(render_litter(dir), Vec::<String>::new());
+
+    // A dry run never renders, so it needs no engine.
+    let out = eidetic(
+        dir,
+        &["reel", "edit", p, "--engine", "hyperframes", "--dry-run"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let out = eidetic(dir, &["reel", "edit", p, "--engine", "bogus"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(stderr.contains("auto, ffmpeg, hyperframes"), "{stderr}");
+    assert_eq!(bytes(&output), reel);
+}
+
+#[test]
+fn reel_cli_checks_the_engine_before_planning() {
+    let home = scratch();
+    let dir = home.path();
+    let output = dir.join("r.mp4");
+    let out = eidetic(
+        dir,
+        &[
+            "reel",
+            "a beach",
+            "--engine",
+            "hyperframes",
+            "-o",
+            output.to_str().unwrap(),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(stderr.contains("eidetic engine install"), "{stderr}");
+    assert!(!output.exists());
+    assert_no_model_touched(dir);
+
+    let out = eidetic(dir, &["reel", "a beach", "--engine", "bogus"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(stderr.contains("auto, ffmpeg, hyperframes"), "{stderr}");
+    assert_no_model_touched(dir);
+}
+
+#[test]
+fn render_tool_takes_an_engine_and_reports_it() {
+    if eidetic_ingest::video::ffmpeg().is_none() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let home = scratch();
+    let dir = home.path();
+    let project = two_photo_project(dir);
+    let output = dir.join("reel.mp4");
+    let mut mcp = Mcp::start(dir);
+
+    let tools = mcp.request("tools/list", json!({}));
+    let render_tool = tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "render")
+        .unwrap()
+        .clone();
+    let description = render_tool["description"].as_str().unwrap();
+    assert!(description.contains("engine"), "{description}");
+    assert!(
+        description.contains("eidetic engine install"),
+        "{description}"
+    );
+    let schema = render_tool["inputSchema"].to_string();
+    assert!(schema.contains("hyperframes"), "{schema}");
+
+    let render = |mcp: &mut Mcp, engine: Option<&str>| {
+        let mut args = json!({"project": project.to_str().unwrap()});
+        if let Some(engine) = engine {
+            args["engine"] = json!(engine);
+        }
+        mcp.call("render", args)
+    };
+    for (engine, reported) in [
+        (None, "auto"),
+        (Some("auto"), "auto"),
+        (Some("ffmpeg"), "ffmpeg"),
+    ] {
+        let out = render(&mut mcp, engine).unwrap();
+        assert_eq!(out["engine"], json!(reported), "{engine:?}");
+        assert_eq!(size_of(&output), (160, 90));
+    }
+    let reel = bytes(&output);
+
+    let err = render(&mut mcp, Some("hyperframes")).unwrap_err();
+    assert!(err.contains("eidetic engine install"), "{err}");
+    assert_eq!(bytes(&output), reel, "a refused render replaced the reel");
+    assert_eq!(render_litter(dir), Vec::<String>::new());
+    assert_eq!(render_dir_listing(dir), Vec::<String>::new());
+}
+
+/// An "installed" engine in a hermetic home whose CLI exits 3: what
+/// `eidetic engine install` leaves, as far as the render can tell.
+fn failing_engine(home: &Path) {
+    let pkg = home.join(format!(
+        "eidetic-cache/engine/hyperframes-{}",
+        eidetic_render::engine::HYPERFRAMES_VERSION
+    ));
+    let bin = pkg.join("node_modules/hyperframes/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("hyperframes.mjs"), "process.exit(3);\n").unwrap();
+    std::fs::write(
+        pkg.join("package-lock.json"),
+        include_str!("../../eidetic-render/engine/package-lock.json"),
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join(".eidetic-installed"),
+        eidetic_render::engine::HYPERFRAMES_VERSION,
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_failed_effects_render_keeps_the_reel_and_names_its_composition() {
+    if eidetic_ingest::video::ffmpeg().is_none() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let home = scratch();
+    let dir = home.path();
+    let project = two_photo_project(dir);
+    let output = dir.join("reel.mp4");
+    let mut mcp = Mcp::start(dir);
+    let render = |mcp: &mut Mcp| {
+        mcp.call(
+            "render",
+            json!({"project": project.to_str().unwrap(), "engine": "hyperframes"}),
+        )
+    };
+    mcp.call("render", json!({"project": project.to_str().unwrap()}))
+        .unwrap();
+    let reel = bytes(&output);
+    failing_engine(dir);
+
+    let err = render(&mut mcp).unwrap_err();
+    assert!(!err.contains("not installed"), "{err}");
+    let kept = err
+        .split_once("kept at ")
+        .and_then(|(_, rest)| rest.split_once(" (safe to delete"))
+        .map(|(path, _)| PathBuf::from(path))
+        .unwrap_or_else(|| panic!("no composition named in: {err}"));
+    assert!(kept.join("index.html").is_file(), "{err}");
+    assert_eq!(listing(&kept.join("assets")), ["000.mov", "001.mov"]);
+    assert_eq!(bytes(&output), reel, "a failed render replaced the reel");
+    assert_eq!(render_litter(dir), Vec::<String>::new());
+    let comp = kept.file_name().unwrap().to_string_lossy().into_owned();
+    assert!(comp.starts_with("comp-"), "{comp}");
+    assert_eq!(
+        render_dir_listing(dir),
+        [comp],
+        "only the composition is kept"
+    );
+    std::fs::remove_dir_all(&kept).unwrap();
+
+    // A transition longer than the shot it enters would overlap the next
+    // joint: refused before anything is encoded, naming the ffmpeg engine.
+    let mut v = saved(&project);
+    v["slots"][1]["transition_in"] = json!({"crossfade": {"secs": 0.8}});
+    std::fs::write(&project, serde_json::to_vec(&v).unwrap()).unwrap();
+    let err = render(&mut mcp).unwrap_err();
+    assert!(err.contains("joint into segment 2"), "{err}");
+    assert!(err.contains("--engine ffmpeg"), "{err}");
+    assert!(err.contains(r#"engine: "ffmpeg""#), "{err}");
+    assert_eq!(bytes(&output), reel);
+    assert_eq!(render_litter(dir), Vec::<String>::new());
+    assert_eq!(render_dir_listing(dir), Vec::<String>::new());
+}
+
+// -- the two engines side by side (needs an installed effects engine) --------
+
+/// The installed engine dir `EIDETIC_TEST_ENGINE_DIR` names (an
+/// `eidetic engine install`'s `<EIDETIC_CACHE_DIR>/engine`, outside the
+/// system temp dir), or `None` after saying why the comparison is skipped.
+/// Under `EIDETIC_REQUIRE_ENGINE=1` skipping fails instead.
+fn test_engine() -> Option<PathBuf> {
+    let required = std::env::var("EIDETIC_REQUIRE_ENGINE").is_ok_and(|v| v == "1");
+    let skip = |why: &str| {
+        assert!(!required, "EIDETIC_REQUIRE_ENGINE=1, but {why}");
+        eprintln!("skipping: {why}");
+        None
+    };
+    let Some(dir) = std::env::var_os("EIDETIC_TEST_ENGINE_DIR").map(PathBuf::from) else {
+        return skip(
+            "set EIDETIC_TEST_ENGINE_DIR to an installed <EIDETIC_CACHE_DIR>/engine to compare \
+             the ffmpeg and HyperFrames engines",
+        );
+    };
+    assert!(
+        dir.file_name().is_some_and(|n| n == "engine"),
+        "EIDETIC_TEST_ENGINE_DIR must be a <EIDETIC_CACHE_DIR>/engine dir: {}",
+        dir.display()
+    );
+    if eidetic_ingest::video::ffmpeg().is_none() {
+        return skip("ffmpeg not installed");
+    }
+    if let Err(e) = eidetic_render::engine::check_toolchain() {
+        return skip(&e.to_string());
+    }
+    Some(dir)
+}
+
+/// An MCP server rendering with the engine in `engine_dir`.
+fn engine_mcp(home: &Path, engine_dir: &Path) -> Mcp {
+    let cache = engine_dir.parent().expect("an engine dir has a parent");
+    Mcp::start_env(home, &[], &[("EIDETIC_CACHE_DIR", cache)])
+}
+
+const RGB_RED: [u8; 3] = [255, 0, 0];
+const RGB_LIME: [u8; 3] = [0, 255, 0];
+const RGB_BLUE: [u8; 3] = [0, 0, 255];
+const RGB_WHITE: [u8; 3] = [255, 255, 255];
+
+/// Four 4 s solid-colour 320x180@30 H.264 clips in `dir`: red, lime, blue,
+/// white.
+fn solid_clips(dir: &Path) -> Vec<PathBuf> {
+    ["ff0000", "00ff00", "0000ff", "ffffff"]
+        .iter()
+        .map(|hex| {
+            let path = dir.join(format!("{hex}.mp4"));
+            ffmpeg(&[
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c=0x{hex}:s=320x180:r=30:d=4"),
+                "-pix_fmt",
+                "yuv420p",
+                path.to_str().unwrap(),
+            ]);
+            path
+        })
+        .collect()
+}
+
+fn clip_slot(source: &Path, duration: f64, transition_in: Value) -> SlotSpec {
+    SlotSpec {
+        source: source.to_path_buf(),
+        kind: "video",
+        start: 0.0,
+        duration,
+        transition_in,
+    }
+}
+
+/// Render `project` through `mcp` with `engine` and move the result to
+/// `dir/<name>.mp4`.
+fn render_aside(mcp: &mut Mcp, project: &Path, engine: &str, preview: bool, name: &str) -> PathBuf {
+    let out = mcp
+        .call(
+            "render",
+            json!({"project": project.to_str().unwrap(), "engine": engine, "preview": preview}),
+        )
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+    let rendered = PathBuf::from(out["output"].as_str().unwrap());
+    let aside = rendered.with_file_name(format!("{name}.mp4"));
+    std::fs::rename(&rendered, &aside).unwrap();
+    aside
+}
+
+/// RGB of the 2x2 block at (`x`, `y`) of frame `n` of `video`.
+fn pixel_at_frame(video: &Path, n: u32, x: u32, y: u32) -> [u8; 3] {
+    let ffmpeg = eidetic_ingest::video::ffmpeg().unwrap();
+    let out = Command::new(ffmpeg)
+        .args(["-v", "error", "-i"])
+        .arg(video)
+        .args([
+            "-vf",
+            &format!("select=eq(n\\,{n}),crop=2:2:{x}:{y},format=rgb24"),
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.stdout.len() >= 3, "no frame {n} in {}", video.display());
+    [out.stdout[0], out.stdout[1], out.stdout[2]]
+}
+
+fn near(a: [u8; 3], b: [u8; 3], tolerance: u8) -> bool {
+    a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= tolerance)
+}
+
+/// Where blackdetect finds black runs of 1 frame or more start, in seconds.
+fn black_starts(video: &Path) -> Vec<f64> {
+    let out = Command::new(eidetic_ingest::video::ffmpeg().unwrap())
+        .args(["-v", "info", "-i"])
+        .arg(video)
+        .args([
+            "-vf",
+            "blackdetect=d=0.03:pix_th=0.02",
+            "-an",
+            "-f",
+            "null",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stderr)
+        .split("black_start:")
+        .skip(1)
+        .map(|s| s.split_whitespace().next().unwrap().parse().unwrap())
+        .collect()
+}
+
+/// One video stream field (`nb_read_frames`, `color_range`, …) by ffprobe.
+fn stream_field(video: &Path, field: &str) -> String {
+    let out = Command::new(eidetic_ingest::video::ffprobe().unwrap())
+        .args(["-v", "error", "-count_frames", "-select_streams", "v:0"])
+        .args([
+            "-show_entries",
+            &format!("stream={field}"),
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(video)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+fn frames(video: &Path) -> i64 {
+    stream_field(video, "nb_read_frames").parse().unwrap()
+}
+
+/// The MD5 of a file's decoded audio.
+fn audio_md5(video: &Path) -> String {
+    let out = Command::new(eidetic_ingest::video::ffmpeg().unwrap())
+        .args(["-v", "error", "-i"])
+        .arg(video)
+        .args(["-map", "0:a", "-f", "md5", "-"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// The same project of four solid-colour clips (cut, a 0.5 s crossfade,
+/// cut, music under it) rendered by both engines, full size and preview,
+/// cuts and blends in the same frames, black only in the tail fade, the
+/// same length, tag and audio.
+#[test]
+fn both_engines_cut_the_same_reel_at_full_and_preview_size() {
+    let Some(engine_dir) = test_engine() else {
+        return;
+    };
+    let home = scratch();
+    let dir = home.path();
+    let clips = solid_clips(dir);
+    let track = dir.join("track.wav");
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=44100:duration=6",
+        track.to_str().unwrap(),
+    ]);
+    let project = write_project(
+        dir,
+        (320, 180),
+        "pad",
+        &[
+            clip_slot(&clips[0], 1.0, json!("cut")),
+            clip_slot(&clips[1], 1.5, json!("cut")),
+            clip_slot(&clips[2], 1.0, json!({"crossfade": {"secs": 0.5}})),
+            clip_slot(&clips[3], 1.5, json!("cut")),
+        ],
+    );
+    let mut v = saved(&project);
+    v["audio"] = json!(track);
+    v["audio_start"] = json!(0.0);
+    std::fs::write(&project, serde_json::to_vec(&v).unwrap()).unwrap();
+    let tag = format!("eidetic-project:{}", v["id"].as_str().unwrap());
+
+    let mut mcp = engine_mcp(dir, &engine_dir);
+    for (preview, (w, h)) in [(false, (320, 180)), (true, (160, 90))] {
+        let size = if preview { "preview" } else { "full" };
+        let outputs: Vec<(&str, PathBuf)> = ["ffmpeg", "hyperframes"]
+            .into_iter()
+            .map(|e| {
+                (
+                    e,
+                    render_aside(&mut mcp, &project, e, preview, &format!("{e}-{size}")),
+                )
+            })
+            .collect();
+        let (cx, cy) = ((w / 2) & !1, (h / 2) & !1);
+        for (engine, out) in &outputs {
+            let what = format!("{engine} {size}");
+            assert_eq!(size_of(out), (w as i64, h as i64), "{what}");
+            assert_eq!(video_format(out), "High,yuv420p", "{what}");
+            let range = stream_field(out, "color_range");
+            if *engine == "hyperframes" {
+                assert_eq!(range, "tv", "{what}");
+            } else {
+                assert_ne!(range, "pc", "{what}");
+            }
+            assert_eq!(comment_tag(out), tag, "{what}");
+            // The cuts at 1.0 s and 3.5 s, a frame either side.
+            for (n, want) in [
+                (29, RGB_RED),
+                (31, RGB_LIME),
+                (104, RGB_BLUE),
+                (106, RGB_WHITE),
+            ] {
+                let got = pixel_at_frame(out, n, cx, cy);
+                assert!(
+                    near(got, want, 12),
+                    "{what}: frame {n} is {got:?}, want {want:?}"
+                );
+            }
+            // Mid crossfade (2.5–3.0 s): lime and blue, nearly half each.
+            let [r, g, b] = pixel_at_frame(out, 82, cx, cy);
+            assert!(
+                r < 40 && (80..175).contains(&g) && (80..175).contains(&b),
+                "{what}: frame 82 is {:?}, not a blend",
+                [r, g, b]
+            );
+            let blacks = black_starts(out);
+            assert!(
+                blacks.iter().all(|&s| s >= 4.5 - 1.0 / 30.0),
+                "{what}: black outside the tail fade at {blacks:?}"
+            );
+            let n = frames(out);
+            assert!((149..=151).contains(&n), "{what}: {n} frames");
+        }
+        let (f, hf) = (&outputs[0].1, &outputs[1].1);
+        assert!(
+            (frames(f) - frames(hf)).abs() <= 1,
+            "{size}: {} vs {} frames",
+            frames(f),
+            frames(hf)
+        );
+        assert_eq!(audio_md5(f), audio_md5(hf), "{size}: the music differs");
+    }
+}
+
+/// GLSL smoothstep, as vf_xfade.c has it.
+fn smoothstep(e0: f64, e1: f64, x: f64) -> f64 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// xfade `fadeblack` from solid `a` to solid `b` at progress `p` (1 → 0
+/// across the joint), in RGB: weights `wa`/`wb`, and the rest of the
+/// mix is luma 0, which lies 16/219 of the RGB range below black.
+fn fadeblack(a: [u8; 3], b: [u8; 3], p: f64) -> [u8; 3] {
+    let wa = smoothstep(0.8, 1.0, p) * p;
+    let wb = (1.0 - smoothstep(0.2, 1.0, p)) * (1.0 - p);
+    let lift = 255.0 * 16.0 / 219.0 * (1.0 - wa - wb);
+    let mix = |i: usize| {
+        (wa * f64::from(a[i]) + wb * f64::from(b[i]) - lift)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    [mix(0), mix(1), mix(2)]
+}
+
+/// Dip to black, slide and whip a quarter, half and three quarters of the
+/// way in: ffmpeg's xfade against the formulas the effects engine's
+/// composition reproduces, and, with an engine to test (see
+/// [`test_engine`]), the effects engine against both.
+#[test]
+fn dips_and_slides_match_ffmpegs_xfade() {
+    if eidetic_ingest::video::ffmpeg().is_none() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let engine_dir = test_engine();
+    let home = scratch();
+    let dir = home.path();
+    let clips = solid_clips(dir);
+    // Joints at 1 s (dip, 24 frames), 2 s (slide, 12) and 3 s (whip, 12),
+    // no music: the effects engine's output is remuxed only for its tag.
+    let project = write_project(
+        dir,
+        (320, 180),
+        "pad",
+        &[
+            clip_slot(&clips[0], 1.0, json!("cut")),
+            clip_slot(&clips[1], 1.0, json!({"dip_to_black": {"secs": 0.8}})),
+            clip_slot(&clips[2], 1.0, json!({"slide": {"secs": 0.4}})),
+            clip_slot(&clips[3], 1.0, json!({"whip": {"secs": 0.4}})),
+        ],
+    );
+    let tag = format!(
+        "eidetic-project:{}",
+        saved(&project)["id"].as_str().unwrap()
+    );
+    let mut mcp = match &engine_dir {
+        Some(engine_dir) => engine_mcp(dir, engine_dir),
+        None => Mcp::start(dir),
+    };
+    let mut outputs = vec![render_aside(&mut mcp, &project, "ffmpeg", false, "ffmpeg")];
+    if engine_dir.is_some() {
+        outputs.push(render_aside(
+            &mut mcp,
+            &project,
+            "hyperframes",
+            false,
+            "hyperframes",
+        ));
+    }
+    for out in &outputs {
+        assert_eq!(comment_tag(out), tag, "{}", out.display());
+        assert_eq!(video_format(out), "High,yuv420p", "{}", out.display());
+    }
+    let (w, cy) = (320u32, 90u32);
+    let pixels = |n: u32, x: u32| -> Vec<[u8; 3]> {
+        outputs
+            .iter()
+            .map(|o| pixel_at_frame(o, n, x, cy))
+            .collect()
+    };
+
+    // The dip (red → lime from frame 30, 24 frames), at the centre.
+    for k in [6u32, 12, 18] {
+        let n = 30 + k;
+        let want = fadeblack(RGB_RED, RGB_LIME, 1.0 - f64::from(k) / 24.0);
+        let got = pixels(n, 160);
+        eprintln!("dip frame {n}: want {want:?}, got {got:?} (ffmpeg, hyperframes)");
+        for px in &got {
+            assert!(near(*px, want, 8), "dip frame {n}: {got:?}, want {want:?}");
+        }
+    }
+
+    // Slide (lime → blue) and whip (blue → white): the incoming shot covers
+    // x >= z (slide) or x < W - z (whip), z = floor(P * W).
+    for (at, outgoing, incoming, whip) in [
+        (60, RGB_LIME, RGB_BLUE, false),
+        (90, RGB_BLUE, RGB_WHITE, true),
+    ] {
+        for k in [3u32, 6, 9] {
+            let n = at + k;
+            let z = (f64::from(12 - k) / 12.0 * f64::from(w)).floor() as u32;
+            let edge = if whip { w - z } else { z };
+            for x in [w / 4, 3 * w / 4, edge.saturating_sub(8), edge + 8] {
+                if x.abs_diff(edge) < 8 || x > w - 2 {
+                    continue;
+                }
+                let want = if (x >= edge) != whip {
+                    incoming
+                } else {
+                    outgoing
+                };
+                let got = pixels(n, x);
+                let what = format!("{} frame {n} x={x}", if whip { "whip" } else { "slide" });
+                for px in &got {
+                    assert!(near(*px, want, 12), "{what}: {got:?}, want {want:?}");
+                }
+            }
+        }
+    }
+}

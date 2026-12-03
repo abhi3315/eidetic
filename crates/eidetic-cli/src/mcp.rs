@@ -208,6 +208,10 @@ struct RenderParams {
     project: String,
     /// Render a fast half-resolution preview instead of full size.
     preview: Option<bool>,
+    /// Renderer: auto (the default; ffmpeg today), ffmpeg, or hyperframes
+    /// (the optional effects engine; fails naming `eidetic engine install`
+    /// when it is not installed).
+    engine: Option<reel::Engine>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -548,7 +552,7 @@ impl EideticMcp {
     }
 
     #[tool(
-        description = "Render a reel project with ffmpeg (H.264 + the audio track) and return the path written. Full renders replace the project's output; preview=true renders half-resolution to a separate file whose extension is replaced by .preview.mp4 (output reel.mp4 → reel.preview.mp4), leaving the full-res output and the project file untouched. A failed render leaves any earlier file in place. \
+        description = "Render a reel project (H.264 + the audio track) and return the path written. engine picks the renderer: auto (the default, ffmpeg today), ffmpeg, or hyperframes, the optional effects engine, which fails naming `eidetic engine install` until that has been run. Full renders replace the project's output; preview=true renders half-resolution to a separate file whose extension is replaced by .preview.mp4 (output reel.mp4 → reel.preview.mp4), leaving the full-res output and the project file untouched. A failed render leaves any earlier file in place. \
             Replaces an existing file only if it is a render of this same project (renders carry the project id); never writes through a symbolic link or into the library directory. \
             A project without an id is refused until edit_reel with ops: [] adopts it."
     )]
@@ -581,12 +585,15 @@ impl EideticMcp {
                 };
                 blocking(check.clone()).await?;
                 target.before_publish = Some(std::sync::Arc::new(check));
-                project::render_project(&proj, &target, &self.config.paths.cache_dir).await?;
+                let engine = p.engine.unwrap_or_default();
+                project::render_project(&proj, &target, &self.config.paths.cache_dir, engine)
+                    .await?;
                 Ok(json!({
                     "output": target.path,
                     "size": format!("{}x{}", target.width, target.height),
                     "seconds": round2(proj.total_secs()),
                     "preview": preview,
+                    "engine": engine,
                 }))
             }
             .await,

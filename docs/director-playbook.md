@@ -85,6 +85,8 @@ not invented.
    The preview's extension is replaced, not appended to: output
    `reel.mp4` previews to `reel.preview.mp4` (the `output` the tool
    returns); it never replaces the full-res reel or changes the project.
+   Leave `engine` out (auto). Pass `engine: "hyperframes"` only when the
+   human asks for the effects engine and has run `eidetic engine install`.
 6. Apply follow-ups to the same project; render full-res once, at the end.
 7. Offer **`export_otio`** when the user wants polish beyond the tools
    (speed-ramps, grading, captions): the cut opens in Kdenlive 25.04+ /

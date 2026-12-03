@@ -34,6 +34,25 @@ pub enum Error {
         version = crate::engine::HYPERFRAMES_VERSION
     )]
     NotInstalled { dir: PathBuf },
+    #[error("invalid composition timeline: {reason}")]
+    InvalidTimeline { reason: String },
+    #[error(
+        "the effects engine cannot render the joint into segment {segment}: {reason}; render \
+         this reel with the ffmpeg engine (--engine ffmpeg, or engine: \"ffmpeg\" over MCP)"
+    )]
+    UnsupportedJoint { segment: usize, reason: String },
+    /// The engine failed on a composition that is kept for inspection; the
+    /// engine's own error is the source.
+    #[error(
+        "the effects engine failed; its composition is kept at {} (safe to delete once you \
+         are done with it)",
+        composition.display()
+    )]
+    Render {
+        composition: PathBuf,
+        #[source]
+        source: Box<Error>,
+    },
     #[error("io error on {path}: {source}")]
     Io {
         path: PathBuf,
