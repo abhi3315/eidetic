@@ -4518,7 +4518,13 @@ mod tests {
             q.effects = vec![behind("Ladakh", 3)];
             let ops: Vec<EditOp> = serde_json::from_value(serde_json::json!([op])).unwrap();
             let err = format!("{:#}", apply_ops(&mut q, &ops, &config).await.unwrap_err());
-            assert!(err.contains("load the person-matte model"), "{op}: {err}");
+            // Without ffmpeg (a build without native deps) the check stops
+            // one step earlier; either way the shot is checked again.
+            assert!(
+                err.contains("load the person-matte model")
+                    || err.contains("to check a text-behind-subject"),
+                "{op}: {err}"
+            );
         }
         std::fs::remove_file(dir.path().join("models")).unwrap();
 
