@@ -16,7 +16,9 @@ use serde_json::Value;
 use std::ops::RangeInclusive;
 
 pub mod shape_split;
+pub mod text_behind;
 pub use shape_split::{Shape, ShapeSplitParams};
+pub use text_behind::TextBehindParams;
 
 /// The built-in effects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -28,6 +30,9 @@ pub enum EffectKind {
     /// already showing.
     #[serde(rename = "shape-split")]
     ShapeSplit,
+    /// Big type set behind the person in one shot.
+    #[serde(rename = "text-behind-subject")]
+    TextBehindSubject,
 }
 
 /// How an effect relates to the slots it covers.
@@ -53,8 +58,12 @@ pub struct Limits {
 }
 
 impl EffectKind {
-    pub const ALL: [EffectKind; 2] = [EffectKind::Title, EffectKind::ShapeSplit];
-    pub const NAMES: &'static str = "title, shape-split";
+    pub const ALL: [EffectKind; 3] = [
+        EffectKind::Title,
+        EffectKind::ShapeSplit,
+        EffectKind::TextBehindSubject,
+    ];
+    pub const NAMES: &'static str = "title, shape-split, text-behind-subject";
 
     /// The effect named `name`, or the valid names.
     pub fn parse(name: &str) -> Result<EffectKind> {
@@ -67,19 +76,20 @@ impl EffectKind {
         match self {
             EffectKind::Title => "title",
             EffectKind::ShapeSplit => "shape-split",
+            EffectKind::TextBehindSubject => "text-behind-subject",
         }
     }
 
     /// The newest params version this build draws.
     pub fn version(self) -> u32 {
         match self {
-            EffectKind::Title | EffectKind::ShapeSplit => 1,
+            EffectKind::Title | EffectKind::ShapeSplit | EffectKind::TextBehindSubject => 1,
         }
     }
 
     pub fn role(self) -> Role {
         match self {
-            EffectKind::Title => Role::Overlay,
+            EffectKind::Title | EffectKind::TextBehindSubject => Role::Overlay,
             EffectKind::ShapeSplit => Role::Covering,
         }
     }
@@ -99,6 +109,15 @@ impl EffectKind {
                  split. Faces are kept inside their shapes where an arrangement allows. The \
                  joints inside the range must be cuts."
             }
+            EffectKind::TextBehindSubject => {
+                "One huge upper-case line (a place name) set behind the person in one \
+                 cover-framed shot: the letters rise in, staggered, into the open band above \
+                 the head, which covers their lower quarter, with an optional small kicker \
+                 line above; they leave just before the slot ends. Needs a person, room above \
+                 the head and a plain band there (open sky, a plain wall): adding it, changing its \
+                 params, or a swap, retime or rotate of its slot checks a few frames, the render \
+                 every frame."
+            }
         }
     }
 
@@ -114,6 +133,11 @@ impl EffectKind {
                 slot_secs: 0.25..=3.0,
                 total_secs: 0.75..=10.0,
             },
+            EffectKind::TextBehindSubject => Limits {
+                slots: 1..=1,
+                slot_secs: 1.5..=6.0,
+                total_secs: 1.5..=6.0,
+            },
         }
     }
 
@@ -122,6 +146,7 @@ impl EffectKind {
         let schema = match self {
             EffectKind::Title => schemars::schema_for!(TitleParams),
             EffectKind::ShapeSplit => schemars::schema_for!(ShapeSplitParams),
+            EffectKind::TextBehindSubject => schemars::schema_for!(TextBehindParams),
         };
         serde_json::to_value(schema).expect("a schema serializes")
     }
@@ -131,6 +156,7 @@ impl EffectKind {
         match self {
             EffectKind::Title => include_str!("../effects/title.js"),
             EffectKind::ShapeSplit => include_str!("../effects/shape-split.js"),
+            EffectKind::TextBehindSubject => include_str!("../effects/text-behind-subject.js"),
         }
     }
 }
@@ -146,6 +172,7 @@ impl std::fmt::Display for EffectKind {
 pub enum Effect {
     Title(TitleParams),
     ShapeSplit(ShapeSplitParams),
+    TextBehindSubject(TextBehindParams),
 }
 
 impl Effect {
@@ -166,6 +193,11 @@ impl Effect {
                     serde_json::from_value(params).map_err(|e| invalid(format!("params: {e}")))?;
                 Ok(Effect::ShapeSplit(p.checked().map_err(invalid)?))
             }
+            EffectKind::TextBehindSubject => {
+                let p: TextBehindParams =
+                    serde_json::from_value(params).map_err(|e| invalid(format!("params: {e}")))?;
+                Ok(Effect::TextBehindSubject(p.checked().map_err(invalid)?))
+            }
         }
     }
 
@@ -173,6 +205,7 @@ impl Effect {
         match self {
             Effect::Title(_) => EffectKind::Title,
             Effect::ShapeSplit(_) => EffectKind::ShapeSplit,
+            Effect::TextBehindSubject(_) => EffectKind::TextBehindSubject,
         }
     }
 
@@ -181,6 +214,7 @@ impl Effect {
         match self {
             Effect::Title(p) => serde_json::to_value(p).expect("params serialize"),
             Effect::ShapeSplit(p) => serde_json::to_value(p).expect("params serialize"),
+            Effect::TextBehindSubject(p) => serde_json::to_value(p).expect("params serialize"),
         }
     }
 
@@ -188,7 +222,7 @@ impl Effect {
     /// shape-split `shapes` list of the wrong length.
     fn check_range(&self, first: usize, last: usize) -> std::result::Result<(), String> {
         match self {
-            Effect::Title(_) => Ok(()),
+            Effect::Title(_) | Effect::TextBehindSubject(_) => Ok(()),
             Effect::ShapeSplit(p) => p.check_range(first, last),
         }
     }
@@ -197,7 +231,7 @@ impl Effect {
     /// longer fits is reset, and the note says what was.
     pub fn fit_range(&mut self, first: usize, last: usize) -> Option<String> {
         match self {
-            Effect::Title(_) => None,
+            Effect::Title(_) | Effect::TextBehindSubject(_) => None,
             Effect::ShapeSplit(p) => p.fit_range(first, last),
         }
     }
@@ -207,7 +241,7 @@ impl Effect {
     /// when it shows until the range ends.
     fn covered_by(&self, slots: usize, seed: u32) -> Vec<Option<usize>> {
         match self {
-            Effect::Title(_) => vec![None; slots],
+            Effect::Title(_) | Effect::TextBehindSubject(_) => vec![None; slots],
             Effect::ShapeSplit(p) => p.covered_by(slots - 1, seed),
         }
     }
@@ -228,6 +262,7 @@ impl Effect {
                 format!("{:?}{sub} [{at}, {}]", p.text, p.accent)
             }
             Effect::ShapeSplit(p) => p.describe(),
+            Effect::TextBehindSubject(p) => p.describe(),
         }
     }
 }
@@ -306,7 +341,7 @@ impl TitleParams {
     /// Trim, normalise and check every field.
     fn checked(mut self) -> std::result::Result<Self, String> {
         self.text = self.text.trim().to_string();
-        check_text("text", &self.text)?;
+        check_text("text", &self.text, MAX_TEXT_CHARS)?;
         if self.text.is_empty() {
             return Err("text is empty; a title needs 1 to 40 characters".into());
         }
@@ -315,7 +350,7 @@ impl TitleParams {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
         if let Some(s) = &self.subtitle {
-            check_text("subtitle", s)?;
+            check_text("subtitle", s, MAX_TEXT_CHARS)?;
         }
         self.accent = colour("accent", &self.accent)?;
         Ok(self)
@@ -331,15 +366,13 @@ fn colour(field: &str, value: &str) -> std::result::Result<String, String> {
     Ok(value.to_ascii_lowercase())
 }
 
-/// Refuse text that is too long, holds control, format or private-use
-/// characters (newlines, zero-width and bidi controls, the font's own
-/// private glyphs), or that the bundled font cannot draw.
-fn check_text(field: &str, s: &str) -> std::result::Result<(), String> {
+/// Refuse text longer than `max` characters, or that holds control, format
+/// or private-use characters (newlines, zero-width and bidi controls, the
+/// font's own private glyphs), or that the bundled font cannot draw.
+fn check_text(field: &str, s: &str, max: usize) -> std::result::Result<(), String> {
     let n = s.chars().count();
-    if n > MAX_TEXT_CHARS {
-        return Err(format!(
-            "{field} is {n} characters; at most {MAX_TEXT_CHARS}"
-        ));
+    if n > max {
+        return Err(format!("{field} is {n} characters; at most {max}"));
     }
     for c in s.chars() {
         if c.is_control() || is_format(c) || ('\u{E000}'..='\u{F8FF}').contains(&c) {
@@ -575,7 +608,8 @@ pub fn check_limits(effects: &[EffectUse], slot_secs: &[f64]) -> Result<()> {
             }
             owner[s - 1] = Some(k);
             let secs = slot_secs[s - 1];
-            if !lim.slot_secs.contains(&secs) {
+            // The same hair of slack as the total below.
+            if !(secs >= lim.slot_secs.start() - 1e-6 && secs <= lim.slot_secs.end() + 1e-6) {
                 return invalid(format!(
                     "{who}: slot {s} runs {secs:.2} s; a {kind}'s slots run {} to {} s",
                     lim.slot_secs.start(),
@@ -1004,6 +1038,117 @@ mod tests {
         assert_eq!(
             EffectKind::ALL.map(EffectKind::id).join(", "),
             EffectKind::NAMES
+        );
+    }
+
+    fn behind(params: Value) -> Result<Effect> {
+        Effect::new(EffectKind::TextBehindSubject, params)
+    }
+
+    fn behind_over(first: usize, last: usize) -> EffectUse {
+        EffectUse {
+            effect: behind(json!({"text": "Sa Pa"})).unwrap(),
+            first,
+            last,
+            seed: 0,
+        }
+    }
+
+    #[test]
+    fn text_behind_params_take_defaults_and_normalise() {
+        let Effect::TextBehindSubject(p) =
+            behind(json!({"text": " Sa Pa ", "kicker": ""})).unwrap()
+        else {
+            panic!("not a text-behind-subject")
+        };
+        assert_eq!(
+            (p.text.as_str(), p.kicker.as_deref(), p.colour.as_str()),
+            ("Sa Pa", None, "#ffffff")
+        );
+        assert_eq!(p.letters().iter().collect::<String>(), "SA PA");
+        let u = EffectUse {
+            effect: behind(json!({"text": "Sa Pa", "kicker": "Lào Cai", "colour": "#FFD166"}))
+                .unwrap(),
+            first: 2,
+            last: 2,
+            seed: 0,
+        };
+        let v = serde_json::to_value(&u).unwrap();
+        assert_eq!(v["effect"], "text-behind-subject");
+        assert_eq!(
+            v["params"],
+            json!({"text": "Sa Pa", "kicker": "Lào Cai", "colour": "#ffd166"})
+        );
+        assert_eq!(serde_json::from_value::<EffectUse>(v).unwrap(), u);
+        assert_eq!(
+            u.effect.describe(),
+            r#""Sa Pa" / "Lào Cai" [behind the person, #ffd166]"#
+        );
+    }
+
+    #[test]
+    fn bad_text_behind_params_name_the_effect_and_the_field() {
+        for (params, want) in [
+            (json!({"text": ""}), "text is empty"),
+            (
+                json!({"text": "x".repeat(17)}),
+                "text is 17 characters; at most 16",
+            ),
+            (json!({"text": "x", "size": 3}), "unknown field `size`"),
+            (
+                json!({"text": "x", "colour": "#fff"}),
+                "colour \"#fff\" is not a #rrggbb colour",
+            ),
+            (
+                json!({"text": "x", "kicker": "k".repeat(31)}),
+                "kicker is 31 characters",
+            ),
+            (json!({"text": "a~b"}), "text holds '~'"),
+            (json!({"kicker": "x"}), "missing field `text`"),
+        ] {
+            let got = reason(behind(params.clone()).unwrap_err());
+            assert!(got.starts_with("text-behind-subject: "), "{params}: {got}");
+            assert!(got.contains(want), "{params}: {got}");
+        }
+    }
+
+    #[test]
+    fn text_behind_covers_one_slot_of_one_and_a_half_to_six_seconds() {
+        let ok = |secs: &[f64], first: usize, last: usize| {
+            check(&[behind_over(first, last)], &cuts(secs))
+        };
+        ok(&[1.0, 1.5, 1.0], 2, 2).unwrap();
+        ok(&[1.0, 6.0], 2, 2).unwrap();
+        // Slot lengths are sums of beat times: a hair under the limit passes.
+        ok(&[1.5 - 1e-7], 1, 1).unwrap();
+        for (secs, first, last, want) in [
+            (
+                vec![2.0, 2.0],
+                1,
+                2,
+                "covers 2 slots (1-2); a text-behind-subject covers 1 to 1",
+            ),
+            (
+                vec![1.0, 1.2],
+                2,
+                2,
+                "slot 2 runs 1.20 s; a text-behind-subject's slots run 1.5 to 6 s",
+            ),
+            (vec![6.5], 1, 1, "slot 1 runs 6.50 s"),
+        ] {
+            let got = reason(ok(&secs, first, last).unwrap_err());
+            assert!(got.contains(want), "{got}");
+        }
+        assert_eq!(EffectKind::TextBehindSubject.role(), Role::Overlay);
+        let s = EffectKind::TextBehindSubject.params_schema();
+        for field in ["text", "kicker", "colour"] {
+            assert!(s["properties"][field].is_object(), "{s}");
+        }
+        assert_eq!(s["additionalProperties"], json!(false), "{s}");
+        assert_eq!(s["required"], json!(["text"]), "{s}");
+        assert_eq!(
+            EffectKind::parse("text-behind-subject").unwrap(),
+            EffectKind::TextBehindSubject
         );
     }
 

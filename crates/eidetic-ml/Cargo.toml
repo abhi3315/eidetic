@@ -28,14 +28,16 @@ speech-cuda = ["speech", "whisper-rs/cuda"]
 # Real beat + downbeat inference via Beat This! (ONNX, run on the workspace
 # ort). Off by default; the Ellis tracker in eidetic-ingest stays the
 # no-model path. See docs/beat-tracking.md.
-downbeats = ["dep:beat-this", "dep:anyhow", "dep:sha2", "dep:ureq", "dep:tempfile"]
+downbeats = ["dep:beat-this", "dep:anyhow"]
 
 [dependencies]
 beat-this = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
-sha2 = { workspace = true, optional = true }
-ureq = { workspace = true, optional = true }
-tempfile = { workspace = true, optional = true }
+# Pinned model downloads (the person matte, the beat models): hashed,
+# fetched with timeouts, published atomically.
+sha2 = { workspace = true }
+ureq = { workspace = true }
+tempfile = { workspace = true }
 eidetic-core = { path = "../eidetic-core" }
 thiserror = { workspace = true }
 tracing = { workspace = true }
@@ -49,6 +51,3 @@ tokenizers = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 ort = { workspace = true, features = ["coreml"] }
-
-[dev-dependencies]
-tempfile = { workspace = true }

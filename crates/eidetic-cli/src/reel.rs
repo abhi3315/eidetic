@@ -20,7 +20,9 @@ use eidetic_core::AssetId;
 use eidetic_db::SearchResult;
 use eidetic_ingest::beats::BeatGrid;
 use eidetic_ingest::subprocess::{self, Budget};
-use eidetic_render::effects::EffectUse;
+use eidetic_ml::matte::PersonMatte;
+use eidetic_render::effects::text_behind::{self, FrameBand};
+use eidetic_render::effects::{EffectUse, TextBehindParams};
 use eidetic_render::{compose, engine};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -1105,6 +1107,12 @@ pub fn effect_spans<'a>(
 ///
 /// Returns notes on what the effects could not do as asked (a face a
 /// shape-split could not keep inside its shape); none from ffmpeg.
+///
+/// A text-behind-subject's slot must be cover-framed ([`require_cover`]);
+/// its segment is matted frame by frame with the person-matte model from
+/// `models_dir` (fetched once if missing), every frame's band is checked,
+/// and the cutout ([`foreground`]) is laid over the text in the
+/// composition.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     slots: &[Slot],
@@ -1117,6 +1125,7 @@ pub fn render(
     audio: Option<Music<'_>>,
     publish: &Publish<'_>,
     cache_dir: &Path,
+    models_dir: &Path,
     engine: Engine,
 ) -> Result<Vec<String>> {
     let engine = engine.resolve(fx)?;
@@ -1129,9 +1138,11 @@ pub fn render(
     }
     let effects = engine == Engine::Hyperframes;
     let secs: Vec<f64> = slots.iter().map(|s| s.duration).collect();
+    let behind = text_behind::uses(fx);
     let holds = if effects {
         eidetic_render::effects::check(fx, &effect_spans(slots))?;
         refuse_nested_joints(slots).map_err(|e| joint_refusal(e, fx))?;
+        require_cover(slots, fx, fit)?;
         // Only a covering range's last slot is asked for its overlap out.
         eidetic_render::effects::holds(fx, &secs, |last| {
             overlap_out(slots, last, probe_video(&slots[last]).as_ref())
@@ -1185,6 +1196,28 @@ pub fn render(
         )?);
     }
 
+    // The cutouts, by slot, with the head top that places the text.
+    let mut cutouts: Vec<Option<compose::Foreground>> = vec![None; slots.len()];
+    if effects && !behind.is_empty() {
+        let mut matte = PersonMatte::load(models_dir, eidetic_ml::Fetch::Download)
+            .context("load the person-matte model")?;
+        for &(k, i, p) in &behind {
+            let (seg, extra) = &seg_paths[i];
+            let (back, path, head_top) = foreground(
+                ffmpeg,
+                seg,
+                (slots[i].duration, slots[i].duration + extra),
+                p,
+                // Names the slot too: `effect K (text-behind-subject over slots N-N)`.
+                &fx[k].name(k + 1),
+                (width, height),
+                matte,
+            )?;
+            matte = back;
+            cutouts[i] = Some(compose::Foreground { path, head_top });
+        }
+    }
+
     let total = total_secs(slots);
     // The ffmpeg joins can write the tag themselves; the effects engine
     // cannot, so its output always passes through one more ffmpeg run.
@@ -1211,13 +1244,17 @@ pub fn render(
                 .iter()
                 .zip(slots)
                 .zip(focus)
-                .map(|(((path, extra), slot), focus)| compose::Segment {
-                    path: path.clone(),
-                    visible: slot.duration,
-                    extra: *extra,
-                    joint: slot.transition_in.into(),
-                    focus,
-                })
+                .zip(cutouts)
+                .map(
+                    |((((path, extra), slot), focus), foreground)| compose::Segment {
+                        path: path.clone(),
+                        visible: slot.duration,
+                        extra: *extra,
+                        joint: slot.transition_in.into(),
+                        focus,
+                        foreground,
+                    },
+                )
                 .collect(),
             effects: fx.to_vec(),
             fade_out: match (&audio, slots.last()) {
@@ -1364,7 +1401,7 @@ fn segment_command(
     slots: &[Slot],
     i: usize,
     probe: Option<&eidetic_ingest::video::VideoProbe>,
-    (width, height): (u32, u32),
+    size: (u32, u32),
     fit: Fit,
     look: Look,
     hold: f64,
@@ -1372,6 +1409,61 @@ fn segment_command(
     codec: SegmentCodec,
     dir: &Path,
 ) -> (Command, PathBuf, f64) {
+    let (vf, extra) = segment_filter(slots, i, probe, size, fit, look, hold, tail_fade, codec);
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-y", "-v", "error"]);
+    segment_input(&mut cmd, &slots[i], slots[i].duration + extra);
+    cmd.args(["-vf", &vf]).arg("-an");
+    // The mp4 muxer takes no ProRes; QuickTime is its native container.
+    let seg_path = match codec {
+        SegmentCodec::H264 => {
+            cmd.args(["-c:v", "libx264", "-preset", "veryfast"])
+                .args(DELIVERY_PIX_FMT);
+            dir.join(format!("seg_{i:03}.mp4"))
+        }
+        SegmentCodec::ProRes => {
+            cmd.args(["-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0"])
+                .args(["-pix_fmt", "yuv422p10le"])
+                .args(["-color_primaries", "bt709", "-color_trc", "bt709"])
+                .args(["-colorspace", "bt709", "-color_range", "tv"]);
+            dir.join(format!("seg_{i:03}.mov"))
+        }
+    };
+    cmd.arg(&seg_path);
+    (cmd, seg_path, extra)
+}
+
+/// The input of slot `slot`'s segment, `rendered` seconds of it: from its
+/// in-point for a video, a still looped.
+fn segment_input(cmd: &mut Command, slot: &Slot, rendered: f64) {
+    match slot.kind {
+        SlotKind::Video => {
+            cmd.args(["-ss", &format!("{:.3}", slot.start)]);
+        }
+        SlotKind::Photo | SlotKind::PhotoScenic => {
+            cmd.args(["-loop", "1"]);
+        }
+    }
+    cmd.arg("-i")
+        .arg(&slot.source)
+        .args(["-t", &format!("{rendered:.3}")]);
+}
+
+/// The filter chain that frames, tone-maps, grades and converts slot `i`
+/// into its segment (see [`prepare_segment`]), with the extra seconds the
+/// segment runs past the slot's out-point.
+#[allow(clippy::too_many_arguments)]
+fn segment_filter(
+    slots: &[Slot],
+    i: usize,
+    probe: Option<&eidetic_ingest::video::VideoProbe>,
+    (width, height): (u32, u32),
+    fit: Fit,
+    look: Look,
+    hold: f64,
+    tail_fade: bool,
+    codec: SegmentCodec,
+) -> (String, f64) {
     let slot = &slots[i];
     let fade = overlap_out(slots, i, probe);
     let extra = fade.max(hold);
@@ -1441,38 +1533,7 @@ fn segment_command(
     if codec == SegmentCodec::ProRes {
         vf.push_str(",setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv");
     }
-    let mut cmd = Command::new(ffmpeg);
-    cmd.args(["-y", "-v", "error"]);
-    match slot.kind {
-        SlotKind::Video => {
-            cmd.args(["-ss", &format!("{:.3}", slot.start)]);
-        }
-        SlotKind::Photo | SlotKind::PhotoScenic => {
-            cmd.args(["-loop", "1"]);
-        }
-    }
-    cmd.arg("-i")
-        .arg(&slot.source)
-        .args(["-t", &format!("{rendered:.3}")])
-        .args(["-vf", &vf])
-        .arg("-an");
-    // The mp4 muxer takes no ProRes; QuickTime is its native container.
-    let seg_path = match codec {
-        SegmentCodec::H264 => {
-            cmd.args(["-c:v", "libx264", "-preset", "veryfast"])
-                .args(DELIVERY_PIX_FMT);
-            dir.join(format!("seg_{i:03}.mp4"))
-        }
-        SegmentCodec::ProRes => {
-            cmd.args(["-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0"])
-                .args(["-pix_fmt", "yuv422p10le"])
-                .args(["-color_primaries", "bt709", "-color_trc", "bt709"])
-                .args(["-colorspace", "bt709", "-color_range", "tv"]);
-            dir.join(format!("seg_{i:03}.mov"))
-        }
-    };
-    cmd.arg(&seg_path);
-    (cmd, seg_path, extra)
+    (vf, extra)
 }
 
 /// The music under a render: the track, and where in it the reel starts.
@@ -1662,6 +1723,318 @@ pub(crate) fn panel_focus(
         }
     }
     focus
+}
+
+/// How slot `slot` is framed under the reel's `fit`: exactly what
+/// [`still_filter`] and the segment's Ken Burns do with it.
+pub(crate) fn slot_fit(slot: &Slot, fit: Fit) -> Fit {
+    match slot.kind {
+        SlotKind::Video => fit.resolve(steered_focus(slot).is_some()),
+        SlotKind::Photo => Fit::Cover,
+        SlotKind::PhotoScenic => Fit::Blur,
+    }
+}
+
+/// Refuse a text-behind-subject in `fx` over a slot that is not
+/// cover-framed under `fit`: its cutout and text need the person at full
+/// frame, which pad and blur framing shrink. Names the cause and the fix.
+pub(crate) fn require_cover(slots: &[Slot], fx: &[EffectUse], fit: Fit) -> Result<()> {
+    for (k, i, _) in text_behind::uses(fx) {
+        let slot = &slots[i];
+        let n = i + 1;
+        if slot_fit(slot, fit) == Fit::Cover {
+            continue;
+        }
+        let why = match (slot.kind, fit) {
+            (SlotKind::PhotoScenic, _) => format!(
+                "slot {n} is a scenic photo, which is blur-filled under any --frame; swap in a \
+                 video or a portrait photo"
+            ),
+            (_, Fit::Auto) => format!(
+                "slot {n} is framed blur (frame auto and the clip has no face data); plan with \
+                 --frame cover, or swap in a shot with a face"
+            ),
+            (_, Fit::Blur) => {
+                format!("slot {n} is framed blur (--frame blur); plan with --frame cover")
+            }
+            _ => format!(
+                "slot {n} is framed pad (--frame pad, or auto on a landscape reel, which pads); \
+                 plan with --frame cover"
+            ),
+        };
+        bail!(
+            "{}: it needs a cover-framed slot, and {why}",
+            fx[k].name(k + 1)
+        );
+    }
+    Ok(())
+}
+
+/// How many frames the edit-time check samples.
+const SAMPLE_FRAMES: usize = 5;
+/// Decoding the sampled frames of one slot, framed as its segment would be.
+const SAMPLE_BUDGET: Budget = Budget::new(Duration::from_secs(120), 30.0);
+/// Decoding and matting every frame of one segment: about 3 frames a
+/// second on a CPU.
+const MATTE_BUDGET: Budget = Budget::new(Duration::from_secs(300), 120.0);
+/// Encoding one segment's cutout (VP9 with alpha, one thread).
+const FG_BUDGET: Budget = Budget::new(Duration::from_secs(300), 120.0);
+
+/// One frame's measures for the text band: matte it at its own size, then
+/// measure it and its matte on the analysis grid. Returns the full-size
+/// matte too. The edit-time check and the render both go through here.
+fn frame_band(
+    matte: &mut PersonMatte,
+    frame: &image::RgbImage,
+) -> eidetic_ml::Result<(FrameBand, image::GrayImage)> {
+    use image::imageops::{FilterType, resize};
+    let mask = matte.matte(frame)?;
+    let (w, h) = frame.dimensions();
+    let (aw, ah) = text_behind::analysis_size(w, h);
+    let small = resize(frame, aw, ah, FilterType::Triangle);
+    let small_mask = resize(&mask, aw, ah, FilterType::Triangle);
+    Ok((
+        text_behind::measure(small.as_raw(), small_mask.as_raw(), aw, ah),
+        mask,
+    ))
+}
+
+/// Fill `buf` from `r`; `Ok(false)` at a clean end of the stream.
+fn read_frame(r: &mut impl std::io::Read, buf: &mut [u8]) -> std::io::Result<bool> {
+    let mut got = 0;
+    while got < buf.len() {
+        match r.read(&mut buf[got..]) {
+            Ok(0) if got == 0 => return Ok(false),
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    format!("a frame ended after {got} of {} bytes", buf.len()),
+                ));
+            }
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
+/// Check, before anything is rendered, that slot `i` can take the
+/// text-behind-subject `p` at `size`: [`sample_frames`], each matted and
+/// measured, then [`text_behind::check_shot`], whose placement it returns.
+/// A sample: the render checks every frame.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_text_behind(
+    ffmpeg: &Path,
+    slots: &[Slot],
+    i: usize,
+    fit: Fit,
+    look: Look,
+    size: (u32, u32),
+    p: &TextBehindParams,
+    matte: &mut PersonMatte,
+) -> Result<text_behind::Placement> {
+    let mut frames = Vec::new();
+    for (at, frame) in sample_frames(ffmpeg, slots, i, fit, look, size)? {
+        let (band, _) = frame_band(matte, &frame)
+            .with_context(|| format!("matting slot {} at {at:.2} s", i + 1))?;
+        frames.push((at, band));
+    }
+    text_behind::check_shot(&frames, p, size).map_err(|r| anyhow::anyhow!("{r}"))
+}
+
+/// [`SAMPLE_FRAMES`] frames of slot `i` spread over its visible seconds,
+/// `(seconds into the slot, frame)`, framed exactly as its effects-engine
+/// segment would be (no encode) at `size`.
+fn sample_frames(
+    ffmpeg: &Path,
+    slots: &[Slot],
+    i: usize,
+    fit: Fit,
+    look: Look,
+    size: (u32, u32),
+) -> Result<Vec<(f64, image::RgbImage)>> {
+    let slot = &slots[i];
+    let probe = probe_video(slot);
+    // As render prepares an overlay slot's segment: no hold, no tail fade.
+    let (vf, extra) = segment_filter(
+        slots,
+        i,
+        probe.as_ref(),
+        size,
+        fit,
+        look,
+        0.0,
+        false,
+        SegmentCodec::ProRes,
+    );
+    let visible = ((slot.duration * 30.0).round() as usize).max(1);
+    let mut picks: Vec<usize> = (0..SAMPLE_FRAMES)
+        .map(|j| (2 * j + 1) * visible / (2 * SAMPLE_FRAMES))
+        .collect();
+    picks.dedup();
+    let select: Vec<String> = picks.iter().map(|n| format!("eq(n\\,{n})")).collect();
+    let vf = format!(
+        "{vf},select='{}',scale=in_color_matrix=bt709:in_range=tv,format=rgb24",
+        select.join("+")
+    );
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args(["-v", "error"]);
+    segment_input(&mut cmd, slot, slot.duration + extra);
+    cmd.args(["-vf", &vf])
+        .args(["-an", "-fps_mode", "passthrough", "-f", "rawvideo", "-"]);
+    let out = subprocess::run(
+        &mut cmd,
+        &slot.source,
+        SAMPLE_BUDGET.deadline(Some(slot.duration + extra)),
+    )
+    .with_context(|| {
+        format!(
+            "ffmpeg could not sample slot {}: {}",
+            i + 1,
+            slot.describe()
+        )
+    })?;
+    let (w, h) = size;
+    let bytes = (w * h * 3) as usize;
+    let frames: Vec<(f64, image::RgbImage)> = out
+        .stdout
+        .chunks_exact(bytes)
+        .zip(&picks)
+        .map(|(chunk, &n)| {
+            let frame = image::RgbImage::from_raw(w, h, chunk.to_vec())
+                .expect("a chunk of w*h*3 bytes is a frame");
+            (n as f64 / 30.0, frame)
+        })
+        .collect();
+    anyhow::ensure!(
+        !frames.is_empty(),
+        "ffmpeg gave no frames of slot {} to check",
+        i + 1
+    );
+    Ok(frames)
+}
+
+/// The cutout of the person over the prepared segment `seg` (`secs`: the
+/// slot's visible seconds and the segment's rendered ones), for the use
+/// `who` with params `p`: decode every frame, matte it (into a mask dir
+/// beside the segment) and measure the visible ones; check the shot over
+/// all of them; then encode the segment's own colour with the matte as
+/// alpha into `seg_NNN-fg.webm` (VP9, yuva420p, BT.709) and remove the
+/// masks. Hands the model back with the cutout's path and the head top
+/// that places the text. Refusals name the slot, the use and the reason.
+fn foreground(
+    ffmpeg: &Path,
+    seg: &Path,
+    (visible, rendered): (f64, f64),
+    p: &TextBehindParams,
+    who: &str,
+    size: (u32, u32),
+    matte: PersonMatte,
+) -> Result<(PersonMatte, PathBuf, f64)> {
+    let masks = seg.with_extension("mask");
+    std::fs::create_dir_all(&masks).with_context(|| format!("create {}", masks.display()))?;
+    let (w, h) = size;
+    let visible = (visible * 30.0).round() as usize;
+    let dir = masks.clone();
+    let decoded = subprocess::run_with(
+        Command::new(ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(seg)
+            .args([
+                "-vf",
+                "scale=in_color_matrix=bt709:in_range=tv,format=rgb24",
+            ])
+            .args(["-an", "-f", "rawvideo", "-"]),
+        seg,
+        MATTE_BUDGET.deadline(Some(rendered)),
+        move |mut out| {
+            let mut matte = matte;
+            let mut buf = vec![0u8; (w * h * 3) as usize];
+            let mut bands = Vec::new();
+            // A matting failure stops the matting, not the read: the
+            // decoder is drained so it ends cleanly and the error is ours.
+            let mut failed: Option<(usize, String)> = None;
+            let mut n = 0;
+            while read_frame(&mut out, &mut buf)? {
+                if failed.is_none() {
+                    let frame = image::RgbImage::from_raw(w, h, buf.clone())
+                        .expect("a frame buffer holds w*h*3 bytes");
+                    let saved = frame_band(&mut matte, &frame)
+                        .map_err(|e| e.to_string())
+                        .and_then(|(band, mask)| {
+                            mask.save(dir.join(format!("{n:05}.png")))
+                                .map_err(|e| e.to_string())?;
+                            Ok(band)
+                        });
+                    match saved {
+                        Ok(band) if n < visible => bands.push((n as f64 / 30.0, band)),
+                        Ok(_) => {}
+                        Err(e) => failed = Some((n, e)),
+                    }
+                }
+                n += 1;
+            }
+            Ok((matte, bands, failed))
+        },
+    )
+    .with_context(|| format!("{who}: ffmpeg could not decode {}", seg.display()))?;
+    let (matte, bands, failed) = decoded.stdout;
+    if let Some((n, e)) = failed {
+        bail!("{who}: matting frame {n} of {}: {e}", seg.display());
+    }
+    anyhow::ensure!(!bands.is_empty(), "{who}: {} has no frames", seg.display());
+    let placement =
+        text_behind::check_shot(&bands, p, size).map_err(|r| anyhow::anyhow!("{who}: {r}"))?;
+    let cutout = encode_cutout(ffmpeg, seg, &masks, rendered)
+        .with_context(|| format!("{who}: ffmpeg could not encode the cutout"))?;
+    std::fs::remove_dir_all(&masks).with_context(|| format!("remove {}", masks.display()))?;
+    Ok((matte, cutout, placement.head_top))
+}
+
+/// Encode the segment `seg` with the matte frames in `masks`
+/// (`00000.png`, … one per frame) as its alpha into `seg_NNN-fg.webm`
+/// beside it: VP9, yuva420p, tagged BT.709 limited range.
+fn encode_cutout(ffmpeg: &Path, seg: &Path, masks: &Path, rendered: f64) -> Result<PathBuf> {
+    let cutout = seg.with_file_name(format!(
+        "{}-fg.webm",
+        seg.file_stem().and_then(|s| s.to_str()).unwrap_or("seg")
+    ));
+    let done = subprocess::run(
+        Command::new(ffmpeg)
+            .args(["-y", "-v", "error", "-i"])
+            .arg(seg)
+            .args(["-framerate", "30", "-i"])
+            .arg(masks.join("%05d.png"))
+            // The frames are tagged too: the muxer takes its colour
+            // description from them, not only from the options below.
+            .args([
+                "-filter_complex",
+                "[1:v]format=gray[a];[0:v][a]alphamerge,format=yuva420p,\
+                 setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709",
+            ])
+            // One thread and no alt-ref frames: alpha survives, and two
+            // renders of the same segment encode the same.
+            .args([
+                "-c:v",
+                "libvpx-vp9",
+                "-pix_fmt",
+                "yuva420p",
+                "-crf",
+                "12",
+                "-b:v",
+                "0",
+            ])
+            .args(["-deadline", "good", "-cpu-used", "4"])
+            .args(["-threads", "1", "-row-mt", "0", "-auto-alt-ref", "0"])
+            .args(["-color_primaries", "bt709", "-color_trc", "bt709"])
+            .args(["-colorspace", "bt709", "-color_range", "tv", "-an"])
+            .arg(&cutout),
+        seg,
+        FG_BUDGET.deadline(Some(rendered)),
+    )?;
+    note_stderr("cutout", &done.stderr);
+    Ok(cutout)
 }
 
 /// `e` from [`refuse_nested_joints`], with its advice fitted to `fx`: the
@@ -4110,6 +4483,7 @@ mod tests {
             None,
             &untagged,
             cache.path(),
+            cache.path(),
             Engine::Ffmpeg,
         )
         .unwrap_err();
@@ -4150,6 +4524,7 @@ mod tests {
             }),
             &untagged,
             cache.path(),
+            cache.path(),
             Engine::Ffmpeg,
         )
         .unwrap_err();
@@ -4175,6 +4550,7 @@ mod tests {
             None,
             &vetoed,
             cache.path(),
+            cache.path(),
             Engine::Ffmpeg,
         )
         .unwrap_err();
@@ -4193,6 +4569,7 @@ mod tests {
             Look::Natural,
             None,
             &untagged,
+            cache.path(),
             cache.path(),
             Engine::Ffmpeg,
         )
@@ -4261,6 +4638,7 @@ mod tests {
                     start: 0.0,
                 }),
                 &tagged,
+                cache.path(),
                 cache.path(),
                 Engine::Ffmpeg,
             )
@@ -4844,6 +5222,7 @@ mod tests {
                 None,
                 publish,
                 cache.path(),
+                cache.path(),
                 Engine::Ffmpeg,
             )
         };
@@ -5076,5 +5455,392 @@ mod tests {
         assert!((focus[2].unwrap() - 0.526).abs() < 1e-3);
         // The render's own lookup reads the recorded geometry first.
         assert_eq!(picture_size(&slots[2]), Some((1920, 1080)));
+    }
+
+    /// Decoded RGBA frames of a VP9 WebM, alpha read by libvpx.
+    fn rgba_frames(ffmpeg: &Path, webm: &Path) -> Vec<u8> {
+        subprocess::run(
+            Command::new(ffmpeg)
+                .args(["-v", "error", "-c:v", "libvpx-vp9", "-i"])
+                .arg(webm)
+                .args(["-vf", "format=rgba", "-f", "rawvideo", "-"]),
+            webm,
+            Duration::from_secs(60),
+        )
+        .unwrap()
+        .stdout
+    }
+
+    /// The cutout carries the matte as alpha (transparent where the matte
+    /// is 0, opaque where it is 255) over every frame of the segment,
+    /// tagged BT.709, and decodes the same from two encodes.
+    #[test]
+    fn a_cutout_is_the_segment_with_its_matte_as_alpha() {
+        let Some(ffmpeg) = eidetic_ingest::video::ffmpeg() else {
+            eprintln!("skipping: ffmpeg not installed");
+            return;
+        };
+        let encoders = Command::new(ffmpeg)
+            .args(["-hide_banner", "-encoders"])
+            .output()
+            .unwrap();
+        if !String::from_utf8_lossy(&encoders.stdout).contains("libvpx-vp9") {
+            eprintln!("skipping: this ffmpeg has no libvpx-vp9");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let seg = dir.path().join("seg_001.mov");
+        let (w, h) = (96u32, 160u32);
+        subprocess::run(
+            Command::new(ffmpeg)
+                .args(["-y", "-v", "error", "-f", "lavfi", "-i"])
+                .arg(format!("color=c=0x2060a0:s={w}x{h}:r=30:d=1"))
+                .args(["-c:v", "prores_ks", "-profile:v", "3"])
+                .args(["-pix_fmt", "yuv422p10le"])
+                .arg(&seg),
+            &seg,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        // The person on the right half.
+        let masks = seg.with_extension("mask");
+        std::fs::create_dir_all(&masks).unwrap();
+        let mask =
+            image::GrayImage::from_fn(w, h, |x, _| image::Luma([if x < w / 2 { 0 } else { 255 }]));
+        for n in 0..30 {
+            mask.save(masks.join(format!("{n:05}.png"))).unwrap();
+        }
+        let cutout = encode_cutout(ffmpeg, &seg, &masks, 1.0).unwrap();
+        assert_eq!(cutout, dir.path().join("seg_001-fg.webm"));
+        let tags = Command::new(eidetic_ingest::video::ffprobe().unwrap())
+            .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
+            .args([
+                "stream=color_range,color_space,color_transfer,color_primaries",
+                "-of",
+                "default=nw=1",
+            ])
+            .arg(&cutout)
+            .output()
+            .unwrap();
+        let tags = String::from_utf8_lossy(&tags.stdout);
+        for tag in [
+            "color_range=tv",
+            "color_space=bt709",
+            "color_transfer=bt709",
+            "color_primaries=bt709",
+        ] {
+            assert!(tags.lines().any(|l| l == tag), "{tag}: {tags}");
+        }
+        let rgba = rgba_frames(ffmpeg, &cutout);
+        let frame = (w * h * 4) as usize;
+        assert_eq!(rgba.len(), 30 * frame, "every frame of the segment");
+        for f in [0, 29] {
+            let px = |x: u32, y: u32| {
+                let i = f * frame + ((y * w + x) * 4) as usize;
+                [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+            };
+            assert!(
+                px(8, 80)[3] < 8,
+                "frame {f}: {:?} left of the matte",
+                px(8, 80)
+            );
+            let right = px(w - 8, 80);
+            assert!(right[3] > 247, "frame {f}: {right:?} on the matte");
+            // The segment's own colour (0x2060a0) under the matte.
+            assert!(
+                right[0].abs_diff(0x20) < 10 && right[2].abs_diff(0xa0) < 10,
+                "frame {f}: {right:?}"
+            );
+        }
+        // The container gets a random segment UID; the frames are the same.
+        encode_cutout(ffmpeg, &seg, &masks, 1.0).unwrap();
+        assert!(rgba_frames(ffmpeg, &cutout) == rgba, "two encodes differ");
+    }
+
+    // -- text-behind-subject on real footage (needs the person-matte model) --
+
+    /// Say why a model test is skipped and skip, or fail under
+    /// `EIDETIC_REQUIRE_MATTE=1`.
+    fn skip_matte<T>(why: &str) -> Option<T> {
+        assert!(
+            std::env::var("EIDETIC_REQUIRE_MATTE").as_deref() != Ok("1"),
+            "EIDETIC_REQUIRE_MATTE=1, but {why}"
+        );
+        eprintln!("skipping: {why}");
+        None
+    }
+
+    /// The models cache holding the person-matte model, or None after
+    /// saying why.
+    fn matte_models() -> Option<PathBuf> {
+        let models = match eidetic_core::Config::from_env() {
+            Ok(c) => c.paths.models_cache,
+            Err(e) => return skip_matte(&format!("no models cache: {e}")),
+        };
+        let model = eidetic_ml::matte::model_path(&models);
+        if !model.is_file() {
+            return skip_matte(&format!(
+                "no person-matte model at {} (adding a text-behind-subject fetches it)",
+                model.display()
+            ));
+        }
+        Some(models)
+    }
+
+    /// The models cache, `EIDETIC_MATTE_FIXTURES/<name>` and ffmpeg, or
+    /// None after saying why.
+    fn matte_fixture(name: &str) -> Option<(PathBuf, PathBuf, &'static Path)> {
+        let models = matte_models()?;
+        let Some(dir) = std::env::var_os("EIDETIC_MATTE_FIXTURES").map(PathBuf::from) else {
+            return skip_matte(
+                "set EIDETIC_MATTE_FIXTURES to the dir holding selfie-sky.mp4 and club-busy.mp4",
+            );
+        };
+        let clip = dir.join(name);
+        if !clip.is_file() {
+            return skip_matte(&format!("no fixture {}", clip.display()));
+        }
+        let Some(ffmpeg) = eidetic_ingest::video::ffmpeg() else {
+            return skip_matte("ffmpeg not installed");
+        };
+        Some((models, clip, ffmpeg))
+    }
+
+    /// A 3 s portrait cover slot of `clip` from its start.
+    fn fixture_slot(clip: &Path) -> Vec<Slot> {
+        vec![Slot {
+            source: clip.to_path_buf(),
+            duration: 3.0,
+            focus_x: Some(0.5),
+            ..video_at(AssetId::new(), 0.0)
+        }]
+    }
+
+    fn sky_text() -> TextBehindParams {
+        serde_json::from_value(serde_json::json!({"text": "SKY", "kicker": "July 2026"})).unwrap()
+    }
+
+    /// Run this one test again in a child process with `accelerator`, for a
+    /// test that must not take the accelerator this process was given.
+    fn rerun_with(test: &str, accelerator: &str) {
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env("EIDETIC_ACCELERATOR", accelerator)
+            .output()
+            .unwrap();
+        eprintln!("{}", String::from_utf8_lossy(&out.stderr));
+        assert!(
+            out.status.success(),
+            "{test} under EIDETIC_ACCELERATOR={accelerator}:\n{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    /// The cached model passes its digest check, loads on the CPU and
+    /// mattes a frame at the frame's own size.
+    #[test]
+    fn the_person_matte_loads_with_its_digest_checked_on_cpu() {
+        let test = "reel::tests::the_person_matte_loads_with_its_digest_checked_on_cpu";
+        match std::env::var("EIDETIC_ACCELERATOR") {
+            Ok(a) if a != "cpu" => return rerun_with(test, "cpu"),
+            _ => {}
+        }
+        let Some(models) = matte_models() else { return };
+        let mut matte = PersonMatte::load(&models, eidetic_ml::Fetch::CachedOnly).unwrap();
+        let mask = matte.matte(&image::RgbImage::new(90, 160)).unwrap();
+        assert_eq!(mask.dimensions(), (90, 160));
+    }
+
+    /// Under `EIDETIC_ACCELERATOR=cuda` on a build and machine where CUDA
+    /// works, the model runs there and mattes like it does on the CPU.
+    #[test]
+    fn the_person_matte_runs_on_cuda_when_asked() {
+        if std::env::var("EIDETIC_ACCELERATOR").as_deref() != Ok("cuda") {
+            eprintln!("skipping: run with EIDETIC_ACCELERATOR=cuda to load the matte on CUDA");
+            return;
+        }
+        let Some(models) = matte_models() else { return };
+        match PersonMatte::load(&models, eidetic_ml::Fetch::CachedOnly) {
+            Ok(mut matte) => {
+                let mask = matte.matte(&image::RgbImage::new(90, 160)).unwrap();
+                assert_eq!(mask.dimensions(), (90, 160));
+            }
+            Err(e) if !cfg!(feature = "cuda") => {
+                eprintln!("skipping: this build has no CUDA ({e})");
+            }
+            Err(e) => panic!("EIDETIC_ACCELERATOR=cuda: {e}"),
+        }
+    }
+
+    /// A cached model with one byte changed is refused by its digest.
+    #[test]
+    fn a_tampered_cached_model_fails_its_digest_check() {
+        let Some(models) = matte_models() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        let copy = eidetic_ml::matte::model_path(dir.path());
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        let mut bytes = std::fs::read(eidetic_ml::matte::model_path(&models)).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xff;
+        std::fs::write(&copy, bytes).unwrap();
+        let err = match PersonMatte::load(dir.path(), eidetic_ml::Fetch::CachedOnly) {
+            Ok(_) => panic!("a tampered model loaded"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("fails its digest check"), "{err}");
+    }
+
+    /// On a selfie against the sky the matte covers the face the
+    /// workspace's face detector finds, and the band check accepts the shot
+    /// from the same frames the edit samples.
+    #[test]
+    fn a_selfie_against_the_sky_is_matted_over_its_face_and_accepted() {
+        let Some((models, clip, ffmpeg)) = matte_fixture("selfie-sky.mp4") else {
+            return;
+        };
+        let slots = fixture_slot(&clip);
+        let size = (1080, 1920);
+        let mut matte = PersonMatte::load(&models, eidetic_ml::Fetch::CachedOnly).unwrap();
+        let mut faces = eidetic_ml::face::FaceAnalyzer::load(&models).unwrap();
+        let frames = sample_frames(ffmpeg, &slots, 0, Fit::Cover, Look::Natural, size).unwrap();
+        let mut checked = 0;
+        for (at, frame) in &frames {
+            let (band, mask) = frame_band(&mut matte, frame).unwrap();
+            let found = faces
+                .analyze(&image::DynamicImage::ImageRgb8(frame.clone()))
+                .unwrap();
+            let Some(face) = found.iter().max_by(|a, b| {
+                let area = |f: &eidetic_ml::face::AnalyzedFace| {
+                    f.detection.bbox.width * f.detection.bbox.height
+                };
+                area(a).total_cmp(&area(b))
+            }) else {
+                eprintln!("{at:.2} s: no face found");
+                continue;
+            };
+            let b = &face.detection.bbox;
+            let (x0, y0) = (b.x.max(0.0) as u32, b.y.max(0.0) as u32);
+            let x1 = ((b.x + b.width) as u32).min(size.0);
+            let y1 = ((b.y + b.height) as u32).min(size.1);
+            let (mut person, mut all) = (0u32, 0u32);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    all += 1;
+                    person += u32::from(mask.get_pixel(x, y)[0] >= text_behind::PERSON);
+                }
+            }
+            let cover = f64::from(person) / f64::from(all.max(1));
+            eprintln!(
+                "{at:.2} s: face box {x0},{y0}-{x1},{y1}, matte covers {:.1}%, head top (grid) {:?}",
+                100.0 * cover,
+                band.head_top
+            );
+            assert!(
+                cover >= 0.9,
+                "{at:.2} s: the matte covers {cover:.3} of the face box"
+            );
+            checked += 1;
+        }
+        assert!(checked > 0, "no face found in any sampled frame");
+        let placed = check_text_behind(
+            ffmpeg,
+            &slots,
+            0,
+            Fit::Cover,
+            Look::Natural,
+            size,
+            &sky_text(),
+            &mut matte,
+        )
+        .unwrap();
+        eprintln!(
+            "placed: size {:.0} px, baseline y {:.0}, head top y {:.0}, box {:?}",
+            placed.size, placed.baseline, placed.head_top, placed.bbox
+        );
+    }
+
+    /// A busy club shot is refused before its band is judged: under its
+    /// magenta stage light the matte finds almost no one (0.06% of the
+    /// frame, as rembg's own u2net pipeline gives on the same frame), so
+    /// there is no head to put the text behind. Refused all the same,
+    /// rather than placed over a crowd.
+    #[test]
+    fn a_busy_club_shot_is_refused_as_holding_no_person() {
+        let Some((models, clip, ffmpeg)) = matte_fixture("club-busy.mp4") else {
+            return;
+        };
+        let slots = fixture_slot(&clip);
+        let mut matte = PersonMatte::load(&models, eidetic_ml::Fetch::CachedOnly).unwrap();
+        let err = check_text_behind(
+            ffmpeg,
+            &slots,
+            0,
+            Fit::Cover,
+            Look::Natural,
+            (1080, 1920),
+            &sky_text(),
+            &mut matte,
+        )
+        .unwrap_err()
+        .to_string();
+        eprintln!("club-busy: {err}");
+        assert!(err.contains("no person at"), "{err}");
+    }
+
+    /// The busy path with the real matte: the selfie with a 16 px
+    /// checkerboard over its sky, above the head (which starts near y 804),
+    /// keeps its matte and is refused as busy, the measure and the limit
+    /// named.
+    #[test]
+    fn a_selfie_under_a_busy_backdrop_is_refused_as_busy() {
+        let Some((models, selfie, ffmpeg)) = matte_fixture("selfie-sky.mp4") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let busy = dir.path().join("selfie-busy.mp4");
+        let out = Command::new(ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&selfie)
+            .args([
+                "-filter_complex",
+                "color=c=black:s=1080x790:r=30:d=2,format=yuv420p,\
+                 geq=lum='if(mod(floor(X/16)+floor(Y/16),2),235,16)':cb=128:cr=128[b];\
+                 [0:v][b]overlay=0:0,format=yuv420p",
+                "-t",
+                "2",
+                "-an",
+                "-c:v",
+                "libx264",
+                "-crf",
+                "12",
+            ])
+            .arg(&busy)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let slots = fixture_slot(&busy);
+        let mut matte = PersonMatte::load(&models, eidetic_ml::Fetch::CachedOnly).unwrap();
+        let err = check_text_behind(
+            ffmpeg,
+            &slots,
+            0,
+            Fit::Cover,
+            Look::Natural,
+            (1080, 1920),
+            &sky_text(),
+            &mut matte,
+        )
+        .unwrap_err()
+        .to_string();
+        eprintln!("selfie-busy: {err}");
+        assert!(err.contains("the band above the head is busy"), "{err}");
+        assert!(
+            err.contains(&format!("the limit is {:.1}", text_behind::BUSY_LIMIT)),
+            "{err}"
+        );
     }
 }

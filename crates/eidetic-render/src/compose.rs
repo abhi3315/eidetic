@@ -24,6 +24,12 @@
 //! in over the reel's last seconds, so the picture fades as ffmpeg's
 //! `fade=t=out` fades it and overlays such as a closing title do not.
 //!
+//! A text-behind-subject draws inside its slot's own panel: the panel holds
+//! the footage, then the effect's host (its text), then the segment's
+//! cutout of the person ([`Segment::foreground`], `assets/NNN-fg.webm`) on
+//! its own track with the footage's window. Joints act on the panel, so they
+//! move picture, text and cutout together.
+//!
 //! A timeline without effects and without a tail fade writes exactly what
 //! it did before effects existed.
 
@@ -68,6 +74,20 @@ pub struct Segment {
     /// Where the subject sits across the prepared frame (0..1 of its
     /// width), for effects that keep it inside a shape; None = unknown.
     pub focus: Option<f64>,
+    /// The cutout of the person over this segment, for a text-behind-subject
+    /// over it (and only then).
+    pub foreground: Option<Foreground>,
+}
+
+/// A segment's person cutout: the segment's own frames with the matte as
+/// alpha, drawn above the effect's text inside the segment's panel.
+#[derive(Debug, Clone)]
+pub struct Foreground {
+    /// A VP9 WebM with alpha, as long as the segment.
+    pub path: PathBuf,
+    /// The highest head top over the shot (y, frame pixels), which places
+    /// the text.
+    pub head_top: f64,
 }
 
 /// A joint between two segments.
@@ -204,6 +224,52 @@ fn validate(t: &Timeline) -> Result<()> {
             }
         }
     }
+    // A text-behind-subject needs its segment's cutout and room for its
+    // text; a cutout needs a text-behind-subject over it.
+    let behind = effects::text_behind::uses(&t.effects);
+    for (i, s) in t.segments.iter().enumerate() {
+        let n = i + 1;
+        let under = behind.iter().find(|(_, j, _)| *j == i);
+        match (&s.foreground, under) {
+            (None, None) => {}
+            (Some(_), None) => {
+                return invalid(format!(
+                    "segment {n} has a foreground clip, but no text-behind-subject is over it"
+                ));
+            }
+            (None, Some(&(k, ..))) => {
+                return invalid(format!(
+                    "segment {n} is under {} but has no foreground clip",
+                    t.effects[k].name(k + 1)
+                ));
+            }
+            (Some(fg), Some(&(k, _, p))) => {
+                if !(fg.head_top.is_finite() && (0.0..f64::from(t.height)).contains(&fg.head_top)) {
+                    return invalid(format!(
+                        "segment {n}'s head top {} is outside the frame's 0..{}",
+                        fg.head_top, t.height
+                    ));
+                }
+                if asset_ext(&fg.path) != Some("webm") {
+                    return invalid(format!(
+                        "segment {n}'s foreground clip ({}) is not a .webm",
+                        fg.path.display()
+                    ));
+                }
+                if effects::text_behind::layout(p, fg.head_top, (t.width, t.height)).is_none() {
+                    return Err(Error::InvalidEffect {
+                        reason: format!(
+                            "{}: the head top at y {:.0} leaves less than the {:.0} px the text \
+                             needs below the safe zone's top",
+                            t.effects[k].name(k + 1),
+                            fg.head_top,
+                            effects::text_behind::need(p, (t.width, t.height))
+                        ),
+                    });
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -288,14 +354,20 @@ pub fn write(t: &Timeline, dir: &Path) -> Result<Vec<String>> {
             )?;
         }
     }
+    let link = |from: &Path, name: &str| -> Result<()> {
+        let dest = assets.join(name);
+        std::fs::hard_link(from, &dest)
+            .or_else(|_| std::fs::copy(from, &dest).map(drop))
+            .map_err(io_at(from))
+    };
     let mut names = Vec::with_capacity(t.segments.len());
     for (i, s) in t.segments.iter().enumerate() {
         let ext = asset_ext(&s.path).expect("validated above");
         let name = format!("{i:03}.{ext}");
-        let dest = assets.join(&name);
-        std::fs::hard_link(&s.path, &dest)
-            .or_else(|_| std::fs::copy(&s.path, &dest).map(drop))
-            .map_err(io_at(&s.path))?;
+        link(&s.path, &name)?;
+        if let Some(fg) = &s.foreground {
+            link(&fg.path, &foreground_name(i))?;
+        }
         names.push(name);
     }
     let html = dir.join("index.html");
@@ -335,19 +407,27 @@ pub fn render(
 /// Where a composition with effects keeps the bundled font.
 const FONT_PATH: &str = "fonts/InterVariable.woff2";
 
+/// The asset name of segment `i`'s foreground clip.
+fn foreground_name(i: usize) -> String {
+    format!("{i:03}-fg.webm")
+}
+
 /// What a composition with effects adds to the page: the `@font-face`
 /// rule, the effects layer (outside `#stage`, so the dip's filter never
 /// reaches it) holding one host per use, the scripts to load before the
 /// inline one, and the inline script's `FX` (the uses) and `FXS` (the
 /// mounted effects). Without effects everything is empty but `FXS`.
 /// `groups` holds, per covering use, what its group draws above its panels
-/// (a shape-split's strokes); `notes` what the effects could not do.
+/// (a shape-split's strokes); `inside`, per segment under a
+/// text-behind-subject, its host, drawn inside the segment's panel between
+/// the footage and the cutout; `notes` what the effects could not do.
 struct EffectParts {
     style: String,
     layer: String,
     scripts: String,
     uses: String,
     groups: Vec<(usize, String)>,
+    inside: Vec<(usize, String)>,
     notes: Vec<String>,
 }
 
@@ -359,12 +439,14 @@ fn effect_parts(t: &Timeline) -> EffectParts {
             scripts: String::new(),
             uses: "const FXS=[];".into(),
             groups: Vec::new(),
+            inside: Vec::new(),
             notes: Vec::new(),
         };
     }
     let starts = t.starts();
     let safe = effects::safe_zone(t.width, t.height);
     let mut groups = Vec::new();
+    let mut inside = Vec::new();
     let mut notes = Vec::new();
     let uses: Vec<serde_json::Value> = t
         .effects
@@ -390,12 +472,28 @@ fn effect_parts(t: &Timeline) -> EffectParts {
                 }
                 groups.push((k, markup));
             }
+            if let effects::Effect::TextBehindSubject(p) = &u.effect {
+                let i = u.first - 1;
+                let (extra, markup) = text_behind_parts(t, k, p, &t.segments[i]);
+                for (key, value) in extra {
+                    v[key] = value;
+                }
+                inside.push((i, markup));
+            }
             v
         })
         .collect();
+    // A text-behind-subject's host is inside its slot's panel instead.
     let hosts: String = (0..t.effects.len())
+        .filter(|&k| t.effects[k].effect.kind() != EffectKind::TextBehindSubject)
         .map(|k| format!(r#"<div id="fx{k}" class="fx"></div>"#))
         .collect();
+    let behind_style = if inside.is_empty() {
+        ""
+    } else {
+        r#"
+.tbs text{font-family:"Eidetic Inter";font-synthesis:none;font-kerning:none;font-feature-settings:"kern" 0}.tbs .t{font-weight:900;font-variation-settings:"wght" 900,"opsz" 32}.tbs .k{font-weight:400;font-variation-settings:"wght" 400,"opsz" 14}"#
+    };
     let scripts: String = kinds(t)
         .iter()
         .map(|k| format!("<script src=\"effects/{}.js\"></script>\n", k.id()))
@@ -403,7 +501,7 @@ fn effect_parts(t: &Timeline) -> EffectParts {
     EffectParts {
         style: format!(
             r#"
-@font-face{{font-family:"Eidetic Inter";src:url("{FONT_PATH}") format("woff2");font-weight:100 900;font-style:normal;font-display:block}}"#
+@font-face{{font-family:"Eidetic Inter";src:url("{FONT_PATH}") format("woff2");font-weight:100 900;font-style:normal;font-display:block}}{behind_style}"#
         ),
         layer: format!(
             "<div id=\"effects\" style=\"position:absolute;inset:0;z-index:{};pointer-events:none\">{hosts}</div>\n",
@@ -415,8 +513,89 @@ fn effect_parts(t: &Timeline) -> EffectParts {
             script_safe(&serde_json::Value::Array(uses).to_string())
         ),
         groups,
+        inside,
         notes,
     }
+}
+
+/// What a text-behind-subject use `k` over `segment` adds to its `FX`
+/// entry (the letter and kicker ids and characters, the scrim, the rise,
+/// the motion and the placement) and its host's markup: a scrim and one
+/// empty SVG `<text>` per letter at the place [`effects::text_behind::layout`]
+/// gives it. The letters' characters reach the page only through the entry.
+fn text_behind_parts(
+    t: &Timeline,
+    k: usize,
+    p: &effects::TextBehindParams,
+    segment: &Segment,
+) -> (Vec<(&'static str, serde_json::Value)>, String) {
+    use effects::text_behind;
+    let (w, h) = (t.width, t.height);
+    let head_top = segment
+        .foreground
+        .as_ref()
+        .expect("validated: a text-behind segment has a foreground")
+        .head_top;
+    let pl = text_behind::layout(p, head_top, (w, h)).expect("validated: the text has room");
+    let m = text_behind::motion(segment.visible, pl.letters.len(), pl.kicker.is_some());
+    let s = (f64::from(w) / 1080.0).min(f64::from(h) / 1920.0);
+    let colour = &p.colour;
+    let mut svg = String::new();
+    let mut ids = Vec::new();
+    for (n, (_, x)) in pl.letters.iter().enumerate() {
+        let id = format!("fx{k}l{n}");
+        write!(
+            svg,
+            r#"<text id="{id}" class="t" x="{x:.2}" y="{y:.2}" font-size="{size:.2}" fill="{colour}" opacity="0"></text>"#,
+            y = pl.baseline,
+            size = pl.size,
+        )
+        .expect("writing to a String");
+        ids.push(id);
+    }
+    let mut kids = Vec::new();
+    if let Some(line) = &pl.kicker {
+        for (n, (_, x)) in line.letters.iter().enumerate() {
+            let id = format!("fx{k}k{n}");
+            write!(
+                svg,
+                r#"<text id="{id}" class="k" x="{x:.2}" y="{y:.2}" font-size="{size:.2}" fill="{colour}" opacity="0"></text>"#,
+                y = line.baseline,
+                size = line.size,
+            )
+            .expect("writing to a String");
+            kids.push(id);
+        }
+    }
+    // A light scrim from the frame's top to the baseline, for contrast on
+    // bright sky; the cutout above it keeps the person undarkened.
+    let markup = format!(
+        r#"<div id="fx{k}" class="fx tbs" style="position:absolute;inset:0;visibility:hidden"><div id="fx{k}s" style="position:absolute;left:0;top:0;width:{w}px;height:{scrim:.0}px;opacity:0;background:linear-gradient(180deg,rgba(0,0,0,0.28) 0%,rgba(0,0,0,0) 100%)"></div><svg viewBox="0 0 {w} {h}" width="{w}" height="{h}" style="position:absolute;left:0;top:0;overflow:visible">{svg}</svg></div>"#,
+        scrim = pl.baseline.ceil(),
+    );
+    let chars =
+        |line: &[(char, f64)]| -> Vec<String> { line.iter().map(|(c, _)| c.to_string()).collect() };
+    let extra = vec![
+        ("letters", serde_json::json!(ids)),
+        ("chars", serde_json::json!(chars(&pl.letters))),
+        ("kletters", serde_json::json!(kids)),
+        (
+            "kchars",
+            serde_json::json!(
+                pl.kicker
+                    .as_ref()
+                    .map(|l| chars(&l.letters))
+                    .unwrap_or_default()
+            ),
+        ),
+        ("scrim", serde_json::json!(format!("fx{k}s"))),
+        ("rise", serde_json::json!(260.0 * s)),
+        ("motion", serde_json::json!(m)),
+        ("size", serde_json::json!(pl.size)),
+        ("baseline", serde_json::json!(pl.baseline)),
+        ("box", serde_json::json!(pl.bbox)),
+    ];
+    (extra, markup)
 }
 
 /// What a shape-split use `k` adds to its `FX` entry (the base panel, its
@@ -598,9 +777,22 @@ fn index_html(t: &Timeline, names: &[String]) -> (String, Vec<String>) {
             Some(_) => 2 + i % 20,
             None => i % 2,
         };
+        // Under a text-behind-subject the panel stacks, in paint order, the
+        // footage, the text and the cutout of the person, which plays on its
+        // own track exactly as long as the footage.
+        let behind = match fx.inside.iter().find(|(j, _)| *j == i) {
+            Some((_, host)) => format!(
+                r#"{host}<video id="f{i}" class="clip" src="assets/{fg}" muted playsinline data-start="{start}" data-duration="{len}" data-track-index="{track}"></video>"#,
+                fg = foreground_name(i),
+                start = secs(start),
+                len = secs(len),
+                track = 22 + i % 2,
+            ),
+            None => String::new(),
+        };
         writeln!(
             panels,
-            r#"  <div id="p{i}" class="panel" style="z-index:{z};opacity:0"><video id="v{i}" class="clip" src="assets/{name}" muted playsinline data-start="{start}" data-duration="{len}" data-track-index="{track}"></video></div>"#,
+            r#"  <div id="p{i}" class="panel" style="z-index:{z};opacity:0"><video id="v{i}" class="clip" src="assets/{name}" muted playsinline data-start="{start}" data-duration="{len}" data-track-index="{track}"></video>{behind}</div>"#,
             z = i + 1,
             start = secs(start),
             len = secs(len),
@@ -798,6 +990,7 @@ mod tests {
             extra,
             joint,
             focus: None,
+            foreground: None,
         }
     }
 
@@ -1808,6 +2001,296 @@ console.log(JSON.stringify(out));
             .find(r#"<div id="g0" class="group" style="position:absolute;inset:0;z-index:2">"#)
             .expect("the group");
         assert!(group < tail);
+    }
+
+    /// `n` 1080x1920 segments in `dir` joined by cuts, segment `slot`
+    /// (1-based) 2 s long under a text-behind-subject with `params`, its
+    /// cutout's head top at y 900; the others 1 s.
+    fn behind(dir: &Path, n: usize, slot: usize, params: serde_json::Value) -> Timeline {
+        let p = dir.join("seg.mov");
+        std::fs::write(&p, b"x").unwrap();
+        let fg = dir.join(format!("seg_{:03}-fg.webm", slot - 1));
+        std::fs::write(&fg, b"cutout").unwrap();
+        let mut segments: Vec<Segment> =
+            (0..n).map(|_| segment(&p, 1.0, 0.0, Joint::Cut)).collect();
+        segments[slot - 1].visible = 2.0;
+        segments[slot - 1].foreground = Some(Foreground {
+            path: fg,
+            head_top: 900.0,
+        });
+        Timeline {
+            width: 1080,
+            height: 1920,
+            fps: 30,
+            segments,
+            effects: vec![EffectUse {
+                effect: crate::effects::Effect::new(EffectKind::TextBehindSubject, params).unwrap(),
+                first: slot,
+                last: slot,
+                seed: 0,
+            }],
+            fade_out: 0.0,
+        }
+    }
+
+    /// The markup of the panel `p<i>`, up to its closing tag.
+    fn panel_markup(html: &str, i: usize) -> &str {
+        let at = html
+            .find(&format!("<div id=\"p{i}\" class=\"panel\""))
+            .unwrap_or_else(|| panic!("no p{i}"));
+        &html[at..at + html[at..].find("</div>\n").unwrap()]
+    }
+
+    /// Check that the text and the cutout of segment `slot` (1-based) sit
+    /// inside its panel, in paint order after its footage, the cutout on a
+    /// track of its own for exactly the footage's window; returns the page.
+    fn check_nesting(comp: &Path, slot: usize) -> String {
+        let html = read(&comp.join("index.html"));
+        let i = slot - 1;
+        let p = panel_markup(&html, i);
+        let (v, host, f) = (
+            p.find(&format!("<video id=\"v{i}\"")).expect("footage"),
+            p.find("<div id=\"fx0\" class=\"fx tbs\"")
+                .expect("text host in the panel"),
+            p.find(&format!("<video id=\"f{i}\"")).expect("cutout"),
+        );
+        assert!(v < host && host < f, "{p}");
+        let tags = videos(&html);
+        let tag = |id: &str| {
+            *tags
+                .iter()
+                .find(|t| t.contains(&format!("id=\"{id}\"")))
+                .unwrap_or_else(|| panic!("no {id}"))
+        };
+        let (footage, cutout) = (tag(&format!("v{i}")), tag(&format!("f{i}")));
+        for a in ["data-start", "data-duration"] {
+            assert_eq!(attr(footage, a), attr(cutout, a), "{a}");
+        }
+        assert_eq!(attr(cutout, "src"), format!("assets/{i:03}-fg.webm"));
+        assert!(cutout.contains(" muted playsinline "), "{cutout}");
+        let track = attr(cutout, "data-track-index");
+        assert_eq!(
+            tags.iter()
+                .filter(|t| attr(t, "data-track-index") == track)
+                .count(),
+            1,
+            "{tags:?}"
+        );
+        // Not in the effects layer.
+        let layer = &html[html.find("<div id=\"effects\"").unwrap()..];
+        let layer = &layer[..layer.find("</div>\n").unwrap()];
+        assert!(!layer.contains("fx0"), "{layer}");
+        // The text host's own CSS draws nothing that changes between renders.
+        let host = &p[host..f];
+        for banned in ["filter", "blur", "text-shadow", "http://", "https://"] {
+            assert!(!host.contains(banned), "the host uses {banned}: {host}");
+        }
+        // No text reaches the markup: letters are empty until the module runs.
+        assert!(host.contains("opacity=\"0\"></text>"), "{host}");
+        html
+    }
+
+    #[test]
+    fn text_behind_stacks_panel_text_and_cutout_inside_its_slot() {
+        let src = tempfile::tempdir().unwrap();
+        let comp = tempfile::tempdir().unwrap();
+        let t = behind(
+            src.path(),
+            3,
+            2,
+            serde_json::json!({"text": "Sa Pa", "kicker": "Lào Cai"}),
+        );
+        write(&t, comp.path()).unwrap();
+        let html = check_nesting(comp.path(), 2);
+        assert_eq!(
+            read(&comp.path().join("assets/001-fg.webm")),
+            "cutout",
+            "the cutout is linked beside the segments"
+        );
+        assert!(
+            html.contains("<script src=\"runtime.js\"></script>\n<script src=\"effects/text-behind-subject.js\"></script>\n"),
+            "{html}"
+        );
+        let runtime = read(&comp.path().join("runtime.js"));
+        let module = read(&comp.path().join("effects/text-behind-subject.js"));
+        assert_eq!(module, EffectKind::TextBehindSubject.module());
+        for (name, text) in [
+            ("index.html", &html),
+            ("runtime.js", &runtime),
+            ("module", &module),
+        ] {
+            assert!(
+                !text.contains("http://") && !text.contains("https://"),
+                "{name} names a URL"
+            );
+        }
+        for banned in [
+            "filter",
+            "blur",
+            "text-shadow",
+            "textShadow",
+            "createElementNS",
+        ] {
+            assert!(!module.contains(banned), "the module uses {banned}");
+        }
+        let fx = fx(&html);
+        let u = &fx[0];
+        assert_eq!(u["id"], "text-behind-subject");
+        assert_eq!(
+            (u["start"].clone(), u["end"].clone()),
+            (1.0.into(), 3.0.into())
+        );
+        assert_eq!(u["chars"], serde_json::json!(["S", "A", " ", "P", "A"]));
+        assert_eq!(u["letters"].as_array().unwrap().len(), 5);
+        assert_eq!(u["kchars"].as_array().unwrap().len(), 7);
+        assert_eq!(u["rise"], 260.0);
+        let b: [f64; 4] = serde_json::from_value(u["box"].clone()).unwrap();
+        assert!(b[0] >= 120.0 && b[2] <= 888.0, "{b:?}");
+        // The head (y 900) covers the lower quarter of the letters.
+        let (size, baseline) = (u["size"].as_f64().unwrap(), u["baseline"].as_f64().unwrap());
+        let cap = crate::inter_metrics::cap_height() * size;
+        assert!(((baseline - 900.0) / cap - 0.25).abs() < 0.01, "{u}");
+        assert!((b[3] - b[1] - cap).abs() < 1e-9, "{b:?}");
+        // Each letter's x is the one the layout gave, in the markup.
+        let pl = crate::effects::text_behind::layout(
+            &crate::effects::TextBehindParams {
+                text: "Sa Pa".into(),
+                kicker: Some("Lào Cai".into()),
+                colour: "#ffffff".into(),
+            },
+            900.0,
+            (1080, 1920),
+        )
+        .unwrap();
+        assert!(
+            html.contains(&format!(
+                r#"<text id="fx0l3" class="t" x="{:.2}" y="{:.2}""#,
+                pl.letters[3].1, pl.baseline
+            )),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                ".tbs .t{font-weight:900;font-variation-settings:\"wght\" 900,\"opsz\" 32}"
+            ),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn text_behind_without_its_cutout_or_a_stray_cutout_is_refused_before_writing() {
+        let src = tempfile::tempdir().unwrap();
+        let good = behind(src.path(), 3, 2, serde_json::json!({"text": "SKY"}));
+        let with = |f: &dyn Fn(&mut Timeline)| {
+            let mut t = good.clone();
+            f(&mut t);
+            t
+        };
+        let stray = Foreground {
+            path: src.path().join("seg_001-fg.webm"),
+            head_top: 900.0,
+        };
+        for (n, (t, want)) in [
+            (
+                with(&|t| t.segments[1].foreground = None),
+                "segment 2 is under effect 1 (text-behind-subject over slots 2-2) but has no foreground clip",
+            ),
+            (
+                with(&|t| t.segments[0].foreground = Some(stray.clone())),
+                "segment 1 has a foreground clip, but no text-behind-subject is over it",
+            ),
+            (
+                with(&|t| t.segments[1].foreground.as_mut().unwrap().head_top = f64::NAN),
+                "segment 2's head top NaN",
+            ),
+            (
+                with(&|t| t.segments[1].foreground.as_mut().unwrap().path = src.path().join("fg.mov")),
+                "is not a .webm",
+            ),
+            (
+                with(&|t| t.segments[1].foreground.as_mut().unwrap().head_top = 300.0),
+                "the head top at y 300 leaves less than",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let comp = src.path().join(format!("comp-{n}"));
+            let err = write(&t, &comp).unwrap_err();
+            assert!(err.to_string().contains(want), "{n}: {err}");
+            assert!(!comp.exists(), "{n}: wrote {comp:?}");
+        }
+    }
+
+    /// Per time: the text host's visibility and background, the scrim's
+    /// opacity, each letter's [translate y, opacity] and the kicker's first
+    /// letter's.
+    const BEHIND: &str = "(()=>{const h=hosts.fx0, n=FX[0].letters.length;\
+        const st=e=>[Number((e.attrs.transform??'translate(0 NaN)').split(' ')[1].slice(0,-1)),Number(e.attrs.opacity)];\
+        return {vis:h.style.visibility,bg:h.style.background??null,scrim:Number(hosts.fx0s.style.opacity),\
+        text:FX[0].letters.map(id=>hosts[id].textContent).join(''),\
+        l:FX[0].letters.map(id=>st(hosts[id])),k:FX[0].kletters.length?st(hosts[FX[0].kletters[0]]):null};})()";
+
+    #[test]
+    fn text_behind_on_a_later_slot_nests_the_same_and_plays_its_motion() {
+        let src = tempfile::tempdir().unwrap();
+        let comp = tempfile::tempdir().unwrap();
+        // Slot 4 of 5: reel 3 to 5 s, a crossfade into it.
+        let mut t = behind(
+            src.path(),
+            5,
+            4,
+            serde_json::json!({"text": "SKY", "kicker": "Ha Giang"}),
+        );
+        t.segments[2].extra = 0.5;
+        t.segments[3].joint = Joint::Crossfade;
+        write(&t, comp.path()).unwrap();
+        let html = check_nesting(comp.path(), 4);
+        // The host is a descendant of p3, so the crossfade into slot 4 fades
+        // the text with the picture.
+        assert!(panel_markup(&html, 3).contains("id=\"fx0\""), "{html}");
+        let m = crate::effects::text_behind::motion(2.0, 3, true);
+        let landed = 3.0 + m.text_landed(3).max(m.kicker_landed()) + 0.01;
+        let times = [
+            2.9,
+            3.0,
+            3.0 + m.start + 0.1,
+            landed,
+            3.0 + m.exit_at + 0.1,
+            4.999,
+            5.0,
+        ];
+        let Some(out) = run_page(comp.path(), 5, &times, BEHIND) else {
+            return;
+        };
+        let at = |i: usize| &out[i];
+        let l = |i: usize, n: usize, k: usize| at(i)["l"][n][k].as_f64().unwrap();
+        // Hidden before the slot, and from its visible end on.
+        for i in [0, 6] {
+            assert_eq!(at(i)["vis"], "hidden", "{i}: {out}");
+        }
+        assert_eq!(at(1)["vis"], "visible", "{out}");
+        assert_eq!(at(1)["bg"], "transparent", "the font guard fired: {out}");
+        assert_eq!(at(1)["text"], "SKY");
+        // At the slot's start: every letter 260 px down and transparent.
+        for n in 0..3 {
+            assert_eq!((l(1, n, 0), l(1, n, 1)), (260.0, 0.0), "{out}");
+        }
+        assert_eq!(at(1)["scrim"], 0.0);
+        // Rising left to right.
+        assert!(l(2, 0, 0) < l(2, 1, 0) && l(2, 1, 0) < 260.0, "{out}");
+        assert!(l(2, 0, 1) > 0.0 && l(2, 2, 1) < l(2, 0, 1), "{out}");
+        // The kicker lags the letters.
+        assert!(at(2)["k"][1].as_f64().unwrap() < l(2, 0, 1), "{out}");
+        // Landed: in place and opaque, the kicker too.
+        for n in 0..3 {
+            assert!(l(3, n, 0).abs() < 0.5 && l(3, n, 1) > 0.99, "{out}");
+        }
+        assert!(at(3)["k"][1].as_f64().unwrap() > 0.99, "{out}");
+        assert!(at(3)["scrim"].as_f64().unwrap() > 0.99, "{out}");
+        // Leaving: sinking and fading; gone by the visible end.
+        assert!(l(4, 0, 0) > 0.0 && l(4, 0, 1) < 1.0, "{out}");
+        assert!(l(5, 0, 1) < 0.02, "{out}");
     }
 
     /// Per time: the title host's visibility and background, the scrim's

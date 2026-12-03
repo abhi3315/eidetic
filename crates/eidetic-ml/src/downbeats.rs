@@ -11,15 +11,14 @@
 //!
 //! Two ONNX files are needed: the mel-spectrogram front end and the small
 //! beat model. Both are pinned to one immutable upstream commit and to
-//! their SHA-256; a cached file is re-hashed on every load, and a download
-//! is streamed to a temp file beside the destination, checked for length and
-//! digest, synced, then renamed into place — an interrupted or tampered
-//! fetch never leaves a file that a later load would accept.
+//! their SHA-256, and fetched and verified through [`crate::pinned`].
 
+use crate::pinned::{self, Artifact};
 use crate::{Error, Result};
 use std::collections::HashMap;
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+
+pub use crate::pinned::Fetch;
 
 /// Human-readable identity of the beat model, recorded in grid provenance.
 pub const MODEL_NAME: &str = "beat_this_small";
@@ -28,20 +27,16 @@ pub const REVISION: &str = "089b509247e6fdcec666511c0dcf0d5f39c21e73";
 /// Sample rate the mel model expects. Feed PCM at exactly this rate.
 pub const SAMPLE_RATE: u32 = 22_050;
 
-struct Artifact {
-    name: &'static str,
-    sha256: &'static str,
-    bytes: u64,
-}
-
 const MEL: Artifact = Artifact {
     name: "mel_spectrogram.onnx",
+    url: "https://raw.githubusercontent.com/danigb/beat-this-rs/089b509247e6fdcec666511c0dcf0d5f39c21e73/models/mel_spectrogram.onnx",
     sha256: "fdd59e65c515331308e4c8841edf99972deca646bdf6197744c2a5b7755e3de9",
     bytes: 270_742,
 };
 
 const BEAT: Artifact = Artifact {
     name: "beat_this_small.onnx",
+    url: "https://raw.githubusercontent.com/danigb/beat-this-rs/089b509247e6fdcec666511c0dcf0d5f39c21e73/models/beat_this_small.onnx",
     sha256: "a5f8d39d989f31859454ba27afe61c5317ca95e4d9373e6853e5361b8937172f",
     bytes: 10_555_592,
 };
@@ -49,27 +44,14 @@ const BEAT: Artifact = Artifact {
 /// SHA-256 of the beat model every accepted load has verified.
 pub const BEAT_MODEL_SHA256: &str = BEAT.sha256;
 
-fn url(a: &Artifact) -> String {
-    format!(
-        "https://raw.githubusercontent.com/danigb/beat-this-rs/{REVISION}/models/{}",
-        a.name
-    )
-}
-
 /// Where the model files live under the models cache. Keyed by revision so
 /// a future pin never reads files verified against an older one.
 pub fn cache_dir(models_dir: &Path) -> PathBuf {
     models_dir.join("beat-this").join(REVISION)
 }
 
-/// Whether [`BeatThisTracker::load`] may go to the network.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Fetch {
-    /// Use verified cached files or fail. Never downloads.
-    CachedOnly,
-    /// Download missing or corrupt files from the pinned URLs.
-    Download,
-}
+/// How to fetch the beat models when they are missing or corrupt.
+const REFETCH: &str = "set EIDETIC_BEAT_TRACKER=beat-this";
 
 /// Model output, in seconds. Downbeats are a subset of beat times (the
 /// upstream decoder snaps them to the nearest beat).
@@ -88,8 +70,8 @@ impl BeatThisTracker {
     /// build their ort sessions.
     pub fn load(models_dir: &Path, fetch: Fetch) -> Result<Self> {
         let dir = cache_dir(models_dir);
-        let mel = ensure_artifact(&dir, &MEL, fetch)?;
-        let beat = ensure_artifact(&dir, &BEAT, fetch)?;
+        let mel = pinned::ensure(&dir, &MEL, fetch, "Beat This model", REFETCH)?;
+        let beat = pinned::ensure(&dir, &BEAT, fetch, "Beat This model", REFETCH)?;
         let mel = OrtModel(crate::siglip::session_for_current_accelerator(
             &mel, models_dir,
         )?);
@@ -123,110 +105,6 @@ impl BeatThisTracker {
             downbeats: analysis.downbeats.iter().map(|&t| t as f64).collect(),
         })
     }
-}
-
-/// Return the path of a digest-verified copy of `a` in `dir`.
-fn ensure_artifact(dir: &Path, a: &Artifact, fetch: Fetch) -> Result<PathBuf> {
-    let path = dir.join(a.name);
-    match std::fs::File::open(&path) {
-        Ok(file) => {
-            let digest = sha256_hex(file)?;
-            if digest == a.sha256 {
-                return Ok(path);
-            }
-            if fetch == Fetch::CachedOnly {
-                return Err(Error::ModelLoad(format!(
-                    "cached {} fails its digest check (sha256 {digest}, expected {}); \
-                     delete it, or set EIDETIC_BEAT_TRACKER=beat-this to re-fetch",
-                    path.display(),
-                    a.sha256
-                )));
-            }
-            tracing::warn!(path = %path.display(), "cached Beat This model is corrupt; re-fetching");
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if fetch == Fetch::CachedOnly {
-                return Err(Error::ModelLoad(format!(
-                    "Beat This model {} is not cached; set EIDETIC_BEAT_TRACKER=beat-this \
-                     once to download it (~11 MB)",
-                    path.display()
-                )));
-            }
-        }
-        Err(e) => return Err(e.into()),
-    }
-
-    std::fs::create_dir_all(dir)?;
-    let source = url(a);
-    tracing::info!(url = %source, "downloading Beat This model");
-    eprintln!("Downloading {} ({} bytes) from {source}", a.name, a.bytes);
-    let resp = ureq::get(&source)
-        .call()
-        .map_err(|e| Error::ModelDownload(format!("{source}: {e}")))?;
-    publish(resp.into_reader(), dir, a)?;
-    Ok(path)
-}
-
-/// Stream `reader` into `dir/<a.name>`, publishing it only if it is exactly
-/// the pinned length and digest. The temp file removes itself on any early
-/// return, so failures leave nothing behind.
-fn publish(reader: impl Read, dir: &Path, a: &Artifact) -> Result<()> {
-    use sha2::Digest;
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".beat-this-")
-        .suffix(".partial")
-        .tempfile_in(dir)?;
-    let mut hasher = sha2::Sha256::new();
-    // One byte of slack so an oversized body is detected, not truncated
-    // into a false match.
-    let mut body = reader.take(a.bytes + 1);
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut total = 0u64;
-    loop {
-        let n = body
-            .read(&mut buf)
-            .map_err(|e| Error::ModelDownload(format!("{}: {e}", a.name)))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        tmp.write_all(&buf[..n])?;
-        total += n as u64;
-    }
-    if total != a.bytes {
-        return Err(Error::ModelDownload(format!(
-            "{}: got {total} bytes, expected {}",
-            a.name, a.bytes
-        )));
-    }
-    let digest = hex(&hasher.finalize());
-    if digest != a.sha256 {
-        return Err(Error::ModelDownload(format!(
-            "{}: sha256 {digest} does not match the pinned {}",
-            a.name, a.sha256
-        )));
-    }
-    tmp.as_file().sync_all()?;
-    tmp.persist(dir.join(a.name)).map_err(|e| e.error)?;
-    Ok(())
-}
-
-fn sha256_hex(mut reader: impl Read) -> Result<String> {
-    use sha2::Digest;
-    let mut hasher = sha2::Sha256::new();
-    let mut buf = vec![0u8; 64 * 1024];
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(hex(&hasher.finalize()))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// `beat_this::Model` over a workspace-ort session. Adapted from the
@@ -275,38 +153,21 @@ impl beat_this::Model for OrtModel {
 mod tests {
     use super::*;
 
-    const TINY: Artifact = Artifact {
-        name: "tiny.onnx",
-        // sha256("hello")
-        sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
-        bytes: 5,
-    };
-
-    #[test]
-    fn publish_accepts_exact_bytes_and_rejects_everything_else() {
-        let dir = tempfile::tempdir().unwrap();
-        publish(&b"hello"[..], dir.path(), &TINY).expect("exact match publishes");
-        assert_eq!(
-            std::fs::read(dir.path().join("tiny.onnx")).unwrap(),
-            b"hello"
-        );
-
-        let bad = tempfile::tempdir().unwrap();
-        for body in [&b"hellO"[..], b"hell", b"hello!"] {
-            let err = publish(body, bad.path(), &TINY).unwrap_err().to_string();
-            assert!(err.contains("tiny.onnx"), "{err}");
-        }
-        // Nothing published, no partial files left behind.
-        assert_eq!(std::fs::read_dir(bad.path()).unwrap().count(), 0);
-    }
-
     #[test]
     fn cached_only_never_downloads_a_missing_model() {
         let dir = tempfile::tempdir().unwrap();
-        let err = ensure_artifact(dir.path(), &MEL, Fetch::CachedOnly)
-            .unwrap_err()
-            .to_string();
+        let err = pinned::ensure(
+            dir.path(),
+            &MEL,
+            Fetch::CachedOnly,
+            "Beat This model",
+            REFETCH,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("not cached"), "{err}");
+        assert!(err.contains("EIDETIC_BEAT_TRACKER=beat-this once"), "{err}");
+        assert!(err.contains("(this file is ~1 MB)"), "{err}");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
 
@@ -314,19 +175,33 @@ mod tests {
     fn cached_only_refuses_a_corrupt_model() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(MEL.name), b"not an onnx file").unwrap();
-        let err = ensure_artifact(dir.path(), &MEL, Fetch::CachedOnly)
-            .unwrap_err()
-            .to_string();
+        let err = pinned::ensure(
+            dir.path(),
+            &MEL,
+            Fetch::CachedOnly,
+            "Beat This model",
+            REFETCH,
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("digest check"), "{err}");
+        assert!(
+            err.contains("EIDETIC_BEAT_TRACKER=beat-this to re-fetch"),
+            "{err}"
+        );
     }
 
     #[test]
     fn urls_are_pinned_to_an_immutable_commit() {
         for a in [&MEL, &BEAT] {
-            let u = url(a);
-            assert!(u.starts_with("https://"), "{u}");
-            assert!(u.contains(REVISION), "{u}");
-            assert_eq!(a.sha256.len(), 64);
+            crate::pinned::tests::assert_pinned(a);
+            assert_eq!(
+                a.url,
+                format!(
+                    "https://raw.githubusercontent.com/danigb/beat-this-rs/{REVISION}/models/{}",
+                    a.name
+                )
+            );
         }
     }
 }

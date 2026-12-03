@@ -103,9 +103,10 @@ not invented.
 ## Titles and other effects
 
 Effects sit on their own track over a run of slots. `list_effects` names
-them (today: `title` and `shape-split`) with their kind, limits and a
-`params_schema`; read it before the first `add_effect`. An **overlay**
-(`title`) draws over its slots, which play and join as usual. A
+them (today: `title`, `shape-split` and `text-behind-subject`) with their
+kind, limits and a `params_schema`; read it before the first
+`add_effect`. An **overlay** (`title`, `text-behind-subject`) draws over
+its slots, which play and join as usual. A
 **covering** effect (`shape-split`) composes its slots itself.
 
 - **Add one** with
@@ -180,6 +181,38 @@ each new split. It is the drop treatment.
 - **It needs the effects engine** (`eidetic engine install`). Never remove
   it just to make the ffmpeg engine render: ask the human to install the
   engine instead.
+
+### Text behind the subject
+
+One word or a short place name in big heavy capitals, set behind the
+person: the letters rise into the band above the head and the head covers
+their lower part. It is the hero-shot treatment, for one person against
+open sky, water or a plain wall, the moment the reel says where it is.
+
+- **When.** One slot of 1.5–6 s holding one person, head and shoulders,
+  with room above the head and a calm background where the letters go.
+  Crowds, clubs, foliage and busy streets behind the head are refused as
+  busy; a face filling the frame is refused as too close to the top; a
+  shot where the head bobs a lot is refused as moving. Prefer a slot the
+  music lingers on, not a quick beat cut.
+- **Add it** with `{"op": "add_effect", "effect": "text-behind-subject",
+  "first": 5, "last": 5, "params": {"text": "Ladakh", "kicker": "July
+  2026"}}`. `text` is 1–16 characters (shown upper-cased), `kicker` an
+  optional small line above it (up to 30), `colour` a `#rrggbb` (white by
+  default). Short words land best: a long one is set smaller to fit.
+- **It needs cover framing.** Plan the reel with `frame: "cover"` (auto
+  covers only clips with face data, and pads everything on a landscape
+  reel); a pad- or blur-framed slot or a scenic photo is refused naming
+  the cause.
+- **The edit checks the shot.** `add_effect` and `set_effect_params`,
+  and a `swap`, `retime` or `rotate` of its slot, matte a few frames of
+  the slot (the first time, the person-matte model downloads, ~176 MB)
+  and refuse with what was measured and the limit; then swap the slot for
+  a cleaner shot of the same person, or pick another slot. The render
+  checks every frame, and a frame without room fails the render naming
+  the slot.
+- **It needs the effects engine** (`eidetic engine install`), like every
+  effect.
 
 ## Editing conventions
 

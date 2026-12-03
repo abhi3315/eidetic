@@ -9,5 +9,6 @@ pub mod effects;
 pub mod engine;
 mod error;
 mod inter_coverage;
+mod inter_metrics;
 
 pub use error::{Error, Result};
