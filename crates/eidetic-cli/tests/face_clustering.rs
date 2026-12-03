@@ -22,8 +22,11 @@ const OLD_EMBEDDER: &str = "sface-2021dec";
 fn hermetic(cmd: &mut Command, home: &Path) {
     let tmp = home.join("tmp");
     std::fs::create_dir_all(&tmp).expect("create the child's TMPDIR");
+    let scratch = home.join("eidetic-cache");
+    std::fs::create_dir_all(&scratch).expect("create the child's EIDETIC_CACHE_DIR");
     cmd.env("HOME", home)
         .env("TMPDIR", tmp)
+        .env("EIDETIC_CACHE_DIR", scratch)
         .env("XDG_CACHE_HOME", home.join("cache"))
         .env("EIDETIC_DATABASE_PATH", home.join("eidetic.db"))
         .env("EIDETIC_LIBRARY_DIR", home.join("library"))
@@ -39,6 +42,7 @@ fn config(home: &Path) -> eidetic_core::Config {
         paths: eidetic_core::Paths {
             library_dir: home.join("library"),
             models_cache: home.join("models"),
+            cache_dir: home.join("eidetic-cache"),
         },
     }
 }

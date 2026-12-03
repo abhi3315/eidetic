@@ -14,6 +14,7 @@ async fn fixture() -> (AssetsRepo, Paths, tempfile::TempDir) {
         paths: Paths {
             library_dir: tmp.path().join("library"),
             models_cache: tmp.path().join("models"),
+            cache_dir: tmp.path().join("cache"),
         },
     };
     let pool = eidetic_db::connect(&config).await.expect("connect");

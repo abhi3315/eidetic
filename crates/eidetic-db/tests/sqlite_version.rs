@@ -16,6 +16,7 @@ async fn linked_sqlite_has_the_wal_page_size_fix() {
         paths: eidetic_core::Paths {
             library_dir: dir.path().join("library"),
             models_cache: dir.path().join("models"),
+            cache_dir: dir.path().join("cache"),
         },
     };
     let pool = eidetic_db::connect(&config).await.expect("connect");

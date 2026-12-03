@@ -26,8 +26,11 @@ fn scratch() -> tempfile::TempDir {
 fn hermetic(cmd: &mut Command, home: &Path) {
     let tmp = home.join("tmp");
     std::fs::create_dir_all(&tmp).expect("create the child's TMPDIR");
+    let scratch = home.join("eidetic-cache");
+    std::fs::create_dir_all(&scratch).expect("create the child's EIDETIC_CACHE_DIR");
     cmd.env("HOME", home)
         .env("TMPDIR", tmp)
+        .env("EIDETIC_CACHE_DIR", scratch)
         .env("XDG_CACHE_HOME", home.join("cache"))
         .env("EIDETIC_DATABASE_PATH", home.join("eidetic.db"))
         .env("EIDETIC_LIBRARY_DIR", home.join("library"))
@@ -422,6 +425,7 @@ fn seed_mixed_library(home: &Path) {
         paths: eidetic_core::Paths {
             library_dir: home.join("library"),
             models_cache: home.join("models"),
+            cache_dir: home.join("eidetic-cache"),
         },
     };
     let asset = |byte: char, name: &str, mime: &str| eidetic_db::NewAsset {
@@ -634,10 +638,15 @@ fn previews_and_failed_renders_leave_the_full_render_alone() {
         )
     };
 
+    // Renders work under EIDETIC_CACHE_DIR/render and clear up after
+    // themselves, whether they succeed or fail.
+    let work = dir.join("eidetic-cache/render");
+
     let full = render(&mut mcp, false).unwrap();
     assert_eq!(full["output"], json!(output));
     assert_eq!(full["size"], json!("256x144"));
     assert_eq!(size_of(&output), (256, 144));
+    assert_eq!(listing(&work), Vec::<String>::new());
     let full_bytes = std::fs::read(&output).unwrap();
     let project_bytes = std::fs::read(&project).unwrap();
 
@@ -670,6 +679,7 @@ fn previews_and_failed_renders_leave_the_full_render_alone() {
     assert_eq!(std::fs::read(&preview).unwrap(), preview_bytes);
     assert_eq!(std::fs::read(&project).unwrap(), project_bytes);
     assert_eq!(render_litter(dir), Vec::<String>::new());
+    assert_eq!(listing(&work), Vec::<String>::new());
 }
 
 // ---------------------------------------------------------------------------

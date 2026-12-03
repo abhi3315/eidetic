@@ -18,6 +18,10 @@ pub struct Config {
 pub struct Paths {
     pub library_dir: PathBuf,
     pub models_cache: PathBuf,
+    /// Where renders keep their intermediates. Eidetic only creates and
+    /// removes `<cache_dir>/render/reel-*` work directories in it; by default
+    /// it is the base directory, which also holds the library and database.
+    pub cache_dir: PathBuf,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -36,24 +40,25 @@ impl Config {
     /// Load configuration from environment variables, falling back to a
     /// platform default directory for anything not set.
     ///
-    /// Each field resolves independently, so a run with all three variables
-    /// set never consults the platform default at all — which matters
-    /// because that lookup is the one part of startup that can fail, and on
-    /// Windows it fails for a plain `cmd.exe` where Unix `HOME` is absent.
+    /// Each field resolves independently, so a run with every variable set
+    /// never consults the platform default at all — which matters because
+    /// that lookup is the one part of startup that can fail, and on Windows
+    /// it fails for a plain `cmd.exe` where Unix `HOME` is absent. With the
+    /// three data paths set, an unresolvable default is not an error either:
+    /// the render scratch space falls back to the system temp directory.
     ///
     /// Recognized env vars:
     /// - `EIDETIC_DATABASE_PATH`
     /// - `EIDETIC_LIBRARY_DIR`
     /// - `EIDETIC_MODELS_CACHE`
+    /// - `EIDETIC_CACHE_DIR`
     pub fn from_env() -> Result<Self> {
+        let var = |name| std::env::var(name).ok().map(PathBuf::from);
         resolve(
-            std::env::var("EIDETIC_DATABASE_PATH")
-                .ok()
-                .map(PathBuf::from),
-            std::env::var("EIDETIC_LIBRARY_DIR").ok().map(PathBuf::from),
-            std::env::var("EIDETIC_MODELS_CACHE")
-                .ok()
-                .map(PathBuf::from),
+            var("EIDETIC_DATABASE_PATH"),
+            var("EIDETIC_LIBRARY_DIR"),
+            var("EIDETIC_MODELS_CACHE"),
+            var("EIDETIC_CACHE_DIR"),
             default_cache_dir,
         )
     }
@@ -61,19 +66,26 @@ impl Config {
 
 /// Combine explicit overrides with a lazily-resolved default directory.
 ///
-/// Split from [`Config::from_env`] so the "all three set means `cache` is
-/// never called" property is testable without mutating process-global
+/// Split from [`Config::from_env`] so the "all set means `cache` is never
+/// called" property is testable without mutating process-global
 /// environment variables from a parallel test.
 fn resolve(
     db: Option<PathBuf>,
     library: Option<PathBuf>,
     models: Option<PathBuf>,
+    cache_dir: Option<PathBuf>,
     cache: impl FnOnce() -> Result<PathBuf>,
 ) -> Result<Config> {
-    let base = if db.is_none() || library.is_none() || models.is_none() {
-        Some(cache()?)
+    let (base, cache_dir) = if db.is_none() || library.is_none() || models.is_none() {
+        let base = cache()?;
+        let dir = cache_dir.unwrap_or_else(|| base.clone());
+        (Some(base), dir)
     } else {
-        None
+        // Scratch space alone must not make startup fail where the data
+        // paths were all given; it then lives in the system temp dir.
+        let dir = cache_dir
+            .unwrap_or_else(|| cache().unwrap_or_else(|_| std::env::temp_dir().join("eidetic")));
+        (None, dir)
     };
     let fallback = |sub: &str| {
         base.as_ref()
@@ -85,6 +97,7 @@ fn resolve(
         paths: Paths {
             library_dir: library.unwrap_or_else(|| fallback("library")),
             models_cache: models.unwrap_or_else(|| fallback("models")),
+            cache_dir,
         },
         database_path: db.unwrap_or_else(|| fallback("eidetic.db")),
     })
@@ -142,6 +155,7 @@ mod tests {
             Some(PathBuf::from("/db/eidetic.db")),
             Some(PathBuf::from("/lib")),
             Some(PathBuf::from("/models")),
+            Some(PathBuf::from("/cache")),
             || panic!("default directory resolved despite full overrides"),
         )
         .expect("fully overridden config resolves");
@@ -149,23 +163,72 @@ mod tests {
         assert_eq!(config.database_path, PathBuf::from("/db/eidetic.db"));
         assert_eq!(config.paths.library_dir, PathBuf::from("/lib"));
         assert_eq!(config.paths.models_cache, PathBuf::from("/models"));
+        assert_eq!(config.paths.cache_dir, PathBuf::from("/cache"));
+    }
+
+    #[test]
+    fn an_unset_cache_dir_is_the_base_directory_itself() {
+        // The data paths are all given, but scratch space was not: the
+        // default is consulted for it, and nothing else.
+        let config = resolve(
+            Some(PathBuf::from("/db/eidetic.db")),
+            Some(PathBuf::from("/lib")),
+            Some(PathBuf::from("/models")),
+            None,
+            || Ok(PathBuf::from("/base")),
+        )
+        .expect("config resolves");
+
+        assert_eq!(config.paths.cache_dir, PathBuf::from("/base"));
+        assert_eq!(config.paths.library_dir, PathBuf::from("/lib"));
+    }
+
+    #[test]
+    fn scratch_space_never_makes_a_home_less_startup_fail() {
+        // With the three data paths given, a host without a home directory
+        // still starts: the render scratch space goes to system temp.
+        let config = resolve(
+            Some(PathBuf::from("/db/eidetic.db")),
+            Some(PathBuf::from("/lib")),
+            Some(PathBuf::from("/models")),
+            None,
+            || Err(Error::NoHome { vars: "HOME" }),
+        )
+        .expect("data paths alone are enough to start");
+
+        assert_eq!(config.paths.cache_dir, std::env::temp_dir().join("eidetic"));
     }
 
     #[test]
     fn a_partial_override_keeps_defaults_for_the_rest() {
-        let config = resolve(None, Some(PathBuf::from("/lib")), None, || {
+        let config = resolve(None, Some(PathBuf::from("/lib")), None, None, || {
             Ok(PathBuf::from("/base"))
         })
         .expect("partial config resolves");
 
         assert_eq!(config.paths.library_dir, PathBuf::from("/lib"));
         assert_eq!(config.paths.models_cache, PathBuf::from("/base/models"));
+        assert_eq!(config.paths.cache_dir, PathBuf::from("/base"));
+        assert_eq!(config.database_path, PathBuf::from("/base/eidetic.db"));
+    }
+
+    #[test]
+    fn an_explicit_cache_dir_is_used_verbatim() {
+        let config = resolve(None, None, None, Some(PathBuf::from("/scratch")), || {
+            Ok(PathBuf::from("/base"))
+        })
+        .expect("config resolves");
+
+        assert_eq!(config.paths.cache_dir, PathBuf::from("/scratch"));
+        assert_eq!(config.paths.library_dir, PathBuf::from("/base/library"));
         assert_eq!(config.database_path, PathBuf::from("/base/eidetic.db"));
     }
 
     #[test]
     fn an_unresolvable_home_is_an_error_not_a_panic() {
-        let err = resolve(None, None, None, || Err(Error::NoHome { vars: "HOME" }));
+        let err = resolve(None, None, None, None, || {
+            Err(Error::NoHome { vars: "HOME" })
+        });
         assert!(err.is_err(), "missing home surfaces as Err");
     }
 }
