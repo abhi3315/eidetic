@@ -15,13 +15,14 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// The newest project format this build reads; loaders refuse newer files.
-/// Version 2 adds `audio_start`, version 3 `effects`. A project is written
+/// Version 2 adds `audio_start`, version 3 `effects` (the title), version 4
+/// the shape-split effect. A project is written
 /// as the oldest version that holds what it uses (the newest
 /// [`format_for`] its effects, else 2 with a mid-track start, else 1), so
 /// older builds keep reading every project that means the same to them and
 /// refuse the ones they would mis-render. A new effect kind bumps it, so a build that does not know
 /// the kind says the project is newer rather than unreadable.
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 
 /// The oldest project format that holds an effect of `kind`. The match is
 /// exhaustive so a new kind has to name its format here (a new one, with
@@ -29,6 +30,7 @@ const VERSION: u32 = 3;
 fn format_for(kind: EffectKind) -> u32 {
     match kind {
         EffectKind::Title => 3,
+        EffectKind::ShapeSplit => 4,
     }
 }
 
@@ -299,13 +301,8 @@ impl ReelProject {
             total <= MAX_REEL_SECS,
             "the reel runs {total}s; at most {MAX_REEL_SECS}s"
         );
-        effects::check(&self.effects, &self.durations())?;
+        effects::check(&self.effects, &reel::effect_spans(&self.slots))?;
         Ok(())
-    }
-
-    /// Every slot's length, in cut-list order.
-    fn durations(&self) -> Vec<f64> {
-        self.slots.iter().map(|s| s.duration).collect()
     }
 
     fn parse(path: &Path, bytes: &[u8]) -> Result<Self> {
@@ -1598,13 +1595,14 @@ pub fn preview_path(output: &Path) -> PathBuf {
 
 /// Render a project's cut list to `target` (see
 /// [`ReelProject::render_target`]), tagged with the project's id, working
-/// in `cache_dir`, with `engine` (see [`reel::render`]).
+/// in `cache_dir`, with `engine` (see [`reel::render`], whose notes it
+/// returns).
 pub async fn render_project(
     proj: &ReelProject,
     target: &RenderTarget,
     cache_dir: &Path,
     engine: reel::Engine,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let (w, h) = (target.width, target.height);
     let fit = reel::Fit::parse(&proj.frame, proj.height > proj.width)?;
     if let Some(track) = &proj.audio {
@@ -2086,7 +2084,8 @@ pub enum EditOp {
 /// Carry `effects` through a batch's drops and reorder. `order` is the new
 /// cut list as original 0-based indices (dropped ones absent) over `n`
 /// slots. Each effect's surviving slots define its new range; one that
-/// lost every slot is removed, and a range that lost some is reported.
+/// lost every slot is removed, and a range that lost some is reported
+/// (with params that no longer fit it reset, see [`Effect::fit_range`]).
 /// Refuses, naming the effect, a reorder that would split a range or move
 /// another slot into it. Returns the effects and a note per change.
 pub(crate) fn anchor_effects(
@@ -2110,17 +2109,21 @@ pub(crate) fn anchor_effects(
         anyhow::ensure!(
             hi - lo + 1 == members.len(),
             "the reorder would split {name} or move another slot into it: keep its slots \
-             together (in any order among themselves), or remove the effect first"
+             together, or remove the effect first"
         );
         let span = u.last - u.first + 1;
         let (first, last) = (lo + 1, hi + 1);
+        let mut u = EffectUse { first, last, ..u };
         if members.len() < span {
             notes.push(format!(
                 "{name} lost {} dropped slot(s) and now covers slots {first}-{last}",
                 span - members.len()
             ));
+            if let Some(note) = u.effect.fit_range(first, last) {
+                notes.push(format!("{name}: {note}"));
+            }
         }
-        kept.push(EffectUse { first, last, ..u });
+        kept.push(u);
     }
     Ok((kept, notes))
 }
@@ -2444,10 +2447,17 @@ pub async fn apply_ops(
              remove_effect and add_effect, or remove it)"
         )
     };
+    // Only the ranges before the drops and the reorder (anchoring needs
+    // them inside the list), so a drop in the same batch can bring a range
+    // back inside its limits; slot counts, seconds, joints and the shapes
+    // list are checked once the edit is applied.
     effects::check_ranges(&fx, n).map_err(refused)?;
     let (fx, fx_notes) = anchor_effects(fx, n, &order)?;
-    let after: Vec<f64> = order.iter().map(|&i| proj.slots[i].duration).collect();
-    effects::check(&fx, &after).map_err(refused)?;
+    effects::check(
+        &fx,
+        &reel::effect_spans(order.iter().map(|&i| &proj.slots[i])),
+    )
+    .map_err(refused)?;
     proj.effects = fx;
     notes.extend(fx_notes);
 
@@ -3730,14 +3740,14 @@ mod tests {
     #[test]
     fn a_newer_project_is_refused_as_newer_before_its_effects_parse() {
         let mut v = serde_json::to_value(four()).unwrap();
-        v["version"] = serde_json::json!(4);
+        v["version"] = serde_json::json!(5);
         v["effects"] = serde_json::json!([{"effect": "sparkle", "version": 1, "first": 1,
                                             "last": 1, "params": {}}]);
         let err = ReelProject::parse(Path::new("p.json"), &serde_json::to_vec(&v).unwrap())
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("version 4 project; this build reads up to 3"),
+            err.contains("version 5 project; this build reads up to 4"),
             "{err}"
         );
     }
@@ -3959,10 +3969,254 @@ mod tests {
     /// through (no drop, no reorder) leaves every range alone.
     #[test]
     fn an_identity_order_anchors_every_effect_in_place() {
-        let fx = vec![title("x", 1, 2), title("y", 4, 4)];
-        let (kept, notes) = anchor_effects(fx.clone(), 4, &[0, 1, 2, 3]).unwrap();
+        let fx = vec![
+            title("x", 1, 2),
+            title("y", 4, 4),
+            split(5, 7, serde_json::json!({"shapes": ["wedge", "iris"]})),
+        ];
+        let (kept, notes) = anchor_effects(fx.clone(), 7, &[0, 1, 2, 3, 4, 5, 6]).unwrap();
         assert_eq!(kept, fx);
         assert!(notes.is_empty());
+    }
+
+    fn split(first: usize, last: usize, params: serde_json::Value) -> EffectUse {
+        EffectUse {
+            effect: Effect::new(EffectKind::ShapeSplit, params).unwrap(),
+            first,
+            last,
+            seed: 0,
+        }
+    }
+
+    /// `n` one-second photo slots joined by cuts.
+    fn photos(n: usize) -> ReelProject {
+        let mut p = four();
+        p.slots = (0..n)
+            .map(|_| Slot {
+                duration: 1.0,
+                asset: AssetId::new(),
+                ..p.slots[0].clone()
+            })
+            .collect();
+        p
+    }
+
+    #[test]
+    fn validate_refuses_a_shape_split_out_of_its_rules_naming_what_breaks() {
+        let refused = |n: usize, f: &dyn Fn(&mut ReelProject)| -> String {
+            let mut p = photos(n);
+            f(&mut p);
+            format!("{:#}", p.validate().unwrap_err())
+        };
+        let cases = [
+            (
+                refused(6, &|p| {
+                    p.slots[3].transition_in = Transition::Crossfade { secs: 0.4 };
+                    p.effects = vec![split(2, 6, serde_json::json!({}))];
+                }),
+                "effect 1 (shape-split): slot 4 joins slot 3 with a transition that is not a cut",
+            ),
+            (
+                refused(6, &|p| p.effects = vec![split(2, 3, serde_json::json!({}))]),
+                "covers 2 slots (2-3); a shape-split covers 3 to 10",
+            ),
+            (
+                refused(12, &|p| {
+                    p.effects = vec![split(1, 11, serde_json::json!({}))]
+                }),
+                "covers 11 slots",
+            ),
+            (
+                refused(6, &|p| {
+                    p.slots[2].duration = 0.2;
+                    p.effects = vec![split(2, 6, serde_json::json!({}))];
+                }),
+                "slot 3 runs 0.20 s; a shape-split's slots run 0.25 to 3 s",
+            ),
+            (
+                refused(6, &|p| {
+                    p.slots[2].duration = 3.5;
+                    p.effects = vec![split(2, 6, serde_json::json!({}))];
+                }),
+                "slot 3 runs 3.50 s",
+            ),
+            (
+                refused(6, &|p| {
+                    for s in &mut p.slots[1..5] {
+                        s.duration = 3.0;
+                    }
+                    p.effects = vec![split(2, 5, serde_json::json!({}))];
+                }),
+                "slots 2-5 run 12.00 s; a shape-split needs 0.75 to 10 s",
+            ),
+            (
+                refused(6, &|p| {
+                    p.effects = vec![split(
+                        2,
+                        6,
+                        serde_json::json!({"shapes": ["wedge", "iris"]}),
+                    )]
+                }),
+                "effect 1 (shape-split): shapes lists 2 shape(s); slots 2-6 open 4",
+            ),
+        ];
+        for (got, want) in cases {
+            assert!(got.contains(want), "{got}");
+        }
+        // The joints into and out of the range are free.
+        let mut p = photos(7);
+        p.slots[1].transition_in = Transition::Crossfade { secs: 0.4 };
+        p.slots[6].transition_in = Transition::DipToBlack { secs: 0.4 };
+        p.effects = vec![split(2, 6, serde_json::json!({}))];
+        p.validate().unwrap();
+    }
+
+    #[tokio::test]
+    async fn edits_keep_a_shape_splits_inner_joints_cuts() {
+        // Added over a crossfade inside: refused, naming the slot.
+        let mut p = photos(6);
+        p.slots[3].transition_in = Transition::Crossfade { secs: 0.4 };
+        let err = apply(
+            &mut p,
+            serde_json::json!([{"op": "add_effect", "effect": "shape-split", "first": 2,
+                                "last": 6, "params": {}}]),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("slot 4 joins slot 3"), "{err}");
+        assert!(p.effects.is_empty());
+
+        // A transition inside the range: refused; into it: fine. (A refused
+        // edit leaves the project in memory part-changed, so each case
+        // starts again from a fresh one.)
+        let fresh = || {
+            let mut p = photos(6);
+            p.effects = vec![split(2, 6, serde_json::json!({}))];
+            p
+        };
+        let mut p = fresh();
+        let err = apply(
+            &mut p,
+            serde_json::json!([{"op": "transition", "slot": 4, "style": "crossfade:0.4"}]),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("effect 1 (shape-split): slot 4 joins slot 3"),
+            "{err}"
+        );
+        assert!(err.contains("make slot 4's transition a cut"), "{err}");
+        let mut p = fresh();
+        apply(
+            &mut p,
+            serde_json::json!([{"op": "transition", "slot": 2, "style": "crossfade:0.4"}]),
+        )
+        .await
+        .unwrap();
+
+        // Shuffling the range moves that crossfade inside: refused by the
+        // cut rule, not as a split.
+        let a = assets(&p);
+        let err = apply(
+            &mut p,
+            serde_json::json!([{"op": "reorder", "order": [1, 3, 2, 4, 5, 6]}]),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("slot 3 joins slot 2 with a transition that is not a cut"),
+            "{err}"
+        );
+        assert!(!err.contains("would split"), "{err}");
+        assert_eq!(assets(&p), a);
+
+        // A retime inside keeps the effect on its slots and the rule holds;
+        // past a slot's 3 s it is refused.
+        apply(
+            &mut p,
+            serde_json::json!([{"op": "retime", "slot": 4, "secs": 2.5}]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(effect_ranges(&p), [(2, 6)]);
+        assert_eq!(p.slots[3].duration, 2.5);
+        p.validate().unwrap();
+        let err = apply(
+            &mut p,
+            serde_json::json!([{"op": "retime", "slot": 4, "secs": 3.5}]),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("slot 4 runs 3.50 s"), "{err}");
+
+        // The rule is checked before a swap searches anything (this config
+        // has no library or model to search with).
+        let mut p = fresh();
+        let err = apply(
+            &mut p,
+            serde_json::json!([
+                {"op": "transition", "slot": 5, "style": "dip"},
+                {"op": "swap", "slot": 3, "query": "a beach"},
+            ]),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("slot 5 joins slot 4"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_drop_inside_a_shape_split_fits_its_shapes_list_or_resets_it() {
+        let shapes = serde_json::json!({"shapes": ["wedge", "slice", "slice", "iris"]});
+        let mut p = photos(7);
+        p.effects = vec![split(2, 6, shapes.clone())];
+        let notes = apply(&mut p, serde_json::json!([{"op": "drop", "slot": 4}]))
+            .await
+            .unwrap();
+        assert_eq!(effect_ranges(&p), [(2, 5)]);
+        let Effect::ShapeSplit(params) = &p.effects[0].effect else {
+            panic!("not a shape-split")
+        };
+        assert_eq!(params.shapes, None);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("its 4 shapes no longer fit slots 2-5")),
+            "{notes:?}"
+        );
+        p.validate().unwrap();
+
+        // A shorter list in the same call is kept: only the final range is
+        // checked against it.
+        let mut p = photos(7);
+        p.effects = vec![split(2, 6, shapes)];
+        apply(
+            &mut p,
+            serde_json::json!([
+                {"op": "drop", "slot": 4},
+                {"op": "set_effect_params", "effect": 1,
+                 "params": {"shapes": ["wedge", "slice", "iris"]}},
+            ]),
+        )
+        .await
+        .unwrap();
+        let Effect::ShapeSplit(params) = &p.effects[0].effect else {
+            panic!("not a shape-split")
+        };
+        assert_eq!(params.shapes.as_ref().map(Vec::len), Some(3));
+
+        // A project with a shape-split saves as format 4.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.eidetic.json");
+        p.save(&path).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(v["version"], 4);
+        assert_eq!(v["effects"][0]["effect"], "shape-split");
+        assert_eq!(ReelProject::load(&path).unwrap().effects, p.effects);
     }
 
     /// An edit that would take an effect out of its limits is refused, the
@@ -4039,7 +4293,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let Effect::Title(t) = &p.effects[1].effect;
+        let Effect::Title(t) = &p.effects[1].effect else {
+            panic!("not a title")
+        };
         assert_eq!(
             (t.text.as_str(), t.position),
             ("Fin", effects::Position::Top)

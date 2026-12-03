@@ -1067,6 +1067,20 @@ pub struct Publish<'a> {
     pub check: Option<&'a (dyn Fn() -> Result<()> + Send + Sync)>,
 }
 
+/// `slots` in order as the effect rules see them: each one's length and
+/// whether it joins the one before with a cut.
+pub fn effect_spans<'a>(
+    slots: impl IntoIterator<Item = &'a Slot>,
+) -> Vec<eidetic_render::effects::SlotSpan> {
+    slots
+        .into_iter()
+        .map(|s| eidetic_render::effects::SlotSpan {
+            secs: s.duration,
+            cut_in: s.transition_in == Transition::Cut,
+        })
+        .collect()
+}
+
 /// Render the cut list to `output` at `width`x`height`, 30fps, H.264. With
 /// `audio`, the track is laid under the cut, trimmed to the reel length
 /// with a one-second fade-out.
@@ -1084,7 +1098,13 @@ pub struct Publish<'a> {
 /// segments and drawing `fx` over them, which is checked for, and for
 /// joints it cannot draw, before any segment is encoded. A failed
 /// effects-engine render keeps its `comp-*` composition under
-/// `<cache_dir>/render/`, named in the error and safe to delete.
+/// `<cache_dir>/render/`, named in the error and safe to delete. There the
+/// slots of a covering effect's range are prepared to play until the effect
+/// covers them, the faces in them are placed for the effect, and the
+/// music's tail fade is drawn in the composition.
+///
+/// Returns notes on what the effects could not do as asked (a face a
+/// shape-split could not keep inside its shape); none from ffmpeg.
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     slots: &[Slot],
@@ -1098,7 +1118,7 @@ pub fn render(
     publish: &Publish<'_>,
     cache_dir: &Path,
     engine: Engine,
-) -> Result<()> {
+) -> Result<Vec<String>> {
     let engine = engine.resolve(fx)?;
     engine.check_installed(cache_dir)?;
     let Some(ffmpeg) = eidetic_ingest::video::ffmpeg() else {
@@ -1108,9 +1128,17 @@ pub fn render(
         bail!("nothing matched confidently enough to cut a reel");
     }
     let effects = engine == Engine::Hyperframes;
-    if effects {
+    let secs: Vec<f64> = slots.iter().map(|s| s.duration).collect();
+    let holds = if effects {
+        eidetic_render::effects::check(fx, &effect_spans(slots))?;
         refuse_nested_joints(slots).map_err(|e| joint_refusal(e, fx))?;
-    }
+        // Only a covering range's last slot is asked for its overlap out.
+        eidetic_render::effects::holds(fx, &secs, |last| {
+            overlap_out(slots, last, probe_video(&slots[last]).as_ref())
+        })
+    } else {
+        vec![0.0; slots.len()]
+    };
 
     // Off /tmp, often a small tmpfs: a long reel's segments add up.
     // Absolute because concat.txt lists the segment paths, and ffmpeg
@@ -1136,7 +1164,7 @@ pub fn render(
     let staged = staging.path().join(file_name);
     let mut seg_paths = Vec::with_capacity(slots.len());
 
-    for i in 0..slots.len() {
+    for (i, &hold) in holds.iter().enumerate() {
         seg_paths.push(prepare_segment(
             ffmpeg,
             slots,
@@ -1144,7 +1172,10 @@ pub fn render(
             (width, height),
             fit,
             look,
-            audio.is_some(),
+            hold,
+            // The effects engine draws the tail fade in the composition,
+            // under any closing overlay.
+            audio.is_some() && !effects,
             if effects {
                 SegmentCodec::ProRes
             } else {
@@ -1169,7 +1200,9 @@ pub fn render(
         .tag
         .map(|t| vec!["-metadata".into(), format!("comment={t}")])
         .unwrap_or_default();
+    let mut notes = Vec::new();
     if effects {
+        let focus = panel_focus(slots, fx, fit, (width, height), picture_size);
         let timeline = compose::Timeline {
             width,
             height,
@@ -1177,18 +1210,24 @@ pub fn render(
             segments: seg_paths
                 .iter()
                 .zip(slots)
-                .map(|((path, extra), slot)| compose::Segment {
+                .zip(focus)
+                .map(|(((path, extra), slot), focus)| compose::Segment {
                     path: path.clone(),
                     visible: slot.duration,
                     extra: *extra,
                     joint: slot.transition_in.into(),
+                    focus,
                 })
                 .collect(),
             effects: fx.to_vec(),
+            fade_out: match (&audio, slots.last()) {
+                (Some(_), Some(last)) => tail_fade_secs(last),
+                _ => 0.0,
+            },
         };
         // The composition shares `render_root` with the segments, so they
         // are hard-linked into it, not copied.
-        compose::render(
+        notes = compose::render(
             &timeline,
             &engine::engine_dir(cache_dir),
             &render_root,
@@ -1255,7 +1294,7 @@ pub fn render(
     }
     std::fs::rename(&staged, output)
         .with_context(|| format!("failed to publish the render to {}", output.display()))?;
-    Ok(())
+    Ok(notes)
 }
 
 /// The encoding of a prepared segment.
@@ -1269,10 +1308,14 @@ pub enum SegmentCodec {
 }
 
 /// Encode slot `i` of `slots` at `size` into `dir`: framed, tone-mapped
-/// when HDR, graded, and faded out at the end of a reel with `music`.
+/// when HDR, graded, and, with `tail_fade` (music under an ffmpeg-joined
+/// reel), faded out at the end of the reel.
 ///
-/// Returns the segment's path and the overlap it runs past the slot's
-/// out-point, the media a transition into the next slot consumes.
+/// Returns the segment's path and the extra seconds it runs past the
+/// slot's out-point: the overlap a transition into the next slot consumes,
+/// or `hold` (a covering effect's, see [`eidetic_render::effects::holds`])
+/// when that is longer, a held video repeating its last frame where its
+/// footage runs out.
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_segment(
     ffmpeg: &Path,
@@ -1281,17 +1324,15 @@ pub fn prepare_segment(
     size: (u32, u32),
     fit: Fit,
     look: Look,
-    music: bool,
+    hold: f64,
+    tail_fade: bool,
     codec: SegmentCodec,
     dir: &Path,
 ) -> Result<(PathBuf, f64)> {
     let slot = &slots[i];
     // Once per video slot: its length bounds the overlap, its transfer
     // decides the tone map.
-    let probe = match slot.kind {
-        SlotKind::Video => eidetic_ingest::video::probe(&slot.source).ok().flatten(),
-        SlotKind::Photo | SlotKind::PhotoScenic => None,
-    };
+    let probe = probe_video(slot);
     let (mut cmd, seg_path, overlap) = segment_command(
         ffmpeg,
         slots,
@@ -1300,7 +1341,8 @@ pub fn prepare_segment(
         size,
         fit,
         look,
-        music,
+        hold,
+        tail_fade,
         codec,
         dir,
     );
@@ -1321,7 +1363,7 @@ fn untagged_hd(p: &eidetic_ingest::video::VideoProbe) -> bool {
 }
 
 /// The ffmpeg run [`prepare_segment`] makes for slot `i`, given the slot's
-/// `probe` (videos only), with the segment path and its overlap.
+/// `probe` (videos only), with the segment path and its extra seconds.
 #[allow(clippy::too_many_arguments)]
 fn segment_command(
     ffmpeg: &Path,
@@ -1331,19 +1373,15 @@ fn segment_command(
     (width, height): (u32, u32),
     fit: Fit,
     look: Look,
-    music: bool,
+    hold: f64,
+    tail_fade: bool,
     codec: SegmentCodec,
     dir: &Path,
 ) -> (Command, PathBuf, f64) {
     let slot = &slots[i];
-    // An overlap transition into the NEXT slot needs this slot to run
-    // `fade` secs past its out-point — the media the joint consumes.
-    // Clamped to what exists there; near-zero falls back to a hard cut.
-    let fade = match slots.get(i + 1).map(|n| n.transition_in.secs()) {
-        Some(secs) if secs > 0.0 => extendable_secs(slot, secs, probe),
-        _ => 0.0,
-    };
-    let rendered = slot.duration + fade;
+    let fade = overlap_out(slots, i, probe);
+    let extra = fade.max(hold);
+    let rendered = slot.duration + extra;
     let mut vf = match slot.kind {
         SlotKind::Photo => format!(
             "{}{}",
@@ -1352,6 +1390,14 @@ fn segment_command(
         ),
         SlotKind::Video | SlotKind::PhotoScenic => still_filter(slot, width, height, fit),
     };
+    // A held video can run out before its hold does: past its last frame it
+    // repeats that frame (after the framing's fps=30, so the copies come
+    // at the segment's rate) rather than ending early. Stills loop already.
+    if slot.kind == SlotKind::Video && hold > fade {
+        vf.push_str(&format!(
+            ",tpad=stop_mode=clone:stop_duration={rendered:.3}"
+        ));
+    }
     // ProRes segments end converted to the BT.709 matrix (below), and every
     // conversion on the way reads an untagged frame as BT.601, swscale's
     // default. Untagged HD video is BT.709 by convention (what players
@@ -1398,11 +1444,8 @@ fn segment_command(
     });
     // Dip-to-black as an ENDING is the one place it always earns its
     // keep: with music, the video tail fades with the audio's fade.
-    // The fade shrinks with a short final slot (drop sections end on
-    // 2-beat cuts) rather than being skipped — an abrupt final frame
-    // reads as a glitch either way.
-    if i + 1 == slots.len() && music {
-        let d = (slot.duration / 2.0).min(0.5);
+    if i + 1 == slots.len() && tail_fade {
+        let d = tail_fade_secs(slot);
         vf.push_str(&format!(
             ",fade=t=out:st={:.3}:d={d:.3}",
             (slot.duration - d).max(0.0)
@@ -1446,7 +1489,7 @@ fn segment_command(
         }
     };
     cmd.arg(&seg_path);
-    (cmd, seg_path, fade)
+    (cmd, seg_path, extra)
 }
 
 /// The music under a render: the track, and where in it the reel starts.
@@ -1582,6 +1625,62 @@ fn extendable_secs(
     if avail < 0.15 { 0.0 } else { avail }
 }
 
+/// Seconds slot `i` must run past its out-point for an overlap transition
+/// into the NEXT slot: the media the joint consumes, clamped to what
+/// exists there (see [`extendable_secs`]); 0 for a cut or the last slot.
+fn overlap_out(slots: &[Slot], i: usize, probe: Option<&eidetic_ingest::video::VideoProbe>) -> f64 {
+    match slots.get(i + 1).map(|n| n.transition_in.secs()) {
+        Some(secs) if secs > 0.0 => extendable_secs(&slots[i], secs, probe),
+        _ => 0.0,
+    }
+}
+
+/// A video slot's probe; None for photos or an unreadable file.
+fn probe_video(slot: &Slot) -> Option<eidetic_ingest::video::VideoProbe> {
+    match slot.kind {
+        SlotKind::Video => eidetic_ingest::video::probe(&slot.source).ok().flatten(),
+        SlotKind::Photo | SlotKind::PhotoScenic => None,
+    }
+}
+
+/// The display size of what the render reads for `slot`: its recorded
+/// geometry, else a probe of the video.
+fn picture_size(slot: &Slot) -> Option<(u32, u32)> {
+    slot.geometry.map(|g| (g.width, g.height)).or_else(|| {
+        let p = probe_video(slot)?;
+        Some((
+            u32::try_from(p.width?).ok()?,
+            u32::try_from(p.height?).ok()?,
+        ))
+    })
+}
+
+/// Where each slot's face lands across a `size` frame (see
+/// [`frame_focus`]), for the slots a covering effect in `fx` keeps faces
+/// inside its shapes; None elsewhere. `dims` gives the picture size the
+/// render reads for a slot.
+pub(crate) fn panel_focus(
+    slots: &[Slot],
+    fx: &[EffectUse],
+    fit: Fit,
+    size: (u32, u32),
+    dims: impl Fn(&Slot) -> Option<(u32, u32)>,
+) -> Vec<Option<f64>> {
+    let mut focus = vec![None; slots.len()];
+    let covering = fx
+        .iter()
+        .filter(|u| u.effect.kind().role() == eidetic_render::effects::Role::Covering);
+    for u in covering {
+        for i in u.first - 1..u.last {
+            let slot = &slots[i];
+            if slot.kind == SlotKind::Video && slot.focus_x.is_some() {
+                focus[i] = dims(slot).and_then(|d| frame_focus(slot, fit, size, d));
+            }
+        }
+    }
+    focus
+}
+
 /// `e` from [`refuse_nested_joints`], with its advice fitted to `fx`: the
 /// usual way out, the ffmpeg engine, cannot draw effects, so a project with
 /// effects is told to shorten the transition or remove them instead.
@@ -1612,11 +1711,7 @@ fn refuse_nested_joints(slots: &[Slot]) -> Result<()> {
             continue;
         }
         let prev = &slots[i - 1];
-        let probe = match prev.kind {
-            SlotKind::Video => eidetic_ingest::video::probe(&prev.source).ok().flatten(),
-            SlotKind::Photo | SlotKind::PhotoScenic => None,
-        };
-        let overlap = extendable_secs(prev, want, probe.as_ref());
+        let overlap = extendable_secs(prev, want, probe_video(prev).as_ref());
         compose::check_joint(i + 1, overlap, slots[i].duration)?;
     }
     Ok(())
@@ -2360,17 +2455,8 @@ pub fn photo_source(r: &SearchResult, library_dir: &Path) -> PathBuf {
 /// cover-crop the Ken Burns push-in starts from. Shared with the preview
 /// sheet so a tile shows what the reel will.
 pub(crate) fn still_filter(slot: &Slot, w: u32, h: u32, fit: Fit) -> String {
-    // The face focus is a fraction of the source's width: a half turn
-    // mirrors it, a quarter turn moves it onto the other axis, where the
-    // horizontal crop window cannot follow it — so it centres, still
-    // framed as a face shot (Auto covers faces, blur-fills scenery).
-    let focus = match slot.rotate {
-        0 => slot.focus_x,
-        180 => slot.focus_x.map(|fx| 1.0 - fx),
-        _ => slot.focus_x.map(|_| 0.5),
-    };
     let framed = match slot.kind {
-        SlotKind::Video => match focus {
+        SlotKind::Video => match steered_focus(slot) {
             Some(fx) => focus_filter(w, h, fit.resolve(true), fx),
             None => normalize_filter(w, h, fit.resolve(false)),
         },
@@ -2378,6 +2464,58 @@ pub(crate) fn still_filter(slot: &Slot, w: u32, h: u32, fit: Fit) -> String {
         SlotKind::PhotoScenic => blur_fill_filter(w, h),
     };
     format!("{}{framed}", rotation_prefix(slot.rotate))
+}
+
+/// The face focus the crop window steers to, across the picture as turned
+/// by `slot.rotate`. The focus is a fraction of the source's width: a half
+/// turn mirrors it, a quarter turn moves it onto the other axis, where the
+/// horizontal crop window cannot follow it, so it centres, still framed as
+/// a face shot (Auto covers faces, blur-fills scenery).
+fn steered_focus(slot: &Slot) -> Option<f64> {
+    match slot.rotate {
+        0 => slot.focus_x,
+        180 => slot.focus_x.map(|fx| 1.0 - fx),
+        _ => slot.focus_x.map(|_| 0.5),
+    }
+}
+
+/// Where a video slot's face lands across a `w`x`h` frame (0..1 of its
+/// width), given the `(iw, ih)` picture the render reads (display size,
+/// before `slot.rotate`): through [`cover_filter`]'s steered crop window
+/// when the slot is covered, else through the centred fit pad and blur
+/// leave it in. None for photos, slots without a face, and quarter turns,
+/// where the face's place across the turned picture is not known.
+pub(crate) fn frame_focus(
+    slot: &Slot,
+    fit: Fit,
+    (w, h): (u32, u32),
+    (iw, ih): (u32, u32),
+) -> Option<f64> {
+    if slot.kind != SlotKind::Video || !matches!(slot.rotate, 0 | 180) || iw == 0 || ih == 0 {
+        return None;
+    }
+    let fx = steered_focus(slot)?;
+    let (w, h, iw, ih) = (f64::from(w), f64::from(h), f64::from(iw), f64::from(ih));
+    let x = match fit.resolve(true) {
+        Fit::Cover => {
+            let cw = iw.min(ih * w / h);
+            let x0 = (iw * fx - cw / 2.0).clamp(0.0, iw - cw);
+            (iw * fx - x0) / cw
+        }
+        Fit::Pad | Fit::Blur | Fit::Auto => {
+            let s = (w / iw).min(h / ih);
+            ((w - iw * s) / 2.0 + fx * iw * s) / w
+        }
+    };
+    Some(x.clamp(0.0, 1.0))
+}
+
+/// Seconds of the picture's fade to black at the end of a reel with music:
+/// half the last slot, at most half a second. Short final slots (drop
+/// sections end on 2-beat cuts) shrink it rather than skip it, since an
+/// abrupt final frame reads as a glitch.
+fn tail_fade_secs(last: &Slot) -> f64 {
+    (last.duration / 2.0).min(0.5)
 }
 
 /// Cover-crop centred on a horizontal focus point (0..1 of source width) —
@@ -4259,6 +4397,7 @@ mod tests {
                 (360, 640),
                 Fit::Cover,
                 Look::Film,
+                0.0,
                 true,
                 SegmentCodec::H264,
                 dir,
@@ -4286,6 +4425,7 @@ mod tests {
             (360, 640),
             Fit::Cover,
             Look::Film,
+            0.0,
             true,
             SegmentCodec::ProRes,
             dir,
@@ -4332,6 +4472,7 @@ mod tests {
                 (360, 640),
                 Fit::Cover,
                 Look::Natural,
+                0.0,
                 false,
                 codec,
                 Path::new("/work"),
@@ -4446,6 +4587,7 @@ mod tests {
             size,
             Fit::Cover,
             Look::Natural,
+            0.0,
             false,
             codec,
             dir,
@@ -4591,6 +4733,7 @@ mod tests {
                 (180, 320),
                 Fit::Cover,
                 Look::Natural,
+                0.0,
                 false,
                 SegmentCodec::ProRes,
                 &dir,
@@ -4615,6 +4758,7 @@ mod tests {
             (64, 36),
             Fit::Cover,
             Look::Natural,
+            0.0,
             false,
             SegmentCodec::ProRes,
             media.path(),
@@ -4799,5 +4943,208 @@ mod tests {
         assert!(err.to_string().contains("not yours"), "{err:#}");
         assert_eq!(seen.lock().unwrap().len(), 2);
         assert!(names(&root).is_empty(), "removed after a veto");
+    }
+
+    /// A 1 s solid #3366cc 90x160 clip, or None without ffmpeg.
+    fn solid_clip(dir: &Path) -> Option<PathBuf> {
+        let ffmpeg = eidetic_ingest::video::ffmpeg()?;
+        eidetic_ingest::video::ffprobe()?;
+        let path = dir.join("solid.mp4");
+        let mut cmd = Command::new(ffmpeg);
+        cmd.args(["-y", "-v", "error", "-f", "lavfi"])
+            .args(["-i", "color=c=0x3366cc:s=90x160:r=30:d=1"])
+            .args(["-pix_fmt", "yuv420p"])
+            .arg(&path);
+        subprocess::run(&mut cmd, &path, Duration::from_secs(60)).expect("ffmpeg makes a clip");
+        Some(path)
+    }
+
+    /// A slot inside a covering range plays on past its end: held 2 s past
+    /// its 0.5 s, from a clip with only 0.5 s more footage, it repeats its
+    /// last frame (the colour, not black) to the end, in both segment
+    /// codecs.
+    #[test]
+    fn a_held_segment_repeats_its_last_frame_past_its_footage() {
+        let media = tempfile::tempdir().unwrap();
+        let Some(clip) = solid_clip(media.path()) else {
+            eprintln!("skipping: ffmpeg/ffprobe not installed");
+            return;
+        };
+        let ffmpeg = eidetic_ingest::video::ffmpeg().unwrap();
+        let slots = [Slot {
+            source: clip,
+            duration: 0.5,
+            ..video_at(AssetId::new(), 0.0)
+        }];
+        for codec in [SegmentCodec::H264, SegmentCodec::ProRes] {
+            let dir = media.path().join(format!("{codec:?}"));
+            std::fs::create_dir(&dir).unwrap();
+            let (seg, extra) = prepare_segment(
+                ffmpeg,
+                &slots,
+                0,
+                (90, 160),
+                Fit::Cover,
+                Look::Natural,
+                2.0,
+                false,
+                codec,
+                &dir,
+            )
+            .unwrap_or_else(|e| panic!("{codec:?}: {e:#}"));
+            assert_eq!(extra, 2.0, "{codec:?}");
+            let info = segment_info(&seg);
+            assert!(
+                (info.duration - 2.5).abs() <= 1.0 / info.fps + 1e-6,
+                "{codec:?}: {} s",
+                info.duration
+            );
+            let md5 = Command::new(ffmpeg)
+                .args(["-v", "error", "-i"])
+                .arg(&seg)
+                .args(["-map", "0:v", "-f", "framemd5", "-"])
+                .output()
+                .unwrap();
+            let hashes: Vec<String> = String::from_utf8_lossy(&md5.stdout)
+                .lines()
+                .filter(|l| !l.starts_with('#'))
+                .map(|l| l.rsplit(',').next().unwrap().trim().to_string())
+                .collect();
+            assert!(hashes.len() >= 74, "{codec:?}: {} frames", hashes.len());
+            let last = &hashes[hashes.len() - 10..];
+            assert!(last.iter().all(|h| h == &last[0]), "{codec:?}: {last:?}");
+            let rgb = Command::new(ffmpeg)
+                .args(["-v", "error", "-i"])
+                .arg(&seg)
+                .args(["-vf", "format=rgb24", "-f", "rawvideo", "-"])
+                .output()
+                .unwrap();
+            let frame = 90 * 160 * 3;
+            let tail = &rgb.stdout[rgb.stdout.len() - frame..];
+            let at = (80 * 90 + 45) * 3;
+            let px = [tail[at], tail[at + 1], tail[at + 2]];
+            let want = [0x33u8, 0x66, 0xcc];
+            assert!(
+                px.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 12),
+                "{codec:?}: the last frame's centre is {px:?}, not {want:?}"
+            );
+        }
+    }
+
+    /// A segment with a hold no longer than its overlap gets no padding:
+    /// the joint's media already covers it.
+    #[test]
+    fn only_a_hold_past_the_overlap_pads_a_video() {
+        let slots = three_slot_cut(Path::new("/media/clip.mp4"), Path::new("/media/red.png"));
+        let probe = eidetic_ingest::video::VideoProbe {
+            duration_secs: Some(10.0),
+            ..Default::default()
+        };
+        let cmd = |hold: f64| {
+            segment_command(
+                Path::new("ffmpeg"),
+                &slots,
+                0,
+                Some(&probe),
+                (360, 640),
+                Fit::Cover,
+                Look::Natural,
+                hold,
+                false,
+                SegmentCodec::ProRes,
+                Path::new("/work"),
+            )
+        };
+        let (plain, ..) = cmd(0.0);
+        assert!(!vf(&plain).contains("tpad"), "{}", vf(&plain));
+        let (held, _, extra) = cmd(1.5);
+        assert_eq!(extra, 1.5);
+        // Straight after the framing's fps=30.
+        assert!(
+            vf(&held).contains(",fps=30,tpad=stop_mode=clone:stop_duration="),
+            "{}",
+            vf(&held)
+        );
+    }
+
+    fn faced(focus_x: f64, rotate: u16) -> Slot {
+        Slot {
+            focus_x: Some(focus_x),
+            rotate,
+            ..video_at(AssetId::new(), 0.0)
+        }
+    }
+
+    #[test]
+    fn a_face_maps_to_the_frame_through_the_crop_the_render_makes() {
+        let (frame, wide) = ((1080, 1920), (1920, 1080));
+        let close = |a: Option<f64>, b: f64| a.is_some_and(|a| (a - b).abs() < 1e-3);
+        // The window clamps at the right edge: the face sits right of centre.
+        let right = frame_focus(&faced(0.85, 0), Fit::Cover, frame, wide);
+        assert!(close(right, 0.526), "{right:?}");
+        // Auto covers a face shot.
+        assert_eq!(frame_focus(&faced(0.85, 0), Fit::Auto, frame, wide), right);
+        // A half turn mirrors the face, and so its place in the frame.
+        let turned = frame_focus(&faced(0.85, 180), Fit::Cover, frame, wide);
+        assert!(close(turned, 1.0 - right.unwrap()), "{turned:?}");
+        // Unclamped, it lands in the middle of the window.
+        assert!(close(
+            frame_focus(&faced(0.5, 0), Fit::Cover, frame, wide),
+            0.5
+        ));
+        // A quarter turn moves the face onto the other axis: unknown.
+        assert_eq!(frame_focus(&faced(0.85, 90), Fit::Cover, frame, wide), None);
+        // Pad keeps the picture whole and centred: a portrait clip in a
+        // landscape frame is 607.5 px wide from x = 656.25.
+        let pad = frame_focus(&faced(0.85, 0), Fit::Pad, wide, frame);
+        assert!(close(pad, (656.25 + 0.85 * 607.5) / 1920.0), "{pad:?}");
+        assert_eq!(frame_focus(&faced(0.85, 0), Fit::Blur, wide, frame), pad);
+        // Photos and faceless slots have none.
+        let photo = Slot {
+            kind: SlotKind::Photo,
+            ..faced(0.85, 0)
+        };
+        assert_eq!(frame_focus(&photo, Fit::Cover, frame, wide), None);
+        let faceless = video_at(AssetId::new(), 0.0);
+        assert_eq!(frame_focus(&faceless, Fit::Cover, frame, wide), None);
+    }
+
+    #[test]
+    fn faces_are_placed_only_for_covering_ranges_from_the_recorded_geometry() {
+        use eidetic_render::effects::{Effect, EffectKind};
+        let geometry = Geometry {
+            width: 1920,
+            height: 1080,
+            rotation_cw: None,
+            rotation_applied: true,
+        };
+        let slots: Vec<Slot> = (0..6)
+            .map(|i| Slot {
+                geometry: (i != 3).then_some(geometry),
+                ..faced(0.85, 0)
+            })
+            .collect();
+        let fx = [
+            EffectUse {
+                effect: Effect::new(EffectKind::Title, serde_json::json!({"text": "x"})).unwrap(),
+                first: 1,
+                last: 1,
+                seed: 0,
+            },
+            EffectUse {
+                effect: Effect::new(EffectKind::ShapeSplit, serde_json::json!({})).unwrap(),
+                first: 3,
+                last: 5,
+                seed: 0,
+            },
+        ];
+        // Recorded geometry only: slot 4's picture size is unknown.
+        let dims = |s: &Slot| s.geometry.map(|g| (g.width, g.height));
+        let focus = panel_focus(&slots, &fx, Fit::Cover, (1080, 1920), dims);
+        let placed: Vec<bool> = focus.iter().map(Option::is_some).collect();
+        assert_eq!(placed, [false, false, true, false, true, false]);
+        assert!((focus[2].unwrap() - 0.526).abs() < 1e-3);
+        // The render's own lookup reads the recorded geometry first.
+        assert_eq!(picture_size(&slots[2]), Some((1920, 1080)));
     }
 }

@@ -5,7 +5,9 @@
 //! plus one embedded JS module the composition writer mounts. Nothing is
 //! loaded from disk. An [`EffectUse`] anchors an effect to a contiguous
 //! range of base-track slots; [`check`] is the one rule set projects and
-//! timelines share.
+//! timelines share. An overlay draws over its slots; a covering effect
+//! composes them itself, so its inner joints must be cuts and every slot in
+//! its range keeps playing until the effect covers it ([`holds`]).
 
 use crate::{Error, Result};
 use schemars::JsonSchema;
@@ -13,12 +15,30 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::ops::RangeInclusive;
 
+pub mod shape_split;
+pub use shape_split::{Shape, ShapeSplitParams};
+
 /// The built-in effects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EffectKind {
     /// Big type over a run of slots.
     Title,
+    /// Each slot after the first opens as a geometric panel over the ones
+    /// already showing.
+    #[serde(rename = "shape-split")]
+    ShapeSplit,
+}
+
+/// How an effect relates to the slots it covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// Draws over its slots, which play and join as they would without it.
+    Overlay,
+    /// Composes its slots itself: the joints inside its range are its own,
+    /// so they must be cuts, and every slot plays until the effect covers it.
+    Covering,
 }
 
 /// What an effect accepts, checked when it is added and on every edit.
@@ -33,8 +53,8 @@ pub struct Limits {
 }
 
 impl EffectKind {
-    pub const ALL: [EffectKind; 1] = [EffectKind::Title];
-    pub const NAMES: &'static str = "title";
+    pub const ALL: [EffectKind; 2] = [EffectKind::Title, EffectKind::ShapeSplit];
+    pub const NAMES: &'static str = "title, shape-split";
 
     /// The effect named `name`, or the valid names.
     pub fn parse(name: &str) -> Result<EffectKind> {
@@ -46,20 +66,21 @@ impl EffectKind {
     pub fn id(self) -> &'static str {
         match self {
             EffectKind::Title => "title",
+            EffectKind::ShapeSplit => "shape-split",
         }
     }
 
     /// The newest params version this build draws.
     pub fn version(self) -> u32 {
         match self {
-            EffectKind::Title => 1,
+            EffectKind::Title | EffectKind::ShapeSplit => 1,
         }
     }
 
-    /// `overlay` draws over its slots; a covering effect would compose them.
-    pub fn role(self) -> &'static str {
+    pub fn role(self) -> Role {
         match self {
-            EffectKind::Title => "overlay",
+            EffectKind::Title => Role::Overlay,
+            EffectKind::ShapeSplit => Role::Covering,
         }
     }
 
@@ -69,6 +90,14 @@ impl EffectKind {
                 "Bold title (and optional accent-coloured subtitle) over a run of slots: words \
                  rise in from a clipped line, staggered, then leave upward just before the \
                  range ends; a dark gradient scrim keeps it legible; drawn inside the safe zone."
+            }
+            EffectKind::ShapeSplit => {
+                "Covering: composes its slots itself. The first slot fills the frame; each later \
+                 slot opens at its own reel start (its beat) as a geometric panel over the ones \
+                 already showing (a wedge, slanted slices, a shatter from the centre, an iris), \
+                 its footage settling from a slight zoom while a stroke draws along the new \
+                 split. Faces are kept inside their shapes where an arrangement allows. The \
+                 joints inside the range must be cuts."
             }
         }
     }
@@ -80,6 +109,11 @@ impl EffectKind {
                 slot_secs: 0.0..=12.0,
                 total_secs: 1.5..=12.0,
             },
+            EffectKind::ShapeSplit => Limits {
+                slots: 3..=10,
+                slot_secs: 0.25..=3.0,
+                total_secs: 0.75..=10.0,
+            },
         }
     }
 
@@ -87,6 +121,7 @@ impl EffectKind {
     pub fn params_schema(self) -> Value {
         let schema = match self {
             EffectKind::Title => schemars::schema_for!(TitleParams),
+            EffectKind::ShapeSplit => schemars::schema_for!(ShapeSplitParams),
         };
         serde_json::to_value(schema).expect("a schema serializes")
     }
@@ -95,6 +130,7 @@ impl EffectKind {
     pub(crate) fn module(self) -> &'static str {
         match self {
             EffectKind::Title => include_str!("../effects/title.js"),
+            EffectKind::ShapeSplit => include_str!("../effects/shape-split.js"),
         }
     }
 }
@@ -109,6 +145,7 @@ impl std::fmt::Display for EffectKind {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
     Title(TitleParams),
+    ShapeSplit(ShapeSplitParams),
 }
 
 impl Effect {
@@ -124,12 +161,18 @@ impl Effect {
                     serde_json::from_value(params).map_err(|e| invalid(format!("params: {e}")))?;
                 Ok(Effect::Title(p.checked().map_err(invalid)?))
             }
+            EffectKind::ShapeSplit => {
+                let p: ShapeSplitParams =
+                    serde_json::from_value(params).map_err(|e| invalid(format!("params: {e}")))?;
+                Ok(Effect::ShapeSplit(p.checked().map_err(invalid)?))
+            }
         }
     }
 
     pub fn kind(&self) -> EffectKind {
         match self {
             Effect::Title(_) => EffectKind::Title,
+            Effect::ShapeSplit(_) => EffectKind::ShapeSplit,
         }
     }
 
@@ -137,6 +180,35 @@ impl Effect {
     pub fn params_json(&self) -> Value {
         match self {
             Effect::Title(p) => serde_json::to_value(p).expect("params serialize"),
+            Effect::ShapeSplit(p) => serde_json::to_value(p).expect("params serialize"),
+        }
+    }
+
+    /// Refuse params that do not fit the range `first..=last`, e.g. a
+    /// shape-split `shapes` list of the wrong length.
+    fn check_range(&self, first: usize, last: usize) -> std::result::Result<(), String> {
+        match self {
+            Effect::Title(_) => Ok(()),
+            Effect::ShapeSplit(p) => p.check_range(first, last),
+        }
+    }
+
+    /// Fit the params to `first..=last`, the range a drop left: what no
+    /// longer fits is reset, and the note says what was.
+    pub fn fit_range(&mut self, first: usize, last: usize) -> Option<String> {
+        match self {
+            Effect::Title(_) => None,
+            Effect::ShapeSplit(p) => p.fit_range(first, last),
+        }
+    }
+
+    /// For each of a covering range's `slots`, the slot (its place in the
+    /// range) by whose end the effect has covered it for good, or `None`
+    /// when it shows until the range ends.
+    fn covered_by(&self, slots: usize, seed: u32) -> Vec<Option<usize>> {
+        match self {
+            Effect::Title(_) => vec![None; slots],
+            Effect::ShapeSplit(p) => p.covered_by(slots - 1, seed),
         }
     }
 
@@ -155,6 +227,7 @@ impl Effect {
                 };
                 format!("{:?}{sub} [{at}, {}]", p.text, p.accent)
             }
+            Effect::ShapeSplit(p) => p.describe(),
         }
     }
 }
@@ -244,13 +317,18 @@ impl TitleParams {
         if let Some(s) = &self.subtitle {
             check_text("subtitle", s)?;
         }
-        let hex = self.accent.strip_prefix('#').unwrap_or("");
-        if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(format!("accent {:?} is not a #rrggbb colour", self.accent));
-        }
-        self.accent = self.accent.to_ascii_lowercase();
+        self.accent = colour("accent", &self.accent)?;
         Ok(self)
     }
+}
+
+/// `value` as a lowercase `#rrggbb` colour, or why it is not one.
+fn colour(field: &str, value: &str) -> std::result::Result<String, String> {
+    let hex = value.strip_prefix('#').unwrap_or("");
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("{field} {value:?} is not a #rrggbb colour"));
+    }
+    Ok(value.to_ascii_lowercase())
 }
 
 /// Refuse text that is too long, holds control, format or private-use
@@ -364,6 +442,91 @@ impl From<EffectUse> for StoredEffect {
     }
 }
 
+/// One slot of a cut list as [`check`] sees it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SlotSpan {
+    /// Seconds on screen.
+    pub secs: f64,
+    /// Whether the joint into this slot is a cut.
+    pub cut_in: bool,
+}
+
+/// Check `effects` against a cut list: [`check_limits`], then the rules
+/// that depend on the joints and on the range itself. A covering effect's
+/// slots after its first must join with cuts (its shapes are those
+/// joints); the joint into its first slot and out of its last are free.
+/// Messages name the effect by its 1-based place.
+pub fn check(effects: &[EffectUse], slots: &[SlotSpan]) -> Result<()> {
+    let secs: Vec<f64> = slots.iter().map(|s| s.secs).collect();
+    check_limits(effects, &secs)?;
+    for (k, u) in effects.iter().enumerate() {
+        let kind = u.effect.kind();
+        let who = format!("effect {} ({kind})", k + 1);
+        let (first, last) = (u.first, u.last);
+        if kind.role() == Role::Covering
+            && let Some(s) = (first + 1..=last).find(|&s| !slots[s - 1].cut_in)
+        {
+            return Err(Error::InvalidEffect {
+                reason: format!(
+                    "{who}: slot {s} joins slot {} with a transition that is not a cut; inside \
+                     a {kind} (slots {first}-{last}) slots {}-{last} must be cuts (the shapes \
+                     are the joints): make slot {s}'s transition a cut, or move the effect",
+                    s - 1,
+                    first + 1
+                ),
+            });
+        }
+        u.effect
+            .check_range(first, last)
+            .map_err(|reason| Error::InvalidEffect {
+                reason: format!("{who}: {reason}"),
+            })?;
+    }
+    Ok(())
+}
+
+/// The seconds each slot must play past its visible end so that every slot
+/// of a covering range stays on screen until the effect covers it for good
+/// with later slots, and the slots still showing at the range's end last
+/// through the joint out of it. A slot covered by the end of slot `c` holds
+/// the seconds of the slots after it up to `c`; one still showing holds
+/// those up to the range's last slot `last` (0-based) plus `out(last)`, the
+/// last slot's overlap into the slot after the range (0 for a cut, or when
+/// the range ends the reel); so the last slot's hold is exactly
+/// `out(last)`. 0 outside covering ranges. `effects` must have passed
+/// [`check`] against a cut list of `secs`.
+pub fn holds(effects: &[EffectUse], secs: &[f64], out: impl Fn(usize) -> f64) -> Vec<f64> {
+    let mut hold = vec![0.0; secs.len()];
+    for u in effects
+        .iter()
+        .filter(|u| u.effect.kind().role() == Role::Covering)
+    {
+        let range = u.first - 1..u.last;
+        // Seconds from the range's start to the end of each of its slots.
+        let ends: Vec<f64> = secs[range.clone()]
+            .iter()
+            .scan(0.0, |t, &s| {
+                *t += s;
+                Some(*t)
+            })
+            .collect();
+        let end = *ends.last().expect("a covering range has slots");
+        let overlap = out(u.last - 1);
+        for (m, c) in u
+            .effect
+            .covered_by(range.len(), u.seed)
+            .into_iter()
+            .enumerate()
+        {
+            hold[range.start + m] = match c {
+                Some(c) => ends[c] - ends[m],
+                None => end - ends[m] + overlap,
+            };
+        }
+    }
+    hold
+}
+
 /// Every range of `effects` is a real range inside a cut list of `n`
 /// slots. This is all an edit needs before carrying the ranges through its
 /// drops; lengths and limits are checked on the result by [`check`].
@@ -394,7 +557,7 @@ pub fn check_ranges(effects: &[EffectUse], n: usize) -> Result<()> {
 /// range inside the list ([`check_ranges`]), at most one effect per slot,
 /// and each effect's own [`Limits`]. Messages name the effect by its
 /// 1-based place.
-pub fn check(effects: &[EffectUse], slot_secs: &[f64]) -> Result<()> {
+pub fn check_limits(effects: &[EffectUse], slot_secs: &[f64]) -> Result<()> {
     let invalid = |reason: String| Err(Error::InvalidEffect { reason });
     let n = slot_secs.len();
     check_ranges(effects, n)?;
@@ -494,7 +657,9 @@ mod tests {
 
     #[test]
     fn title_params_take_defaults_and_normalise() {
-        let Effect::Title(p) = title(json!({"text": "  Kashmir ", "subtitle": ""})).unwrap();
+        let Effect::Title(p) = title(json!({"text": "  Kashmir ", "subtitle": ""})).unwrap() else {
+            panic!("not a title")
+        };
         assert_eq!(p.text, "Kashmir");
         assert_eq!(p.subtitle, None);
         assert_eq!(p.position, Position::Centre);
@@ -502,7 +667,9 @@ mod tests {
         let Effect::Title(p) = title(json!({
             "text": "Kashmir", "subtitle": "2026", "position": "center", "accent": "#FFAA00"
         }))
-        .unwrap();
+        .unwrap() else {
+            panic!("not a title")
+        };
         assert_eq!(p.position, Position::Centre);
         assert_eq!(p.accent, "#ffaa00");
         assert_eq!(p.subtitle.as_deref(), Some("2026"));
@@ -600,10 +767,17 @@ mod tests {
         assert!(with("extra", json!(1)).contains("unknown field `extra`"));
     }
 
+    /// A cut list of `secs` joined by cuts.
+    fn cuts(secs: &[f64]) -> Vec<SlotSpan> {
+        secs.iter()
+            .map(|&secs| SlotSpan { secs, cut_in: true })
+            .collect()
+    }
+
     #[test]
     fn check_refuses_bad_ranges_overlaps_and_limits_naming_the_effect() {
         let secs = [1.0; 13];
-        check(&[use_of(2, 3), use_of(4, 5)], &secs[..5]).unwrap();
+        check(&[use_of(2, 3), use_of(4, 5)], &cuts(&secs[..5])).unwrap();
         for (uses, n, want) in [
             (vec![use_of(0, 1)], 4, "effect 1 (title): first is 0"),
             (
@@ -628,15 +802,15 @@ mod tests {
                 "effect 1 (title): slots 1-1 run 1.00 s",
             ),
         ] {
-            let got = reason(check(&uses, &secs[..n]).unwrap_err());
+            let got = reason(check(&uses, &cuts(&secs[..n])).unwrap_err());
             assert!(got.contains(want), "{got}");
         }
-        let got = reason(check(&[use_of(1, 2)], &[7.0, 6.0]).unwrap_err());
+        let got = reason(check(&[use_of(1, 2)], &cuts(&[7.0, 6.0])).unwrap_err());
         assert!(
             got.contains("slots 1-2 run 13.00 s; a title needs 1.5 to 12 s"),
             "{got}"
         );
-        let got = reason(check(&[use_of(1, 1)], &[13.0]).unwrap_err());
+        let got = reason(check(&[use_of(1, 1)], &cuts(&[13.0])).unwrap_err());
         assert!(
             got.contains("effect 1 (title): slot 1 runs 13.00 s"),
             "{got}"
@@ -652,11 +826,194 @@ mod tests {
         assert_eq!(s["required"], json!(["text"]), "{s}");
     }
 
+    fn split(params: Value) -> Result<Effect> {
+        Effect::new(EffectKind::ShapeSplit, params)
+    }
+
+    fn split_over(first: usize, last: usize, params: Value) -> EffectUse {
+        EffectUse {
+            effect: split(params).unwrap(),
+            first,
+            last,
+            seed: 0,
+        }
+    }
+
+    #[test]
+    fn shape_split_params_take_defaults_and_normalise() {
+        let Effect::ShapeSplit(p) = split(json!({})).unwrap() else {
+            panic!("not a shape-split")
+        };
+        assert_eq!(
+            (p.shapes, p.stroke, p.stroke_colour.as_str()),
+            (None, true, "#ffffff")
+        );
+        let Effect::ShapeSplit(p) = split(json!({
+            "shapes": ["wedge", "slice", "shatter", "iris"], "stroke": false,
+            "stroke_colour": "#FFD166"
+        }))
+        .unwrap() else {
+            panic!("not a shape-split")
+        };
+        assert_eq!(
+            p.shapes,
+            Some(vec![
+                Shape::Wedge,
+                Shape::Slice,
+                Shape::Shatter,
+                Shape::Iris
+            ])
+        );
+        assert!(!p.stroke);
+        assert_eq!(p.stroke_colour, "#ffd166");
+        // Stored as given, and read back the same.
+        let u = split_over(2, 6, json!({"shapes": ["wedge", "slice", "slice", "iris"]}));
+        let v = serde_json::to_value(&u).unwrap();
+        assert_eq!(v["effect"], "shape-split");
+        assert_eq!(
+            v["params"],
+            json!({"shapes": ["wedge", "slice", "slice", "iris"], "stroke": true,
+                   "stroke_colour": "#ffffff"})
+        );
+        assert_eq!(serde_json::from_value::<EffectUse>(v).unwrap(), u);
+    }
+
+    #[test]
+    fn bad_shape_split_params_name_the_effect_and_the_field() {
+        for (params, want) in [
+            (
+                json!({"shapes": ["star"]}),
+                "shapes: unknown variant `star`",
+            ),
+            (json!({"shapes": "wedge"}), "shapes: invalid type"),
+            (json!({"shapes": ["wedge"]}), "shapes lists 1 shape(s)"),
+            (
+                json!({"shapes": vec!["slice"; 10]}),
+                "shapes lists 10 shape(s)",
+            ),
+            (
+                json!({"stroke_colour": "white"}),
+                "stroke_colour \"white\" is not a #rrggbb colour",
+            ),
+            (json!({"stroke": "yes"}), "stroke: invalid type"),
+            (json!({"colour": "#fff"}), "unknown field `colour`"),
+        ] {
+            let got = reason(split(params.clone()).unwrap_err());
+            assert!(got.starts_with("shape-split: "), "{params}: {got}");
+            assert!(got.contains(want), "{params}: {got}");
+        }
+    }
+
+    #[test]
+    fn a_covering_range_needs_cuts_inside_but_not_into_it() {
+        let mut slots = cuts(&[1.0; 7]);
+        let fx = [split_over(2, 6, json!({}))];
+        check(&fx, &slots).unwrap();
+        // Into the range (slot 2) and out of it (slot 7): free.
+        slots[1].cut_in = false;
+        slots[6].cut_in = false;
+        check(&fx, &slots).unwrap();
+        slots[3].cut_in = false;
+        let got = reason(check(&fx, &slots).unwrap_err());
+        assert!(
+            got.contains(
+                "effect 1 (shape-split): slot 4 joins slot 3 with a transition that is not a cut"
+            ),
+            "{got}"
+        );
+        assert!(got.contains("slots 3-6 must be cuts"), "{got}");
+        // An overlay does not mind.
+        check(&[use_of(2, 6)], &slots).unwrap();
+    }
+
+    #[test]
+    fn shape_split_limits_and_shapes_list_are_checked_against_the_range() {
+        let ok = |secs: &[f64], first: usize, last: usize, params: Value| {
+            check(&[split_over(first, last, params)], &cuts(secs))
+        };
+        ok(&[1.0; 5], 1, 3, json!({})).unwrap();
+        ok(&[0.25, 0.25, 0.25], 1, 3, json!({})).unwrap();
+        ok(&[3.0, 3.0, 3.0, 1.0], 1, 4, json!({})).unwrap();
+        for (secs, first, last, params, want) in [
+            (
+                vec![1.0; 5],
+                2,
+                3,
+                json!({}),
+                "covers 2 slots (2-3); a shape-split covers 3 to 10",
+            ),
+            (vec![1.0; 12], 1, 11, json!({}), "covers 11 slots"),
+            (
+                vec![1.0, 0.2, 1.0],
+                1,
+                3,
+                json!({}),
+                "slot 2 runs 0.20 s; a shape-split's slots run 0.25 to 3 s",
+            ),
+            (vec![1.0, 3.5, 1.0], 1, 3, json!({}), "slot 2 runs 3.50 s"),
+            (
+                vec![3.0, 3.0, 3.0, 2.0],
+                1,
+                4,
+                json!({}),
+                "slots 1-4 run 11.00 s; a shape-split needs 0.75 to 10 s",
+            ),
+            (
+                vec![1.0; 6],
+                2,
+                6,
+                json!({"shapes": ["wedge", "slice", "iris"]}),
+                "effect 1 (shape-split): shapes lists 3 shape(s); slots 2-6 open 4 (one per slot after the first)",
+            ),
+        ] {
+            let got = reason(ok(&secs, first, last, params).unwrap_err());
+            assert!(got.contains(want), "{got}");
+        }
+    }
+
+    #[test]
+    fn holds_run_each_covering_slot_until_covered_and_the_last_group_through_its_joint_out() {
+        let secs = [1.0, 0.5, 0.75, 1.25, 2.0];
+        let out = |last: usize| {
+            assert_eq!(last, 3, "only the range's last slot is asked");
+            0.4
+        };
+        let near = |got: &[f64], want: [f64; 5]| {
+            assert!(
+                got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-12),
+                "{got:?}, want {want:?}"
+            );
+        };
+        // A wedge then a slice: the base plays until the wedge's slot ends,
+        // the wedge until the slice's, and the slice through the joint out.
+        let fx = [use_of(1, 1), split_over(2, 4, json!({}))];
+        let got = holds(&fx, &secs, out);
+        near(&got, [0.0, 0.75, 1.25, 0.4, 0.0]);
+        // The last slot's hold is its overlap out, exactly.
+        assert_eq!(got[3], 0.4);
+        // Without an overlap out, the last slot holds nothing.
+        assert_eq!(holds(&fx, &secs, |_| 0.0)[3], 0.0);
+        // Two slices are one group: the base plays to the range's end, and
+        // both slices through the joint out.
+        let fx = [split_over(2, 4, json!({"shapes": ["slice", "slice"]}))];
+        near(&holds(&fx, &secs, out), [0.0, 2.0, 1.65, 0.4, 0.0]);
+    }
+
     #[test]
     fn names_parse_and_list() {
         assert_eq!(EffectKind::parse("title").unwrap(), EffectKind::Title);
+        assert_eq!(
+            EffectKind::parse("shape-split").unwrap(),
+            EffectKind::ShapeSplit
+        );
+        assert_eq!(EffectKind::ShapeSplit.role(), Role::Covering);
+        assert_eq!(EffectKind::Title.role(), Role::Overlay);
+        let s = EffectKind::ShapeSplit.params_schema();
+        assert!(s["properties"]["shapes"].is_object(), "{s}");
+        assert!(s["properties"]["stroke_colour"].is_object(), "{s}");
+        assert_eq!(s["additionalProperties"], json!(false), "{s}");
         let e = reason(EffectKind::parse("sparkle").unwrap_err());
-        assert!(e.contains("valid: title"), "{e}");
+        assert!(e.contains("valid: title, shape-split"), "{e}");
         assert_eq!(
             EffectKind::ALL.map(EffectKind::id).join(", "),
             EffectKind::NAMES
