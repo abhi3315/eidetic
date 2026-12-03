@@ -1329,7 +1329,9 @@ pub fn prepare_segment(
     codec: SegmentCodec,
     dir: &Path,
 ) -> Result<(PathBuf, f64)> {
-    let slot = &slots[i];
+    let slot = slots
+        .get(i)
+        .with_context(|| format!("no slot {} in a cut list of {}", i + 1, slots.len()))?;
     // Once per video slot: its length bounds the overlap, its transfer
     // decides the tone map.
     let probe = probe_video(slot);
@@ -4630,6 +4632,58 @@ mod tests {
             "{what}: range {:?}",
             info.range
         );
+    }
+
+    #[test]
+    fn a_prores_last_slot_with_the_tail_fade_encodes_bt709() {
+        let media = tempfile::tempdir().unwrap();
+        let (Some(sdr), Some(photo)) = (
+            synthetic_clip(media.path(), false),
+            synthetic_photo(media.path()),
+        ) else {
+            eprintln!("skipping: ffmpeg/ffprobe not installed");
+            return;
+        };
+        let slots = vec![
+            photo_slot(photo),
+            Slot {
+                source: sdr,
+                duration: 1.0,
+                ..video_at(AssetId::new(), 0.5)
+            },
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let ffmpeg = eidetic_ingest::video::ffmpeg().unwrap();
+        // The music reel's ending: the last slot fades out with the audio.
+        let (path, _) = prepare_segment(
+            ffmpeg,
+            &slots,
+            1,
+            (180, 320),
+            Fit::Cover,
+            Look::Natural,
+            0.0,
+            true,
+            SegmentCodec::ProRes,
+            dir.path(),
+        )
+        .unwrap();
+        assert_bt709_prores(&segment_info(&path), "faded last slot");
+        // Past the end of the list is an error, not a panic.
+        let err = prepare_segment(
+            ffmpeg,
+            &slots,
+            2,
+            (180, 320),
+            Fit::Cover,
+            Look::Natural,
+            0.0,
+            false,
+            SegmentCodec::ProRes,
+            dir.path(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("no slot 3"), "{err}");
     }
 
     #[test]

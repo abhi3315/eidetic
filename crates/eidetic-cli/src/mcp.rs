@@ -707,8 +707,13 @@ impl EideticMcp {
             let path = PathBuf::from(&p.project);
             let proj = ReelProject::load_untrusted(&path).await?;
             let first = p.first.unwrap_or(1) as usize;
-            let sheet =
-                preview::contact_sheet(&proj, first, &self.config.paths.library_dir).await?;
+            let sheet = preview::contact_sheet(
+                &proj,
+                first,
+                &self.config.paths.library_dir,
+                &self.config.paths.cache_dir,
+            )
+            .await?;
             let last = sheet.tiles.last().map_or(first, |t| t.n);
             let total = proj.slots.len();
             let meta = json!({
