@@ -1085,9 +1085,9 @@ pub struct Publish<'a> {
 /// joints it cannot draw, before any segment is encoded. A failed
 /// effects-engine render keeps its `comp-*` composition under
 /// `<cache_dir>/render/`, named in the error and safe to delete. There the
-/// slots of a covering effect's range are prepared to play to the range's
-/// end, the faces in them are placed for the effect, and the music's tail
-/// fade is drawn in the composition.
+/// slots of a covering effect's range are prepared to play until the effect
+/// covers them, the faces in them are placed for the effect, and the
+/// music's tail fade is drawn in the composition.
 ///
 /// Returns notes on what the effects could not do as asked (a face a
 /// shape-split could not keep inside its shape); none from ffmpeg.
@@ -4882,10 +4882,10 @@ mod tests {
         Some(path)
     }
 
-    /// A slot inside a covering range plays on to the range's end: held
-    /// 2 s past its 0.5 s, from a clip with only 0.5 s more footage, it
-    /// repeats its last frame (the colour, not black) to the end, in both
-    /// segment codecs.
+    /// A slot inside a covering range plays on past its end: held 2 s past
+    /// its 0.5 s, from a clip with only 0.5 s more footage, it repeats its
+    /// last frame (the colour, not black) to the end, in both segment
+    /// codecs.
     #[test]
     fn a_held_segment_repeats_its_last_frame_past_its_footage() {
         let media = tempfile::tempdir().unwrap();

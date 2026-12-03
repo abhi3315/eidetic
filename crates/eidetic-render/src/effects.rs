@@ -7,7 +7,7 @@
 //! range of base-track slots; [`check`] is the one rule set projects and
 //! timelines share. An overlay draws over its slots; a covering effect
 //! composes them itself, so its inner joints must be cuts and every slot in
-//! its range keeps playing until the range ends ([`holds`]).
+//! its range keeps playing until the effect covers it ([`holds`]).
 
 use crate::{Error, Result};
 use schemars::JsonSchema;
@@ -37,7 +37,7 @@ pub enum Role {
     /// Draws over its slots, which play and join as they would without it.
     Overlay,
     /// Composes its slots itself: the joints inside its range are its own,
-    /// so they must be cuts, and every slot plays until the range ends.
+    /// so they must be cuts, and every slot plays until the effect covers it.
     Covering,
 }
 
@@ -199,6 +199,16 @@ impl Effect {
         match self {
             Effect::Title(_) => None,
             Effect::ShapeSplit(p) => p.fit_range(first, last),
+        }
+    }
+
+    /// For each of a covering range's `slots`, the slot (its place in the
+    /// range) by whose end the effect has covered it for good, or `None`
+    /// when it shows until the range ends.
+    fn covered_by(&self, slots: usize, seed: u32) -> Vec<Option<usize>> {
+        match self {
+            Effect::Title(_) => vec![None; slots],
+            Effect::ShapeSplit(p) => p.covered_by(slots - 1, seed),
         }
     }
 
@@ -476,23 +486,42 @@ pub fn check(effects: &[EffectUse], slots: &[SlotSpan]) -> Result<()> {
 }
 
 /// The seconds each slot must play past its visible end so that every slot
-/// of a covering range stays on screen until the range ends and through
-/// the joint out of it. For slot `i` of a range ending with slot `last`
-/// (0-based) that is the seconds of the slots after `i` in the range plus
-/// `out(last)`, the last slot's overlap into the slot after the range (0
-/// for a cut, or when the range ends the reel); so the last slot's hold is
-/// exactly `out(last)`. 0 outside covering ranges. `effects` must have
-/// passed [`check`] against a cut list of `secs`.
+/// of a covering range stays on screen until the effect covers it for good
+/// with later slots, and the slots still showing at the range's end last
+/// through the joint out of it. A slot covered by the end of slot `c` holds
+/// the seconds of the slots after it up to `c`; one still showing holds
+/// those up to the range's last slot `last` (0-based) plus `out(last)`, the
+/// last slot's overlap into the slot after the range (0 for a cut, or when
+/// the range ends the reel); so the last slot's hold is exactly
+/// `out(last)`. 0 outside covering ranges. `effects` must have passed
+/// [`check`] against a cut list of `secs`.
 pub fn holds(effects: &[EffectUse], secs: &[f64], out: impl Fn(usize) -> f64) -> Vec<f64> {
     let mut hold = vec![0.0; secs.len()];
     for u in effects
         .iter()
         .filter(|u| u.effect.kind().role() == Role::Covering)
     {
-        let mut after = out(u.last - 1);
-        for i in (u.first - 1..u.last).rev() {
-            hold[i] = after;
-            after += secs[i];
+        let range = u.first - 1..u.last;
+        // Seconds from the range's start to the end of each of its slots.
+        let ends: Vec<f64> = secs[range.clone()]
+            .iter()
+            .scan(0.0, |t, &s| {
+                *t += s;
+                Some(*t)
+            })
+            .collect();
+        let end = *ends.last().expect("a covering range has slots");
+        let overlap = out(u.last - 1);
+        for (m, c) in u
+            .effect
+            .covered_by(range.len(), u.seed)
+            .into_iter()
+            .enumerate()
+        {
+            hold[range.start + m] = match c {
+                Some(c) => ends[c] - ends[m],
+                None => end - ends[m] + overlap,
+            };
         }
     }
     hold
@@ -930,23 +959,31 @@ mod tests {
     }
 
     #[test]
-    fn holds_run_every_covering_slot_to_the_range_end_and_through_its_joint_out() {
+    fn holds_run_each_covering_slot_until_covered_and_the_last_group_through_its_joint_out() {
         let secs = [1.0, 0.5, 0.75, 1.25, 2.0];
-        let fx = [use_of(1, 1), split_over(2, 4, json!({}))];
         let out = |last: usize| {
             assert_eq!(last, 3, "only the range's last slot is asked");
             0.4
         };
+        let near = |got: &[f64], want: [f64; 5]| {
+            assert!(
+                got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-12),
+                "{got:?}, want {want:?}"
+            );
+        };
+        // A wedge then a slice: the base plays until the wedge's slot ends,
+        // the wedge until the slice's, and the slice through the joint out.
+        let fx = [use_of(1, 1), split_over(2, 4, json!({}))];
         let got = holds(&fx, &secs, out);
-        let want = [0.0, 2.4, 1.65, 0.4, 0.0];
-        assert!(
-            got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-12),
-            "{got:?}"
-        );
+        near(&got, [0.0, 0.75, 1.25, 0.4, 0.0]);
         // The last slot's hold is its overlap out, exactly.
         assert_eq!(got[3], 0.4);
         // Without an overlap out, the last slot holds nothing.
         assert_eq!(holds(&fx, &secs, |_| 0.0)[3], 0.0);
+        // Two slices are one group: the base plays to the range's end, and
+        // both slices through the joint out.
+        let fx = [split_over(2, 4, json!({"shapes": ["slice", "slice"]}))];
+        near(&holds(&fx, &secs, out), [0.0, 2.0, 1.65, 0.4, 0.0]);
     }
 
     #[test]

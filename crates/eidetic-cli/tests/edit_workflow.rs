@@ -3677,6 +3677,14 @@ fn render_tool_takes_an_engine_and_reports_it() {
 /// An "installed" engine in a hermetic home whose CLI is the ES module
 /// `entry_js`: what `eidetic engine install` leaves, as far as the render
 /// can tell.
+/// The composition a failed effects render kept, as its error names it.
+fn kept_composition(err: &str) -> PathBuf {
+    err.split_once("kept at ")
+        .and_then(|(_, rest)| rest.split_once(" (safe to delete"))
+        .map(|(path, _)| PathBuf::from(path))
+        .unwrap_or_else(|| panic!("no composition named in: {err}"))
+}
+
 fn stub_engine(home: &Path, entry_js: &str) {
     let pkg = home.join(format!(
         "eidetic-cache/engine/hyperframes-{}",
@@ -3721,11 +3729,7 @@ fn a_failed_effects_render_keeps_the_reel_and_names_its_composition() {
 
     let err = render(&mut mcp).unwrap_err();
     assert!(!err.contains("not installed"), "{err}");
-    let kept = err
-        .split_once("kept at ")
-        .and_then(|(_, rest)| rest.split_once(" (safe to delete"))
-        .map(|(path, _)| PathBuf::from(path))
-        .unwrap_or_else(|| panic!("no composition named in: {err}"));
+    let kept = kept_composition(&err);
     assert!(kept.join("index.html").is_file(), "{err}");
     assert_eq!(listing(&kept.join("assets")), ["000.mov", "001.mov"]);
     assert_eq!(bytes(&output), reel, "a failed render replaced the reel");
@@ -3753,6 +3757,66 @@ fn a_failed_effects_render_keeps_the_reel_and_names_its_composition() {
     assert_eq!(bytes(&output), reel);
     assert_eq!(render_litter(dir), Vec::<String>::new());
     assert_eq!(render_dir_listing(dir), Vec::<String>::new());
+}
+
+/// An effects render with music hands the engine each slot of a
+/// shape-split held until a later group has opened over it, and leaves the
+/// tail fade to the composition rather than the last segment. The failing
+/// stub keeps the composition to read.
+#[test]
+fn an_effects_render_holds_each_covered_slot_and_fades_in_the_composition() {
+    if eidetic_ingest::video::ffmpeg().is_none() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let home = scratch();
+    let dir = home.path();
+    let clips = solid_clips(dir);
+    // Five 1 s slots, the last one red.
+    let slots: Vec<SlotSpec> = (0..5)
+        .map(|i| clip_slot(&clips[i % 4], 1.0, json!("cut")))
+        .collect();
+    let project = write_project(dir, (320, 180), "pad", &slots);
+    let track = dir.join("track.wav");
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=44100:duration=6",
+        track.to_str().unwrap(),
+    ]);
+    let mut v = saved(&project);
+    v["version"] = json!(4);
+    v["audio"] = json!(track);
+    v["effects"] = json!([{"effect": "shape-split", "version": 1, "first": 2, "last": 5,
+                           "params": {"shapes": ["wedge", "slice", "slice"]}}]);
+    std::fs::write(&project, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    stub_engine(dir, "process.exit(3);\n");
+
+    let mut mcp = Mcp::start(dir);
+    let err = mcp
+        .call(
+            "render",
+            json!({"project": project.to_str().unwrap(), "engine": "hyperframes"}),
+        )
+        .unwrap_err();
+    let kept = kept_composition(&err);
+    let html = std::fs::read_to_string(kept.join("index.html")).unwrap();
+    let durations: Vec<&str> = html
+        .match_indices("data-duration=\"")
+        .map(|(at, m)| {
+            let rest = &html[at + m.len()..];
+            &rest[..rest.find('"').unwrap()]
+        })
+        .collect();
+    // The reel, then each video: the base until the wedge's slot ends, the
+    // wedge until the slices' end, the slices to the reel's end.
+    assert_eq!(durations, ["5", "1", "2", "3", "2", "1"], "{html}");
+    assert!(html.contains("<div id=\"tail\""), "{html}");
+    // The last segment is not faded: its last frame is still red.
+    let last = pixel_at_frame(&kept.join("assets/004.mov"), 29, 160, 90);
+    assert!(near(last, RGB_RED, 12), "the last segment ends at {last:?}");
+    std::fs::remove_dir_all(&kept).unwrap();
 }
 
 #[cfg(unix)]
@@ -4400,8 +4464,8 @@ fn a_title_draws_only_inside_its_range_and_safe_zone_identically_twice() {
 }
 
 /// A shape-split over slots 2-6 of six 1 s slots, each a solid colour from
-/// a 2 s clip (so the slots held to the range's end run out of footage and
-/// hold their last frame): each slot shows only from its own reel start,
+/// a 2 s clip (so the slots held longest run out of footage and hold their
+/// last frame): each slot shows only from its own reel start,
 /// fills its final shape once opened, and grows from where its shape
 /// starts; two renders give the same frames; nothing in the range is black;
 /// with music only the composition's tail fade is.

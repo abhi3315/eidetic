@@ -2457,9 +2457,9 @@ pub async fn apply_ops(
         )
     };
     // Ranges and lengths in the original numbering first (anchoring needs
-    // ranges inside the list); the rules that depend on order, joints and
-    // the final range only once the drops and the reorder are applied, so
-    // an edit that ends valid is never refused on the way.
+    // ranges inside the list), so slot counts and seconds must fit both
+    // before and after the edit; the rules that depend on order, joints and
+    // the shapes list only once the drops and the reorder are applied.
     let secs: Vec<f64> = proj.slots.iter().map(|s| s.duration).collect();
     effects::check_limits(&fx, &secs).map_err(refused)?;
     let (fx, fx_notes) = anchor_effects(fx, n, &order)?;

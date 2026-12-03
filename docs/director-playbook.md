@@ -170,9 +170,13 @@ each new split. It is the drop treatment.
   slot's face stays inside its own shape; the iris opens around the face.
   When no arrangement can hold every face (two faces on the same side for
   two slices), the render's `notes` name the slot: swap one of them or
-  reorder inside the range.
+  reorder inside the range. Only video slots with a detected face are
+  placed, by where the face sits across the frame (its height is
+  assumed); photos and clips turned a quarter keep the default shapes and
+  never get a note, so check those on a preview.
 - **Slot order is beat order.** Each slot's footage keeps playing until
-  the range ends; footage that runs out holds its last frame.
+  later shapes have opened over it in full (the last ones until the range
+  ends); footage that runs out holds its last frame.
 - **It needs the effects engine** (`eidetic engine install`). Never remove
   it just to make the ffmpeg engine render: ask the human to install the
   engine instead.

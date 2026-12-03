@@ -189,6 +189,24 @@ impl ShapeSplitParams {
             _ => default_shapes(openings, seed),
         }
     }
+
+    /// For each of the `openings + 1` slots of a range, the slot (its place
+    /// in the range) by whose end the next group has opened in full over
+    /// it, so nothing of it shows from then on; `None` for the last group's
+    /// slots, which show until the range ends. The first slot is covered by
+    /// the first group, each group's slots by the group after it.
+    pub fn covered_by(&self, openings: usize, seed: u32) -> Vec<Option<usize>> {
+        let mut out = vec![None; openings + 1];
+        let mut under = 0..1;
+        for r in runs(&self.shapes_for(openings, seed)) {
+            let last = r.at + r.len;
+            for m in under {
+                out[m] = Some(last);
+            }
+            under = r.at + 1..last + 1;
+        }
+        out
+    }
 }
 
 /// The prototype's progression for `n` openings: a wedge, a run of slices,
@@ -288,6 +306,13 @@ pub struct Layout {
     /// slot's final shape in the arrangement chosen for its group.
     pub unplaced: Vec<usize>,
 }
+
+/// The height (percent of the frame, from the top) a slot's face is placed
+/// at: a segment knows its face only by its horizontal place, so every face
+/// is assumed at this height.
+pub const FACE_Y: f64 = 40.0;
+/// The stroke's width in pixels at 1080x1920, scaled with smaller frames.
+pub const STROKE_PX: f64 = 7.0;
 
 /// Seconds a polygon takes to open (expo-out).
 pub const POLYGON_SECS: f64 = 0.32;
@@ -679,6 +704,32 @@ mod tests {
                 assert!(r.iter().all(|r| r.len <= r.shape.run_max()), "{s:?}");
             }
         }
+    }
+
+    #[test]
+    fn each_slot_is_covered_by_the_end_of_the_group_after_it() {
+        use serde_json::json;
+        let params =
+            |v: serde_json::Value| -> ShapeSplitParams { serde_json::from_value(v).unwrap() };
+        // The base under the wedge, the wedge under the slices, the slices
+        // under the iris; the iris shows to the end.
+        let p = params(json!({"shapes": ["wedge", "slice", "slice", "iris"]}));
+        assert_eq!(
+            p.covered_by(4, 0),
+            [Some(1), Some(3), Some(4), Some(4), None]
+        );
+        // One group: the base is covered as it completes, the group never.
+        let p = params(json!({"shapes": ["slice", "slice", "slice"]}));
+        assert_eq!(p.covered_by(3, 0), [Some(3), None, None, None]);
+        // Four slices are two groups.
+        let p = params(json!({"shapes": ["slice", "slice", "slice", "slice"]}));
+        assert_eq!(
+            p.covered_by(4, 0),
+            [Some(3), Some(4), Some(4), Some(4), None]
+        );
+        // Without a list, the seed's shapes (a wedge, then a slice).
+        let p = params(json!({}));
+        assert_eq!(p.covered_by(2, 0), [Some(1), Some(2), None]);
     }
 
     #[test]

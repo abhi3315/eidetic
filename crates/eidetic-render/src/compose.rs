@@ -15,8 +15,9 @@
 //! `renderAt(t)`.
 //!
 //! A covering effect owns its range's panels: they sit in one group inside
-//! the stage (`g<k>`), each video on its own track from its reel start to
-//! the range's end (and through the joint out of it), and the effect sets
+//! the stage (`g<k>`), each video on its own track from its reel start
+//! until the effect covers it (the last ones through the range's end and
+//! the joint out of it), and the effect sets
 //! their clip-path, z order and scale. The joints into and out of the range
 //! act on the group as one layer. A timeline with a tail fade (`fade_out`)
 //! gets a black layer between the stage and the effects layer that fades
@@ -56,8 +57,9 @@ pub struct Segment {
     /// Seconds on screen: alone, plus the joint into it.
     pub visible: f64,
     /// Seconds rendered past `visible`: the media the joint into the next
-    /// segment consumes, or, inside a covering effect's range, the hold to
-    /// the range's end (see [`effects::holds`]) when that is longer.
+    /// segment consumes, or, inside a covering effect's range, the hold
+    /// until the effect covers it (see [`effects::holds`]) when that is
+    /// longer.
     pub extra: f64,
     /// The joint into this segment. Its length is the previous segment's
     /// `extra`; with none (the first segment, or no overlap media) it is a
@@ -193,8 +195,8 @@ fn validate(t: &Timeline) -> Result<()> {
             // A hair of slack: holds are sums of slot lengths.
             if s.extra < hold - 1e-9 {
                 return invalid(format!(
-                    "segment {} runs {:.3} s past its end, but inside {} it plays to the \
-                     end of the range, {hold:.3} s on",
+                    "segment {} runs {:.3} s past its end, but inside {} it plays until \
+                     the effect covers it, {hold:.3} s on",
                     u.first + i,
                     s.extra,
                     u.name(k + 1),
@@ -434,7 +436,7 @@ fn shape_split_parts(
     let segs = &t.segments[range.clone()];
     let points: Vec<Option<shape_split::Pt>> = segs
         .iter()
-        .map(|s| s.focus.map(|x| [x * 100.0, 40.0]))
+        .map(|s| s.focus.map(|x| [x * 100.0, shape_split::FACE_Y]))
         .collect();
     let visible: Vec<f64> = segs.iter().map(|s| s.visible).collect();
     let layout = shape_split::layout(
@@ -461,7 +463,7 @@ fn shape_split_parts(
         ));
     }
     let (w, h) = (t.width, t.height);
-    let width = 7.0 * (f64::from(w) / 1080.0).min(f64::from(h) / 1920.0);
+    let width = shape_split::STROKE_PX * (f64::from(w) / 1080.0).min(f64::from(h) / 1920.0);
     let colour = &p.stroke_colour;
     let mut svg = String::new();
     let mut line = 0;
@@ -1567,8 +1569,9 @@ console.log(JSON.stringify(out));
             fx(&read(&comp.path().join("index.html")))[0]["openings"][1]["to"].clone()
         };
         let (right, left) = (first_slice(0.85), first_slice(0.15));
-        assert!(holds_point(&right, [85.0, 40.0]), "{right}");
-        assert!(holds_point(&left, [15.0, 40.0]), "{left}");
+        let y = crate::effects::shape_split::FACE_Y;
+        assert!(holds_point(&right, [85.0, y]), "{right}");
+        assert!(holds_point(&left, [15.0, y]), "{left}");
         let mirror: Vec<[f64; 2]> = serde_json::from_value::<Vec<[f64; 2]>>(left)
             .unwrap()
             .into_iter()
@@ -1606,9 +1609,10 @@ console.log(JSON.stringify(out));
             t
         };
         for (n, (t, want)) in [
+            // The wedge's slot 3 plays until the slice's slot 4 ends.
             (
-                with(&|t| t.segments[2].extra = 2.5),
-                "segment 3 runs 2.500 s past its end",
+                with(&|t| t.segments[2].extra = 0.5),
+                "segment 3 runs 0.500 s past its end",
             ),
             (with(&|t| t.fade_out = 7.5), "the tail fade lasts 7.5 s"),
             (
@@ -1639,10 +1643,14 @@ console.log(JSON.stringify(out));
 
     /// Per time: every panel's clip-path, z-index and opacity, the group's
     /// opacity and transform, the second panel's video transform, the
-    /// stroke layer's visibility and the tail's opacity.
+    /// stroke layer's visibility, the wedge's stroke (dash offset, opacity),
+    /// the iris ring (radius, opacity) and the tail's opacity.
     const SPLIT: &str = "({clip:hPanels.map(p=>p.style.clipPath??null),z:hPanels.map(p=>p.style.zIndex??null),\
         o:hPanels.map(p=>Number(p.style.opacity)),g:hosts.g0.style.opacity,gx:hosts.g0.style.transform,\
-        v:hosts.v2.style.transform??null,svg:hosts.g0s.style.visibility,tail:hosts.tail?Number(hosts.tail.style.opacity):null})";
+        v:hosts.v2.style.transform??null,svg:hosts.g0s.style.visibility,\
+        line:[Number(hosts.g0s0.attrs['stroke-dashoffset']),Number(hosts.g0s0.attrs.opacity)],\
+        ring:[Number(hosts.g0r4.attrs.r),Number(hosts.g0r4.attrs.opacity)],\
+        tail:hosts.tail?Number(hosts.tail.style.opacity):null})";
 
     #[test]
     fn render_at_opens_each_shape_and_moves_the_range_as_one_layer() {
@@ -1653,12 +1661,14 @@ console.log(JSON.stringify(out));
             serde_json::json!({"shapes": ["wedge", "slice", "slice", "iris"]}),
             0,
         );
-        // A crossfade into the range and a dip out of it, the range held
-        // through the dip, and a tail fade.
+        // A crossfade into the range and a dip out of it, and a tail fade.
+        // Each slot of the range holds until the next group has opened over
+        // it (the base to the wedge's end, the wedge to the slices', the
+        // slices to the iris'), the iris through the dip.
         t.segments[0].extra = 0.5;
         t.segments[1].joint = Joint::Crossfade;
         t.segments[6].joint = Joint::DipToBlack;
-        for (i, e) in [(1, 4.4), (2, 3.4), (3, 2.4), (4, 1.4), (5, 0.4)] {
+        for (i, e) in [(1, 1.0), (2, 2.0), (3, 2.0), (4, 1.0), (5, 0.4)] {
             t.segments[i].extra = e;
         }
         t.fade_out = 0.5;
@@ -1701,7 +1711,26 @@ console.log(JSON.stringify(out));
             at(4)["z"],
             serde_json::json!([null, "1", "2", "3", "4", "5", null])
         );
-        // The iris: closed at its start, open past the corners at the end.
+        // Once the slices have opened, the base and the wedge under them
+        // have stopped.
+        assert_eq!(
+            at(4)["o"],
+            serde_json::json!([0, 0, 0, 1, 1, 1, 0]),
+            "{out}"
+        );
+        // The wedge's stroke: hidden before its start, drawn on within
+        // 0.28 s, gone 1.25 s after it.
+        let pair = |i: usize, key: &str| -> [f64; 2] {
+            [0usize, 1].map(|n| at(i)[key][n].as_f64().expect("a number"))
+        };
+        let len = fx[0]["openings"][0]["strokes"][0]["len"].as_f64().unwrap();
+        assert!(len > 0.0, "{fx}");
+        assert_eq!(pair(0, "line"), [len, 0.0], "{out}");
+        assert_eq!(pair(1, "line"), [len, 1.0], "{out}");
+        assert_eq!(pair(2, "line"), [0.0, 1.0], "{out}");
+        assert_eq!(pair(4, "line")[1], 0.0, "{out}");
+        // The iris: closed at its start, open past the corners at the end,
+        // its ring following the circle and fading from 0.45 s in.
         let r = fx[0]["openings"][3]["circle"]["r"].as_f64().unwrap();
         assert_eq!(at(4)["clip"][5], "circle(0px at 50% 50%)", "{out}");
         assert_eq!(
@@ -1710,15 +1739,81 @@ console.log(JSON.stringify(out));
             "{out}"
         );
         assert!(r > 1.05 * 540f64.hypot(960.0) - 1e-6);
+        assert_eq!(pair(3, "ring"), [0.0, 0.0], "{out}");
+        assert_eq!(pair(4, "ring"), [0.0, 1.0], "{out}");
+        let [radius, fading] = pair(5, "ring");
+        assert_eq!(radius, r, "{out}");
+        assert!((fading - 0.25).abs() < 1e-9, "{out}");
         // Out of the range through the dip: the group fades as one, the
-        // stroke layer with it, under the incoming panel.
+        // stroke layer with it, under the incoming panel; the slices have
+        // stopped under the iris.
         let g: f64 = at(6)["g"].as_str().unwrap().parse().unwrap();
         assert!(g < 1.0, "{out}");
         assert!(at(6)["o"][6].as_f64().unwrap() > 0.0, "{out}");
+        assert_eq!(at(6)["o"][3], 0, "{out}");
+        assert_eq!(at(6)["o"][4], 0, "{out}");
+        assert_eq!(at(6)["o"][5], 1, "{out}");
         assert_eq!(at(6)["svg"], "visible");
+        // Past the range's end and the dip the stroke layer is hidden.
+        assert_eq!(at(7)["svg"], "hidden", "{out}");
         // The tail: halfway through its 0.5 s at 6.75 s, and nothing before.
         assert_eq!(at(7)["tail"], 0.5, "{out}");
         assert_eq!(at(4)["tail"], 0.0, "{out}");
+    }
+
+    #[test]
+    fn a_shape_split_without_strokes_writes_no_lines_or_ring() {
+        let src = tempfile::tempdir().unwrap();
+        let comp = tempfile::tempdir().unwrap();
+        // Seed 0 ends on an iris, which would get a ring.
+        let t = seven(src.path(), serde_json::json!({"stroke": false}), 0);
+        write(&t, comp.path()).unwrap();
+        let html = read(&comp.path().join("index.html"));
+        for absent in [r#"<svg id="g0s""#, "<line", "<circle"] {
+            assert!(!html.contains(absent), "{absent} in {html}");
+        }
+        let fx = fx(&html);
+        assert_eq!(fx[0]["svg"], serde_json::Value::Null);
+        let openings = fx[0]["openings"].as_array().unwrap();
+        assert_eq!(openings.last().unwrap()["shape"], "iris");
+        for o in openings {
+            assert_eq!(o["strokes"], serde_json::json!([]), "{o}");
+            assert_eq!(o["ring"], serde_json::Value::Null, "{o}");
+        }
+    }
+
+    #[test]
+    fn the_tail_fades_the_panels_and_groups_but_not_the_effects_layer() {
+        let src = tempfile::tempdir().unwrap();
+        let comp = tempfile::tempdir().unwrap();
+        let mut t = seven(src.path(), serde_json::json!({}), 0);
+        // A closing title over the last slot, after the shape-split's range.
+        t.segments[6].visible = 1.5;
+        t.effects
+            .push(title_over(7, 7, serde_json::json!({"text": "Fin"})));
+        t.fade_out = 0.5;
+        write(&t, comp.path()).unwrap();
+        let html = read(&comp.path().join("index.html"));
+        // Right after #stage, which holds every panel (z 1-7) and the group,
+        // and right before the effects layer at the same z-index, which
+        // draws over it by coming later in the page.
+        let tail = html
+            .find(concat!(
+                "</div>\n",
+                r#"<div id="tail" style="position:absolute;inset:0;z-index:8;background:#000;opacity:0;pointer-events:none"></div>"#,
+                "\n",
+                r#"<div id="effects" style="position:absolute;inset:0;z-index:8;pointer-events:none">"#,
+            ))
+            .unwrap_or_else(|| panic!("the tail is not between #stage and #effects: {html}"));
+        assert!(html.find("<div id=\"stage\">").unwrap() < tail);
+        for i in 0..7 {
+            let at = html.find(&format!("<div id=\"p{i}\"")).unwrap();
+            assert!(at < tail, "p{i} after the tail");
+        }
+        let group = html
+            .find(r#"<div id="g0" class="group" style="position:absolute;inset:0;z-index:2">"#)
+            .expect("the group");
+        assert!(group < tail);
     }
 
     /// Per time: the title host's visibility and background, the scrim's
