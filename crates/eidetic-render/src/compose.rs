@@ -1533,7 +1533,8 @@ console.log(JSON.stringify(out));
         };
         assert_eq!(picked(7), ["wedge", "slice", "slice", "iris"]);
         assert_eq!(picked(7), picked(7));
-        assert_eq!(picked(0), ["wedge", "slice", "shatter", "iris"]);
+        // Four openings leave room for two slices only, whatever the seed.
+        assert_eq!(picked(0), picked(7));
         // An explicit list wins over the seed.
         let comp = tempfile::tempdir().unwrap();
         let t = seven(

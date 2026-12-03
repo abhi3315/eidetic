@@ -212,14 +212,15 @@ impl ShapeSplitParams {
 /// The prototype's progression for `n` openings: a wedge, a run of slices,
 /// a run of shatters, and an iris last when `n >= 3`. The seed picks how
 /// the middle splits between slices (at most 3) and shatters (at most 4),
-/// always with at least one slice.
+/// with at least two slices when the middle has room: a lone slice spans
+/// the whole frame, so it plays as a plain wipe rather than a split.
 pub fn default_shapes(n: usize, seed: u32) -> Vec<Shape> {
     if n <= 1 {
         return vec![Shape::Wedge; n];
     }
     let iris = n >= 3;
     let middle = n - 1 - usize::from(iris);
-    let lo = middle.saturating_sub(4).max(1);
+    let lo = middle.saturating_sub(4).max(middle.min(2));
     let hi = middle.min(3);
     let slices = lo + seed as usize % (hi - lo + 1);
     let mut shapes = vec![Shape::Wedge];
@@ -685,8 +686,9 @@ mod tests {
         use Shape::*;
         assert_eq!(default_shapes(2, 0), [Wedge, Slice]);
         assert_eq!(default_shapes(3, 5), [Wedge, Slice, Iris]);
-        assert_eq!(default_shapes(4, 0), [Wedge, Slice, Shatter, Iris]);
-        assert_eq!(default_shapes(4, 7), [Wedge, Slice, Slice, Iris]);
+        assert_eq!(default_shapes(4, 0), [Wedge, Slice, Slice, Iris]);
+        assert_eq!(default_shapes(5, 0), [Wedge, Slice, Slice, Shatter, Iris]);
+        assert_eq!(default_shapes(5, 1), [Wedge, Slice, Slice, Slice, Iris]);
         assert_eq!(
             default_shapes(9, 3),
             [
@@ -699,6 +701,9 @@ mod tests {
                 assert_eq!(s.len(), n);
                 assert_eq!(s[0], Wedge);
                 assert_eq!(s.last() == Some(&Iris), n >= 3);
+                // A lone slice is a full-frame wipe: only when nothing else fits.
+                let slices = s.iter().filter(|&&x| x == Slice).count();
+                assert!(slices >= 2 || n <= 3, "{s:?}");
                 // Every run fits one group.
                 let r = runs(&s);
                 assert!(r.iter().all(|r| r.len <= r.shape.run_max()), "{s:?}");
