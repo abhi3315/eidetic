@@ -364,16 +364,13 @@ impl From<EffectUse> for StoredEffect {
     }
 }
 
-/// Check `effects` against a cut list whose slots last `slot_secs`: every
-/// range inside the list, at most one effect per slot, and each effect's
-/// own [`Limits`]. Messages name the effect by its 1-based place.
-pub fn check(effects: &[EffectUse], slot_secs: &[f64]) -> Result<()> {
+/// Every range of `effects` is a real range inside a cut list of `n`
+/// slots. This is all an edit needs before carrying the ranges through its
+/// drops; lengths and limits are checked on the result by [`check`].
+pub fn check_ranges(effects: &[EffectUse], n: usize) -> Result<()> {
     let invalid = |reason: String| Err(Error::InvalidEffect { reason });
-    let n = slot_secs.len();
-    let mut owner: Vec<Option<usize>> = vec![None; n];
     for (k, u) in effects.iter().enumerate() {
-        let kind = u.effect.kind();
-        let who = format!("effect {} ({kind})", k + 1);
+        let who = format!("effect {} ({})", k + 1, u.effect.kind());
         if u.first < 1 {
             return invalid(format!("{who}: first is {}; slots count from 1", u.first));
         }
@@ -389,6 +386,22 @@ pub fn check(effects: &[EffectUse], slot_secs: &[f64]) -> Result<()> {
                 u.last
             ));
         }
+    }
+    Ok(())
+}
+
+/// Check `effects` against a cut list whose slots last `slot_secs`: every
+/// range inside the list ([`check_ranges`]), at most one effect per slot,
+/// and each effect's own [`Limits`]. Messages name the effect by its
+/// 1-based place.
+pub fn check(effects: &[EffectUse], slot_secs: &[f64]) -> Result<()> {
+    let invalid = |reason: String| Err(Error::InvalidEffect { reason });
+    let n = slot_secs.len();
+    check_ranges(effects, n)?;
+    let mut owner: Vec<Option<usize>> = vec![None; n];
+    for (k, u) in effects.iter().enumerate() {
+        let kind = u.effect.kind();
+        let who = format!("effect {} ({kind})", k + 1);
         let lim = kind.limits();
         let count = u.last - u.first + 1;
         if !lim.slots.contains(&count) {

@@ -2425,7 +2425,9 @@ pub async fn apply_ops(
     // Effects, in original slot numbers, then carried through the drops and
     // the reorder. Every length is final here (swaps keep them), so the
     // effects are checked against the edited cut list before a swap loads
-    // anything.
+    // anything: the ranges first, which is all the carrying needs, then the
+    // limits on the result, so a drop in the same batch can bring a range
+    // back inside them.
     let mut fx: Vec<EffectUse> = proj.effects.clone();
     for (i, e) in set_params {
         fx[i].effect = e;
@@ -2442,7 +2444,7 @@ pub async fn apply_ops(
              remove_effect and add_effect, or remove it)"
         )
     };
-    effects::check(&fx, &proj.durations()).map_err(refused)?;
+    effects::check_ranges(&fx, n).map_err(refused)?;
     let (fx, fx_notes) = anchor_effects(fx, n, &order)?;
     let after: Vec<f64> = order.iter().map(|&i| proj.slots[i].duration).collect();
     effects::check(&fx, &after).map_err(refused)?;
@@ -3851,6 +3853,36 @@ mod tests {
             notes,
             ["effect 1 (title over slots 2-3) covered only dropped slots and was removed"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_drop_in_the_same_batch_can_bring_a_range_back_inside_its_limits() {
+        // Slots 2-3 run 3 + 4 s. Retimed to 9 + 4 = 13 s the title would be
+        // past its 12 s; dropping slot 3 in the same call leaves it at 9 s.
+        let mut p = four();
+        p.effects = vec![title("x", 2, 3)];
+        apply(
+            &mut p,
+            serde_json::json!([
+                {"op": "retime", "slot": 2, "secs": 9.0},
+                {"op": "drop", "slot": 3}
+            ]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(effect_ranges(&p), [(2, 2)]);
+
+        // Without the drop the batch is still refused.
+        let mut p = four();
+        p.effects = vec![title("x", 2, 3)];
+        let err = apply(
+            &mut p,
+            serde_json::json!([{"op": "retime", "slot": 2, "secs": 9.0}]),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("run 13.00 s"), "{err}");
     }
 
     #[tokio::test]
