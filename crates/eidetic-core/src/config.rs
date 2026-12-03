@@ -18,9 +18,11 @@ pub struct Config {
 pub struct Paths {
     pub library_dir: PathBuf,
     pub models_cache: PathBuf,
-    /// Where renders keep their intermediates. Eidetic only creates and
-    /// removes `<cache_dir>/render/reel-*` work directories in it; by default
-    /// it is the base directory, which also holds the library and database.
+    /// Where renders keep their intermediates. Eidetic creates and removes
+    /// `<cache_dir>/render/reel-*` work directories in it, and keeps the
+    /// optional effects engine, a persistent install, in `<cache_dir>/engine`;
+    /// by default it is the base directory, which also holds the library and
+    /// database.
     pub cache_dir: PathBuf,
 }
 

@@ -272,6 +272,21 @@ enum Command {
         #[arg(long)]
         allow_previews: bool,
     },
+    /// Install or inspect the optional effects engine (HyperFrames,
+    /// ADR-0015). Plain reels never need it.
+    Engine {
+        #[command(subcommand)]
+        action: EngineAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum EngineAction {
+    /// Install the pinned HyperFrames and its headless Chrome under
+    /// <EIDETIC_CACHE_DIR>/engine. Needs Node.js >= 22.19 with npm.
+    Install,
+    /// Show Node.js, npm, the engine and its browser. Installs nothing.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -1618,6 +1633,85 @@ async fn main() -> anyhow::Result<()> {
 
         Command::Mcp { allow_previews } => {
             mcp::serve(allow_previews).await?;
+        }
+
+        Command::Engine { action } => {
+            use eidetic_render::engine::{self, EngineState};
+            let config = Config::from_env()?;
+            let dir = engine::engine_dir(&config.paths);
+            match action {
+                EngineAction::Status => {
+                    let s = tokio::task::spawn_blocking(move || engine::status(&dir)).await?;
+                    let engine_line = match &s.engine {
+                        EngineState::Installed { version } => {
+                            format!("hyperframes {version} in {}", s.dir.display())
+                        }
+                        EngineState::NotInstalled => {
+                            "not installed (run `eidetic engine install`)".to_string()
+                        }
+                        EngineState::Broken { error } => format!("broken: {error}"),
+                    };
+                    let (major, minor) = engine::MIN_NODE;
+                    println!(
+                        "Node     {}",
+                        s.node
+                            .unwrap_or_else(|| format!("not found (needs >= {major}.{minor})"))
+                    );
+                    println!("npm      {}", s.npm.as_deref().unwrap_or("not found"));
+                    println!("Engine   {engine_line}");
+                    let browser_line = match &s.browser {
+                        Ok(Some(path)) => path.display().to_string(),
+                        Ok(None) => "not installed".to_string(),
+                        Err(error) => format!("error: {error}"),
+                    };
+                    println!("Browser  {browser_line}");
+                }
+                EngineAction::Install => {
+                    println!(
+                        "Installing hyperframes {} (~113 MB of npm packages and a 283 MB \
+                         headless Chrome) into {}",
+                        engine::HYPERFRAMES_VERSION,
+                        dir.display()
+                    );
+                    let mut job = tokio::task::spawn_blocking(move || engine::install(&dir));
+                    let (result, interrupted) = tokio::select! {
+                        joined = &mut job => (joined?, false),
+                        _ = tokio::signal::ctrl_c() => {
+                            // The engine's processes lead their own groups, so
+                            // the terminal's Ctrl-C missed them. Keep killing
+                            // until the install returns: each later step would
+                            // start a fresh group.
+                            let joined = loop {
+                                eidetic_ingest::subprocess::kill_running_groups();
+                                tokio::select! {
+                                    joined = &mut job => break joined?,
+                                    _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+                                }
+                            };
+                            (joined, true)
+                        }
+                    };
+                    let installed = match result {
+                        Ok(installed) => installed,
+                        // The marker is written last, so a failed install
+                        // never counts as installed.
+                        Err(e) if interrupted => {
+                            return Err(anyhow::Error::new(e).context(
+                                "engine install interrupted; nothing was marked installed",
+                            ));
+                        }
+                        Err(e) => {
+                            return Err(anyhow::Error::new(e).context("engine install failed"));
+                        }
+                    };
+                    println!(
+                        "Engine ready: hyperframes {} in {}\nBrowser: {}",
+                        installed.version,
+                        installed.dir.display(),
+                        installed.browser.display()
+                    );
+                }
+            }
         }
 
         Command::Transcode => {
