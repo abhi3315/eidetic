@@ -342,6 +342,10 @@ pub const IRIS_SECS: f64 = 0.55;
 /// slices may lean either way and open in any order, a shatter may start
 /// from any side. A wedge fans from the diagonal farther from its point;
 /// an iris opens around its point. Openings never outlast their slot.
+/// Points are held in the settled footage (1x), not in the 1.14x it
+/// starts from: the polygon is still growing while the zoom settles, and
+/// by the time it is 90% open (0.11 s in) the zoom is down to 1.07x, so a
+/// face just inside a split may cross it for that moment only.
 /// Pure: the same inputs give the same layout.
 pub fn layout(
     p: &ShapeSplitParams,
@@ -544,7 +548,8 @@ fn slices(k: usize, mirror: bool, order: &[usize]) -> Vec<Piece> {
 /// 3, two each for 2, all four for 1. A piece is its corners in order and
 /// the centre; a piece of all four sides starts and ends on the same
 /// corner, so it covers the whole frame. The first opening strokes every
-/// split, from the centre out to the corner each piece starts at.
+/// split, from the centre out to the corner each piece starts at; a lone
+/// piece splits nothing, so it has no stroke.
 fn shatter(k: usize, rotation: usize) -> Vec<Piece> {
     let sizes: &[usize] = match k {
         4 => &[1, 1, 1, 1],
@@ -568,7 +573,11 @@ fn shatter(k: usize, rotation: usize) -> Vec<Piece> {
         .enumerate()
         .map(|(i, to)| {
             let from = vec![CENTRE; to.len()];
-            let strokes = if i == 0 { splits.clone() } else { vec![] };
+            let strokes = if i == 0 && k > 1 {
+                splits.clone()
+            } else {
+                vec![]
+            };
             (Clip::Polygon { from, to }, strokes)
         })
         .collect()
@@ -854,6 +863,8 @@ mod tests {
         );
         assert!(l.unplaced.is_empty());
         assert_eq!(l.openings[0].strokes, [[0.0, 0.0, 1080.0, 1920.0]]);
+        // The whole-frame piece splits nothing, so it draws no stroke.
+        assert!(l.openings[1].strokes.is_empty());
         // Openings never outlast their slot.
         assert_eq!(l.openings[1].secs, 0.25);
         assert_eq!(l.openings[0].secs, POLYGON_SECS);
