@@ -672,7 +672,7 @@ fn a_project_with_effects_refuses_the_ffmpeg_engine_and_needs_the_install() {
     // engine, which is not installed. Neither saves the edit.
     for (engine, want) in [
         ("ffmpeg", "effect 1 (title over slots 2-3)"),
-        ("auto", "eidetic engine install"),
+        ("auto", "is not installed"),
     ] {
         let out = eidetic(
             dir,
@@ -685,6 +685,12 @@ fn a_project_with_effects_refuses_the_ffmpeg_engine_and_needs_the_install() {
             stderr.contains("eidetic engine install"),
             "{engine}: {stderr}"
         );
+        if engine == "auto" {
+            assert!(
+                !stderr.contains("only the effects engine draws"),
+                "{stderr}"
+            );
+        }
         assert_eq!(bytes(&project), before, "{engine}: the edit was saved");
     }
 
@@ -699,12 +705,66 @@ fn a_project_with_effects_refuses_the_ffmpeg_engine_and_needs_the_install() {
         assert!(err.contains("eidetic engine install"), "{engine:?}: {err}");
         if engine == Some("ffmpeg") {
             assert!(err.contains("title"), "{err}");
+        } else {
+            // auto picks the effects engine rather than refusing as ffmpeg.
+            assert!(err.contains("is not installed"), "{engine:?}: {err}");
+            assert!(
+                !err.contains("only the effects engine draws"),
+                "{engine:?}: {err}"
+            );
         }
     }
     assert!(!output.exists());
     assert_eq!(render_dir_listing(dir), Vec::<String>::new());
     assert_eq!(render_litter(dir), Vec::<String>::new());
     assert_eq!(bytes(&project), before);
+
+    // The engine is chosen for the project as edited. Removing the effect
+    // gets past the ffmpeg refusal in the same call and saves the edit
+    // (the render itself may then fail: the photos do not exist)...
+    let out = eidetic(
+        dir,
+        &[
+            "reel",
+            "edit",
+            p,
+            "--remove-effect",
+            "1",
+            "--engine",
+            "ffmpeg",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !stderr.contains("only the effects engine draws"),
+        "{stderr}"
+    );
+    assert!(saved(&project).get("effects").is_none(), "{stderr}");
+    // ...and adding one to a project without effects is refused before
+    // anything is saved.
+    let bare = bytes(&project);
+    let out = eidetic(
+        dir,
+        &[
+            "reel",
+            "edit",
+            p,
+            "--add-effect",
+            "title",
+            "2",
+            "3",
+            r#"{"text":"Kashmir"}"#,
+            "--engine",
+            "ffmpeg",
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("effect 1 (title over slots 2-3)"),
+        "{stderr}"
+    );
+    assert_eq!(bytes(&project), bare, "the added effect was saved");
 }
 
 // ---------------------------------------------------------------------------
@@ -4133,8 +4193,8 @@ fn framemd5(video: &Path) -> String {
 
 /// A title over slots 2-3 of four 1 s grey clips, at full size and as a
 /// preview: its bright pixels appear only inside the range (frames 15 and
-/// 105 are plain grey, frame 60 is not) and only inside the safe zone, and
-/// two renders give the same frames.
+/// 105 are plain grey, frame 60 is not) and only inside the safe zone, even
+/// for a word of wide capitals, and two renders give the same frames.
 #[test]
 fn a_title_draws_only_inside_its_range_and_safe_zone_identically_twice() {
     let Some(engine_dir) = test_engine() else {
@@ -4174,8 +4234,17 @@ fn a_title_draws_only_inside_its_range_and_safe_zone_identically_twice() {
     let again = render_aside(&mut mcp, &project, "hyperframes", false, "again");
     assert_eq!(framemd5(&first), framemd5(&again), "two renders differ");
     let preview = render_aside(&mut mcp, &project, "hyperframes", true, "preview");
+    // Wide capitals run wider than the per-character width the first size
+    // assumes, so only the measured shrink keeps them in the safe zone.
+    v["effects"][0]["params"] = json!({"text": "WMWMWMWMWMWM"});
+    std::fs::write(&project, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    let wide = render_aside(&mut mcp, &project, "hyperframes", false, "wide");
 
-    for (video, (w, h)) in [(&first, (1080usize, 1920usize)), (&preview, (540, 960))] {
+    for (video, (w, h)) in [
+        (&first, (1080usize, 1920usize)),
+        (&preview, (540, 960)),
+        (&wide, (1080, 1920)),
+    ] {
         let what = video.file_name().unwrap().to_string_lossy().into_owned();
         // The safe zone scaled to this frame, with a pixel of slack for
         // antialiased edges.

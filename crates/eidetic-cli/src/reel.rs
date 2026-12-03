@@ -1109,18 +1109,7 @@ pub fn render(
     }
     let effects = engine == Engine::Hyperframes;
     if effects {
-        refuse_nested_joints(slots).map_err(|e| match e.downcast_ref() {
-            // The usual way out, the ffmpeg engine, cannot draw effects.
-            Some(eidetic_render::Error::UnsupportedJoint { segment, reason }) if !fx.is_empty() => {
-                anyhow::anyhow!(
-                    "the effects engine cannot render the joint into segment {segment}: \
-                     {reason}; this project has effects, which only the effects engine \
-                     draws, so shorten that transition (or make it a cut), or remove the \
-                     effects and render with --engine ffmpeg"
-                )
-            }
-            _ => e,
-        })?;
+        refuse_nested_joints(slots).map_err(|e| joint_refusal(e, fx))?;
     }
 
     // Off /tmp, often a small tmpfs: a long reel's segments add up.
@@ -1574,6 +1563,23 @@ fn extendable_secs(
             .min(want),
     };
     if avail < 0.15 { 0.0 } else { avail }
+}
+
+/// `e` from [`refuse_nested_joints`], with its advice fitted to `fx`: the
+/// usual way out, the ffmpeg engine, cannot draw effects, so a project with
+/// effects is told to shorten the transition or remove them instead.
+fn joint_refusal(e: anyhow::Error, fx: &[EffectUse]) -> anyhow::Error {
+    match e.downcast_ref() {
+        Some(eidetic_render::Error::UnsupportedJoint { segment, reason }) if !fx.is_empty() => {
+            anyhow::anyhow!(
+                "the effects engine cannot render the joint into segment {segment}: \
+                 {reason}; this project has effects, which only the effects engine \
+                 draws, so shorten that transition (or make it a cut), or remove the \
+                 effects and render with --engine ffmpeg"
+            )
+        }
+        _ => e,
+    }
 }
 
 /// Refuse, before anything is encoded, a joint the effects engine cannot
@@ -4593,6 +4599,32 @@ mod tests {
         // A photo extends as far as asked: the whole 0.8 s, past the 0.6 s.
         let err = refuse_nested_joints(&[photo_slot(photo), entered]).unwrap_err();
         assert!(err.to_string().contains("joint into segment 2"), "{err:#}");
+    }
+
+    /// A project without effects keeps the ffmpeg way out; one with effects,
+    /// which ffmpeg refuses, is told to shorten the joint instead.
+    #[test]
+    fn a_long_joint_refusal_advises_by_whether_the_project_has_effects() {
+        use eidetic_render::effects::{Effect, EffectKind};
+        let long = || anyhow::Error::new(compose::check_joint(2, 0.8, 0.6).unwrap_err());
+        let plain = joint_refusal(long(), &[]).to_string();
+        assert!(plain.contains("--engine ffmpeg"), "{plain}");
+        assert!(!plain.contains("shorten"), "{plain}");
+
+        let title = EffectUse {
+            effect: Effect::new(EffectKind::Title, serde_json::json!({"text": "Kashmir"})).unwrap(),
+            first: 1,
+            last: 2,
+            seed: 0,
+        };
+        let titled = joint_refusal(long(), &[title]).to_string();
+        assert!(titled.contains("joint into segment 2"), "{titled}");
+        assert!(titled.contains("shorten that transition"), "{titled}");
+        assert!(
+            titled.contains("remove the effects and render with --engine ffmpeg"),
+            "{titled}"
+        );
+        assert!(!titled.contains("engine: \"ffmpeg\""), "{titled}");
     }
 
     #[test]

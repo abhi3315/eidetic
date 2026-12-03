@@ -16,12 +16,21 @@ use std::path::{Path, PathBuf};
 
 /// The newest project format this build reads; loaders refuse newer files.
 /// Version 2 adds `audio_start`, version 3 `effects`. A project is written
-/// as the oldest version that holds what it uses (3 with effects, else 2
-/// with a mid-track start, else 1), so older builds keep reading every
-/// project that means the same to them and refuse the ones they would
-/// mis-render. A new effect kind bumps it, so a build that does not know
+/// as the oldest version that holds what it uses (the newest
+/// [`format_for`] its effects, else 2 with a mid-track start, else 1), so
+/// older builds keep reading every project that means the same to them and
+/// refuse the ones they would mis-render. A new effect kind bumps it, so a build that does not know
 /// the kind says the project is newer rather than unreadable.
 const VERSION: u32 = 3;
+
+/// The oldest project format that holds an effect of `kind`. The match is
+/// exhaustive so a new kind has to name its format here (a new one, with
+/// `VERSION` raised to it).
+fn format_for(kind: EffectKind) -> u32 {
+    match kind {
+        EffectKind::Title => 3,
+    }
+}
 
 /// Refuse a render output that is not an `.mp4` path, so a render an agent
 /// asks for can never replace a file that is not a video.
@@ -333,13 +342,12 @@ impl ReelProject {
     /// writes, but does not guarantee persistence of the rename after power loss.
     pub fn save(&self, path: &Path) -> Result<()> {
         let mut value = serde_json::to_value(self).context("serialize project")?;
-        let version = if !self.effects.is_empty() {
-            3
-        } else if self.audio_start != 0.0 {
-            2
-        } else {
-            1
-        };
+        let version = self
+            .effects
+            .iter()
+            .map(|u| format_for(u.effect.kind()))
+            .max()
+            .unwrap_or(if self.audio_start != 0.0 { 2 } else { 1 });
         value["version"] = serde_json::json!(version);
         let json = serde_json::to_vec_pretty(&value).context("serialize project")?;
         write_atomically(path, &json, ".eidetic-project-", "project file", false)
@@ -3654,6 +3662,16 @@ mod tests {
             last,
             seed: 0,
         }
+    }
+
+    /// The newest format this build reads is the one its newest effect kind
+    /// needs, so adding a kind without raising `VERSION` fails here.
+    #[test]
+    fn version_is_the_format_the_newest_effect_kind_needs() {
+        assert_eq!(
+            EffectKind::ALL.iter().map(|&k| format_for(k)).max(),
+            Some(VERSION)
+        );
     }
 
     /// Effects write version 3; a project without them saves with exactly

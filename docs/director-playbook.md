@@ -118,8 +118,10 @@ before the first `add_effect`.
   over about half a second, the subtitle a beat later, and everything
   leaves upward in the last quarter second of the range, so give it at
   least two short beat slots or one long one, and end it where the music
-  turns. Opening titles belong on slot 1 (or 1–2); a closing title over the
-  last slots fades with the tail.
+  turns. Opening titles belong on slot 1 (or 1–2). A closing title over the
+  last slots does not fade with the picture: it stays at full strength and
+  leaves upward on its own in its last quarter second, over the video's
+  tail fade when there is music (without music there is no fade).
 - **Keep it short.** Up to 40 characters each for text and subtitle; Latin,
   Greek and Cyrillic letters, digits and punctuation (the bundled font has
   no Devanagari, CJK or emoji, and those are refused rather than drawn in
