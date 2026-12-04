@@ -2099,12 +2099,16 @@ pub enum EditOp {
 /// Carry `effects` through a batch's drops and reorder. `order` is the new
 /// cut list as original 0-based indices (dropped ones absent) over `n`
 /// slots. Each effect's surviving slots define its new range; one that
-/// lost every slot is removed, and a range that lost some is reported
-/// (with params that no longer fit it reset, see [`Effect::fit_range`]).
+/// lost every slot is removed, and a range that lost some is reported,
+/// with params that no longer fit it reset (see [`Effect::fit_range`])
+/// unless `asked[k]` says effect `k`'s params come from this same edit:
+/// those were written for the edited cut list, so they are checked
+/// against it instead.
 /// Refuses, naming the effect, a reorder that would split a range or move
 /// another slot into it. Returns the effects and a note per change.
 pub(crate) fn anchor_effects(
     effects: Vec<EffectUse>,
+    asked: &[bool],
     n: usize,
     order: &[usize],
 ) -> Result<(Vec<EffectUse>, Vec<String>)> {
@@ -2134,7 +2138,9 @@ pub(crate) fn anchor_effects(
                 "{name} lost {} dropped slot(s) and now covers slots {first}-{last}",
                 span - members.len()
             ));
-            if let Some(note) = u.effect.fit_range(first, last) {
+            if !asked[k]
+                && let Some(note) = u.effect.fit_range(first, last)
+            {
                 notes.push(format!("{name}: {note}"));
             }
         }
@@ -2461,26 +2467,32 @@ pub async fn apply_ops(
     // anything: the ranges first, which is all the carrying needs, then the
     // limits on the result, so a drop in the same batch can bring a range
     // back inside them.
-    let mut fx: Vec<EffectUse> = proj.effects.clone();
-    // The op that set or added each use, kept in step with `fx`: those
-    // are the uses whose footage is sampled below.
-    let mut fresh: Vec<Option<String>> = vec![None; fx.len()];
+    // Each effect with the op that set or added it in this edit: those
+    // uses keep their params where anchoring would fit them, and their
+    // footage is sampled below.
+    let mut fx: Vec<(EffectUse, Option<String>)> =
+        proj.effects.iter().cloned().map(|u| (u, None)).collect();
     for (i, e) in set_params {
-        fx[i].effect = e;
-        fresh[i] = Some(format!("set_effect_params {}", i + 1));
+        fx[i] = (
+            EffectUse {
+                effect: e,
+                ..fx[i].0.clone()
+            },
+            Some(format!("set_effect_params {}", i + 1)),
+        );
     }
-    let mut k = 0;
-    fx.retain(|_| {
-        k += 1;
-        !removed.contains(&(k - 1))
-    });
-    let mut fresh: Vec<Option<String>> = fresh
+    let (fx, fresh): (Vec<EffectUse>, Vec<Option<String>>) = fx
         .into_iter()
         .enumerate()
-        .filter_map(|(k, op)| (!removed.contains(&k)).then_some(op))
-        .collect();
-    fresh.extend(added.iter().map(|_| Some("add_effect".to_string())));
-    fx.extend(added);
+        .filter(|(k, _)| !removed.contains(k))
+        .map(|(_, p)| p)
+        .chain(
+            added
+                .into_iter()
+                .map(|u| (u, Some("add_effect".to_string()))),
+        )
+        .unzip();
+    let asked: Vec<bool> = fresh.iter().map(Option::is_some).collect();
     let refused = |e: eidetic_render::Error| {
         anyhow::anyhow!(
             "{e}; nothing was changed (retime or drop slots, move the effect with \
@@ -2504,7 +2516,7 @@ pub async fn apply_ops(
             Some((slot, op.or_else(|| reframed.get(&slot).cloned())?))
         })
         .collect();
-    let (fx, fx_notes) = anchor_effects(fx, n, &order)?;
+    let (fx, fx_notes) = anchor_effects(fx, &asked, n, &order)?;
     effects::check(
         &fx,
         &reel::effect_spans(order.iter().map(|&i| &proj.slots[i])),
@@ -4075,7 +4087,8 @@ mod tests {
             title("y", 4, 4),
             split(5, 7, serde_json::json!({"shapes": ["wedge", "iris"]})),
         ];
-        let (kept, notes) = anchor_effects(fx.clone(), 7, &[0, 1, 2, 3, 4, 5, 6]).unwrap();
+        let (kept, notes) =
+            anchor_effects(fx.clone(), &[false; 3], 7, &[0, 1, 2, 3, 4, 5, 6]).unwrap();
         assert_eq!(kept, fx);
         assert!(notes.is_empty());
     }
@@ -4309,6 +4322,33 @@ mod tests {
             panic!("not a shape-split")
         };
         assert_eq!(params.shapes.as_ref().map(Vec::len), Some(3));
+
+        // A list sized for the range before the drop, set in that same
+        // call (or added with it), is refused rather than silently reset.
+        for set in [
+            serde_json::json!({"op": "set_effect_params", "effect": 1,
+                               "params": {"shapes": ["wedge", "slice", "slice", "iris"]}}),
+            serde_json::json!({"op": "add_effect", "effect": "shape-split",
+                               "first": 2, "last": 6,
+                               "params": {"shapes": ["wedge", "slice", "slice", "iris"]}}),
+        ] {
+            let mut q = photos(7);
+            q.effects = vec![split(2, 6, serde_json::json!({}))];
+            let before = q.effects.clone();
+            let mut ops = vec![serde_json::json!({"op": "drop", "slot": 4}), set];
+            if ops[1]["op"] == "add_effect" {
+                ops.insert(0, serde_json::json!({"op": "remove_effect", "effect": 1}));
+            }
+            let err = apply(&mut q, serde_json::Value::Array(ops))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("shapes lists 4 shape(s); slots 2-5 open 3"),
+                "{err}"
+            );
+            assert_eq!(q.effects, before);
+        }
 
         // A project with a shape-split saves as format 4.
         let dir = tempfile::tempdir().unwrap();

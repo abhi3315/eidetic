@@ -1705,7 +1705,14 @@ async fn main() -> anyhow::Result<()> {
             let dir = engine::engine_dir(&config.paths.cache_dir);
             match action {
                 EngineAction::Status => {
-                    let s = tokio::task::spawn_blocking(move || engine::status(&dir)).await?;
+                    // The engine's `--version` and browser probes run in
+                    // their own process groups, which the terminal's Ctrl-C
+                    // misses.
+                    let (s, _) = kill_groups_on_ctrl_c(tokio::task::spawn_blocking(move || {
+                        engine::status(&dir)
+                    }))
+                    .await;
+                    let s = s?;
                     let engine_line = match &s.engine {
                         EngineState::Installed { version } => {
                             format!("hyperframes {version} in {}", s.dir.display())
@@ -1716,11 +1723,14 @@ async fn main() -> anyhow::Result<()> {
                         EngineState::Broken { error } => format!("broken: {error}"),
                     };
                     let (major, minor) = engine::MIN_NODE;
-                    println!(
-                        "Node     {}",
-                        s.node
-                            .unwrap_or_else(|| format!("not found (needs >= {major}.{minor})"))
-                    );
+                    let node_line = match s.node {
+                        Some(v) if engine::node_too_old(&v) => {
+                            format!("{v} (too old: needs >= {major}.{minor})")
+                        }
+                        Some(v) => v,
+                        None => format!("not found (needs >= {major}.{minor})"),
+                    };
+                    println!("Node     {node_line}");
                     println!("npm      {}", s.npm.as_deref().unwrap_or("not found"));
                     println!("Engine   {engine_line}");
                     let browser_line = match &s.browser {
@@ -2646,7 +2656,24 @@ async fn render_stoppable(
     }));
     let render = project::render_project(proj, &target, cache_dir, models_dir, engine);
     match kill_groups_on_ctrl_c(render).await {
-        (Err(e), true) => Err(e.context("render interrupted (Ctrl-C)")),
+        (Err(e), true) => {
+            // A failed engine run keeps its composition to debug; one the
+            // user stopped is not a failure, and ProRes segments are large.
+            let kept = e.chain().find_map(|cause| match cause.downcast_ref() {
+                Some(eidetic_render::Error::Render {
+                    composition,
+                    source,
+                }) => Some((composition, source)),
+                _ => None,
+            });
+            if let Some((composition, source)) = kept {
+                let _ = std::fs::remove_dir_all(composition);
+                return Err(anyhow::anyhow!(
+                    "render interrupted (Ctrl-C); its composition was removed: {source}"
+                ));
+            }
+            Err(e.context("render interrupted (Ctrl-C)"))
+        }
         (result, interrupted) => result.map(|notes| {
             for note in notes {
                 eprintln!("note: {note}");

@@ -117,8 +117,11 @@ where
 /// through `/proc` and killed as well; on other Unixes only the group is. On
 /// other platforms only the direct child is killed, as [`run`] does.
 ///
-/// A leader that exits by itself is reaped without any signal being sent:
-/// whatever it left running is not swept.
+/// When the leader exits by itself, whatever is left of its tree is killed
+/// the same way before the leader is reaped, so nothing it started outlives
+/// the run. Out of reach everywhere: a process that left the group and
+/// whose parent then exited (a double fork after `setsid`), since init
+/// adopted it and no ancestry leads to it.
 pub fn run_group(
     cmd: &mut Command,
     subject: &Path,

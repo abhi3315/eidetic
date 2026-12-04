@@ -4446,7 +4446,8 @@ fn framemd5(video: &Path) -> String {
 /// A title over slots 2-3 of four 1 s grey clips, at full size and as a
 /// preview: its bright pixels appear only inside the range (frames 15 and
 /// 105 are plain grey, frame 60 is not) and only inside the safe zone, even
-/// for a word of wide capitals, and two renders give the same frames.
+/// for a title and a subtitle of wide capitals, and two renders give the
+/// same frames.
 #[test]
 fn a_title_draws_only_inside_its_range_and_safe_zone_identically_twice() {
     let Some(engine_dir) = test_engine() else {
@@ -4487,8 +4488,10 @@ fn a_title_draws_only_inside_its_range_and_safe_zone_identically_twice() {
     assert_eq!(framemd5(&first), framemd5(&again), "two renders differ");
     let preview = render_aside(&mut mcp, &project, "hyperframes", true, "preview");
     // Wide capitals run wider than the per-character width the first size
-    // assumes, so only the measured shrink keeps them in the safe zone.
-    v["effects"][0]["params"] = json!({"text": "WMWMWMWMWMWM"});
+    // assumes, so only the measured shrink keeps them in the safe zone; the
+    // subtitle's one long word needs a shrink of its own.
+    v["effects"][0]["params"] = json!({"text": "WMWMWMWMWMWM",
+                                       "subtitle": "WMWMWMWMWMWMWMWMWMWMWMWMWMWMWMWMWMWMWMWM"});
     std::fs::write(&project, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
     let wide = render_aside(&mut mcp, &project, "hyperframes", false, "wide");
 

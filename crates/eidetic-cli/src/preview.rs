@@ -170,7 +170,12 @@ fn library_sources(slots: &[Slot], library_dir: &Path) -> Result<Vec<PathBuf>> {
 /// [`MAX_TILES`] of them. Every slot's source must lie inside
 /// `library_dir` (see [`library_sources`]), which is checked before ffmpeg
 /// is even looked up.
-pub async fn contact_sheet(proj: &ReelProject, first: usize, library_dir: &Path) -> Result<Sheet> {
+pub async fn contact_sheet(
+    proj: &ReelProject,
+    first: usize,
+    library_dir: &Path,
+    cache_dir: &Path,
+) -> Result<Sheet> {
     let total = proj.slots.len();
     ensure!(total > 0, "the project has no slots to preview");
     ensure!(
@@ -230,7 +235,13 @@ pub async fn contact_sheet(proj: &ReelProject, first: usize, library_dir: &Path)
     let height = GAP + rows * (cell_h + GAP);
     let mut sheet = RgbImage::from_pixel(width, height, Rgb([0, 0, 0]));
 
-    let work = tempfile::tempdir().context("create a preview work dir")?;
+    // Beside the render work dirs, off /tmp (often a small tmpfs).
+    let root = cache_dir.join("render");
+    std::fs::create_dir_all(&root).with_context(|| format!("create {}", root.display()))?;
+    let work = tempfile::Builder::new()
+        .prefix("preview-")
+        .tempdir_in(&root)
+        .with_context(|| format!("create a preview work dir in {}", root.display()))?;
     let grab_all = async {
         for (k, (&(n, slot), tile)) in slots.iter().zip(&tiles).enumerate() {
             let png = work.path().join(format!("tile_{k:03}.png"));
