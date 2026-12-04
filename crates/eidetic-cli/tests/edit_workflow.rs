@@ -485,6 +485,101 @@ fn list_effects_offers_shape_split_as_a_covering_effect() {
 }
 
 #[test]
+fn list_effects_offers_text_behind_subject() {
+    let home = scratch();
+    let mut mcp = Mcp::start(home.path());
+    let out = mcp.call("list_effects", json!({})).unwrap();
+    let behind = out["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == "text-behind-subject")
+        .unwrap_or_else(|| panic!("no text-behind-subject in {out}"))
+        .clone();
+    assert_eq!(behind["version"], 1);
+    assert_eq!(behind["kind"], "overlay");
+    assert_eq!(
+        (
+            behind["slots"]["min"].clone(),
+            behind["slots"]["max"].clone()
+        ),
+        (json!(1), json!(1))
+    );
+    assert_eq!(
+        (
+            behind["slot_secs"]["min"].clone(),
+            behind["slot_secs"]["max"].clone()
+        ),
+        (json!(1.5), json!(6.0))
+    );
+    let schema = &behind["params_schema"];
+    for field in ["text", "kicker", "colour"] {
+        assert!(schema["properties"][field].is_object(), "{field}: {schema}");
+    }
+    assert_eq!(schema["required"], json!(["text"]), "{schema}");
+    assert_eq!(schema["additionalProperties"], json!(false), "{schema}");
+    let note = out["note"].as_str().unwrap();
+    assert!(note.contains("cover-framed slot"), "{note}");
+}
+
+/// add_effect text-behind-subject refusals over MCP: each names the field
+/// or the limit, the project file stays byte for byte as it was, and no
+/// model is loaded (the framing and params are refused before any
+/// footage is sampled).
+#[test]
+fn edit_reel_refuses_a_text_behind_subject_it_cannot_place() {
+    let home = scratch();
+    let dir = home.path();
+    let clip = dir.join("clip.mp4");
+    let slots: Vec<SlotSpec> = [2.0, 1.0, 3.0]
+        .iter()
+        .map(|&secs| clip_slot(&clip, secs, json!("cut")))
+        .collect();
+    // Landscape and auto: video slots are padded.
+    let project = write_project(dir, (1920, 1080), "auto", &slots);
+    let mut mcp = Mcp::start(dir);
+    let before = std::fs::read(&project).unwrap();
+    let add = |first: usize, last: usize, params: Value| {
+        json!([{"op": "add_effect", "effect": "text-behind-subject", "first": first,
+                "last": last, "params": params}])
+    };
+    for (ops, want) in [
+        (
+            add(1, 1, json!({"text": "Ladakh"})),
+            "slot 1 is framed pad (--frame pad, or auto on a landscape reel, which pads); plan \
+             with --frame cover",
+        ),
+        (
+            add(1, 3, json!({"text": "Ladakh"})),
+            "covers 3 slots (1-3); a text-behind-subject covers 1 to 1",
+        ),
+        (
+            add(2, 2, json!({"text": "Ladakh"})),
+            "slot 2 runs 1.00 s; a text-behind-subject's slots run 1.5 to 6 s",
+        ),
+        (add(3, 3, json!({"text": ""})), "text is empty"),
+        (
+            add(3, 3, json!({"text": "ABCDEFGHIJKLMNOPQ"})),
+            "text is 17 characters; at most 16",
+        ),
+        (
+            add(3, 3, json!({"text": "x", "font": "Inter"})),
+            "unknown field `font`",
+        ),
+    ] {
+        let err = mcp
+            .call(
+                "edit_reel",
+                json!({"project": project.to_str().unwrap(), "ops": ops}),
+            )
+            .unwrap_err();
+        assert!(err.contains(want), "{ops}: {err}");
+        assert_eq!(std::fs::read(&project).unwrap(), before, "{ops} wrote");
+    }
+    assert_no_model_touched(dir);
+}
+
+#[test]
 fn edit_reel_adds_a_shape_split_and_keeps_its_inner_joints_cuts() {
     let home = scratch();
     let dir = home.path();
@@ -4584,4 +4679,186 @@ fn a_shape_split_opens_each_slot_on_its_beat_identically_twice() {
     );
     let end = pixel_at_frame(&music, 179, 180, 320);
     assert!(end.iter().all(|&c| c < 64), "the last frame is {end:?}");
+}
+
+// -- text-behind-subject (needs the engine, the person-matte model and the
+// matte fixtures) ------------------------------------------------------------
+
+/// The models cache holding the person-matte model and the
+/// `EIDETIC_MATTE_FIXTURES` dir, or `None` after saying why. Under
+/// `EIDETIC_REQUIRE_MATTE=1` skipping fails instead.
+fn matte_setup() -> Option<(PathBuf, PathBuf)> {
+    let required = std::env::var("EIDETIC_REQUIRE_MATTE").is_ok_and(|v| v == "1");
+    let skip = |why: String| {
+        assert!(!required, "EIDETIC_REQUIRE_MATTE=1, but {why}");
+        eprintln!("skipping: {why}");
+        None
+    };
+    let models = match eidetic_core::Config::from_env() {
+        Ok(c) => c.paths.models_cache,
+        Err(e) => return skip(format!("no models cache: {e}")),
+    };
+    let model = eidetic_ml::matte::model_path(&models);
+    if !model.is_file() {
+        return skip(format!(
+            "no person-matte model at {} (adding a text-behind-subject fetches it)",
+            model.display()
+        ));
+    }
+    let Some(fixtures) = std::env::var_os("EIDETIC_MATTE_FIXTURES").map(PathBuf::from) else {
+        return skip("set EIDETIC_MATTE_FIXTURES to the dir holding selfie-sky.mp4".into());
+    };
+    if !fixtures.join("selfie-sky.mp4").is_file() {
+        return skip(format!("no selfie-sky.mp4 in {}", fixtures.display()));
+    }
+    Some((models, fixtures))
+}
+
+/// Whether `px` reads as the text's colour, lime, through H.264.
+fn is_lime(px: &[u8]) -> bool {
+    px[0] < 90 && px[1] > 200 && px[2] < 90
+}
+
+/// Three slots of selfie-sky.mp4 (a 2 s clip), the middle one (0.5-2.1 s
+/// of the reel, from 0.4 s into the clip, once the tree in its first frames
+/// has left the band) under a lime
+/// text-behind-subject: once the letters have landed, the text's upper
+/// part shows lime above the head, and where the matte covers the head the
+/// person shows through (as in the same reel without the effect); outside
+/// the slot no text pixel appears; two renders give the same frames.
+#[test]
+fn text_behind_subject_puts_the_person_over_the_text_identically_twice() {
+    let Some(engine_dir) = test_engine() else {
+        return;
+    };
+    let Some((models, fixtures)) = matte_setup() else {
+        return;
+    };
+    let home = scratch();
+    let dir = home.path();
+    let selfie = fixtures.join("selfie-sky.mp4");
+    let length = eidetic_ingest::video::probe(&selfie)
+        .unwrap()
+        .and_then(|p| p.duration_secs)
+        .unwrap_or(0.0);
+    assert!(
+        length >= 2.0,
+        "selfie-sky.mp4 runs {length:.2} s; it needs 2"
+    );
+    let project = write_project(
+        dir,
+        (1080, 1920),
+        "cover",
+        &[
+            clip_slot(&selfie, 0.5, json!("cut")),
+            SlotSpec {
+                start: 0.4,
+                ..clip_slot(&selfie, 1.6, json!("cut"))
+            },
+            clip_slot(&selfie, 0.5, json!("cut")),
+        ],
+    );
+    let mut v = saved(&project);
+    v["version"] = json!(5);
+    v["effects"] = json!([{"effect": "text-behind-subject", "version": 1, "first": 2,
+                           "last": 2, "params": {"text": "SKY", "colour": "#00ff00"}}]);
+    std::fs::write(&project, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+
+    let cache = engine_dir.parent().expect("an engine dir has a parent");
+    let mut mcp = Mcp::start_env(
+        dir,
+        &[],
+        &[
+            ("EIDETIC_CACHE_DIR", cache),
+            ("EIDETIC_MODELS_CACHE", &models),
+        ],
+    );
+    let first = render_aside(&mut mcp, &project, "hyperframes", false, "first");
+    let again = render_aside(&mut mcp, &project, "hyperframes", false, "again");
+    assert_eq!(framemd5(&first), framemd5(&again), "two renders differ");
+    v["effects"] = json!([]);
+    std::fs::write(&project, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    let plain = render_aside(&mut mcp, &project, "hyperframes", false, "plain");
+
+    let (w, h) = (1080usize, 1920usize);
+    let mut matte =
+        eidetic_ml::matte::PersonMatte::load(&models, eidetic_ml::Fetch::CachedOnly).unwrap();
+    // 1.25 s into the slot: every letter has landed (0.3 + 2 x 0.06 +
+    // 0.75 s) and the exit (its last 0.25 s) has not begun.
+    let n = 52;
+    let a = frame_rgb(&first, n);
+    let b = frame_rgb(&plain, n);
+    let shot = image::RgbImage::from_raw(w as u32, h as u32, b.clone()).unwrap();
+    let mask = matte.matte(&shot).unwrap();
+    let person = |x: usize, y: usize| mask.get_pixel(x as u32, y as u32)[0];
+    let text: Vec<(usize, usize)> = (0..w * h)
+        .filter(|&i| is_lime(&a[3 * i..3 * i + 3]) && !is_lime(&b[3 * i..3 * i + 3]))
+        .map(|i| (i % w, i / w))
+        .collect();
+    assert!(text.len() > 2000, "{} text pixels at frame {n}", text.len());
+    let (x0, x1) = (
+        text.iter().map(|p| p.0).min().unwrap(),
+        text.iter().map(|p| p.0).max().unwrap(),
+    );
+    let (y0, y1) = (
+        text.iter().map(|p| p.1).min().unwrap(),
+        text.iter().map(|p| p.1).max().unwrap(),
+    );
+    eprintln!("text box x {x0}-{x1}, y {y0}-{y1}, {} px", text.len());
+    assert!(
+        x0 >= 118 && x1 <= 890,
+        "text x {x0}-{x1} leaves the safe zone"
+    );
+    // The head top: the first row of the box with the person across it.
+    let head_top = (y0..=y1)
+        .find(|&y| (x0..=x1).filter(|&x| person(x, y) >= 128).count() >= 8)
+        .unwrap_or_else(|| panic!("the person does not reach the text box y {y0}-{y1}"));
+    let above = text.iter().filter(|&&(_, y)| y < head_top).count();
+    assert!(
+        above > 1000,
+        "{above} text pixels above the head top y {head_top}"
+    );
+    // Where the matte is surely the person inside the box, the person shows.
+    let (mut covered, mut lime, mut diff) = (0usize, 0usize, 0u64);
+    for y in head_top..=y1 {
+        for x in x0..=x1 {
+            if person(x, y) < 230 {
+                continue;
+            }
+            let i = 3 * (y * w + x);
+            covered += 1;
+            lime += usize::from(is_lime(&a[i..i + 3]));
+            diff += (0..3)
+                .map(|c| u64::from(a[i + c].abs_diff(b[i + c])))
+                .sum::<u64>();
+        }
+    }
+    eprintln!(
+        "head top y {head_top}: {covered} person px in the box, {lime} lime, mean diff {:.1}",
+        diff as f64 / (3 * covered.max(1)) as f64
+    );
+    assert!(
+        covered > 500,
+        "the head covers only {covered} px of the text box"
+    );
+    assert!(
+        lime * 100 <= covered,
+        "{lime} of {covered} person px are the text colour"
+    );
+    assert!(
+        diff as f64 / ((3 * covered) as f64) < 12.0,
+        "the person over the text differs from the shot"
+    );
+
+    // Outside the slot (0.25 s and 2.35 s) no text pixel appears.
+    for n in [7, 70] {
+        let (a, b) = (frame_rgb(&first, n), frame_rgb(&plain, n));
+        let extra = (0..w * h)
+            .filter(|&i| is_lime(&a[3 * i..3 * i + 3]) && !is_lime(&b[3 * i..3 * i + 3]))
+            .count();
+        assert_eq!(
+            extra, 0,
+            "frame {n} has {extra} text pixels outside the slot"
+        );
+    }
 }

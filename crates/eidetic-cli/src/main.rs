@@ -373,10 +373,13 @@ enum ReelAction {
 
         /// Put a built-in effect over slots FIRST to LAST with its params
         /// as a JSON object: --add-effect title 2 3 '{"text":"Kashmir",
-        /// "subtitle":"2026"}', or --add-effect shape-split 4 8 '{}'.
+        /// "subtitle":"2026"}', --add-effect shape-split 4 8 '{}', or
+        /// --add-effect text-behind-subject 5 5 '{"text":"Ladakh"}'.
         /// Effects: title, shape-split (a covering effect: the slots after
-        /// its first must join with cuts). At most one effect per slot; the
-        /// effects engine renders them. Repeatable.
+        /// its first must join with cuts), text-behind-subject (one
+        /// cover-framed slot with a person in it; its footage is checked
+        /// for room above the head before the edit is saved). At most one
+        /// effect per slot; the effects engine renders them. Repeatable.
         #[arg(long, num_args = 4, value_names = ["EFFECT", "FIRST", "LAST", "PARAMS"])]
         add_effect: Vec<String>,
 
@@ -1665,8 +1668,7 @@ async fn main() -> anyhow::Result<()> {
                 let target = proj.render_target(preview);
                 println!("Rendering {}x{} @ 30fps…", target.width, target.height);
                 let written = target.path.clone();
-                let interrupted =
-                    render_stoppable(proj, target, &config.paths.cache_dir, engine).await?;
+                let interrupted = render_stoppable(proj, target, &config.paths, engine).await?;
                 println!("Wrote {}", written.display());
 
                 // Every render persists its cut list (goals-v0.8.md phase
@@ -2612,7 +2614,7 @@ async fn reel_edit(
 
     println!("Rendering {}x{} @ 30fps…", proj.width, proj.height);
     let target = proj.render_target(false);
-    let interrupted = render_stoppable(&proj, target, &config.paths.cache_dir, engine).await?;
+    let interrupted = render_stoppable(&proj, target, &config.paths, engine).await?;
     println!("Wrote {}", proj.output.display());
     if interrupted {
         anyhow::bail!("interrupted (Ctrl-C) after the render had finished");
@@ -2633,9 +2635,10 @@ async fn reel_edit(
 async fn render_stoppable(
     proj: &project::ReelProject,
     mut target: project::RenderTarget,
-    cache_dir: &std::path::Path,
+    paths: &eidetic_core::Paths,
     engine: reel::Engine,
 ) -> anyhow::Result<bool> {
+    let (cache_dir, models_dir) = (&paths.cache_dir, &paths.models_cache);
     anyhow::ensure!(
         !CTRL_C.load(Ordering::SeqCst),
         "interrupted (Ctrl-C) before rendering {}",
@@ -2643,7 +2646,7 @@ async fn render_stoppable(
     );
     let engine = engine.resolve(&proj.effects)?;
     if engine != reel::Engine::Hyperframes {
-        project::render_project(proj, &target, cache_dir, engine).await?;
+        project::render_project(proj, &target, cache_dir, models_dir, engine).await?;
         return Ok(false);
     }
     let earlier = target.before_publish.take();
@@ -2651,7 +2654,7 @@ async fn render_stoppable(
         anyhow::ensure!(!CTRL_C.load(Ordering::SeqCst), "interrupted (Ctrl-C)");
         earlier.as_ref().map_or(Ok(()), |check| check())
     }));
-    let render = project::render_project(proj, &target, cache_dir, engine);
+    let render = project::render_project(proj, &target, cache_dir, models_dir, engine);
     match kill_groups_on_ctrl_c(render).await {
         (Err(e), true) => {
             // A failed engine run keeps its composition to debug; one the

@@ -16,13 +16,14 @@ use std::path::{Path, PathBuf};
 
 /// The newest project format this build reads; loaders refuse newer files.
 /// Version 2 adds `audio_start`, version 3 `effects` (the title), version 4
-/// the shape-split effect. A project is written
+/// the shape-split effect, version 5 the text-behind-subject. A project is
+/// written
 /// as the oldest version that holds what it uses (the newest
 /// [`format_for`] its effects, else 2 with a mid-track start, else 1), so
 /// older builds keep reading every project that means the same to them and
 /// refuse the ones they would mis-render. A new effect kind bumps it, so a build that does not know
 /// the kind says the project is newer rather than unreadable.
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 
 /// The oldest project format that holds an effect of `kind`. The match is
 /// exhaustive so a new kind has to name its format here (a new one, with
@@ -31,6 +32,7 @@ fn format_for(kind: EffectKind) -> u32 {
     match kind {
         EffectKind::Title => 3,
         EffectKind::ShapeSplit => 4,
+        EffectKind::TextBehindSubject => 5,
     }
 }
 
@@ -1595,12 +1597,13 @@ pub fn preview_path(output: &Path) -> PathBuf {
 
 /// Render a project's cut list to `target` (see
 /// [`ReelProject::render_target`]), tagged with the project's id, working
-/// in `cache_dir`, with `engine` (see [`reel::render`], whose notes it
-/// returns).
+/// in `cache_dir`, with models from `models_dir` and `engine` (see
+/// [`reel::render`], whose notes it returns).
 pub async fn render_project(
     proj: &ReelProject,
     target: &RenderTarget,
     cache_dir: &Path,
+    models_dir: &Path,
     engine: reel::Engine,
 ) -> Result<Vec<String>> {
     let (w, h) = (target.width, target.height);
@@ -1645,6 +1648,7 @@ pub async fn render_project(
     let tag = proj.id.map(ProjectId::render_tag);
     let check = target.before_publish.clone();
     let cache_dir = cache_dir.to_path_buf();
+    let models_dir = models_dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
         let publish = reel::Publish {
             tag: tag.as_deref(),
@@ -1655,7 +1659,18 @@ pub async fn render_project(
             start: audio_start,
         });
         reel::render(
-            &slots, &fx, &output, w, h, fit, look, music, &publish, &cache_dir, engine,
+            &slots,
+            &fx,
+            &output,
+            w,
+            h,
+            fit,
+            look,
+            music,
+            &publish,
+            &cache_dir,
+            &models_dir,
+            engine,
         )
     })
     .await
@@ -2214,7 +2229,9 @@ pub(crate) fn choose_voiceover<'a>(
 /// call) apply as remove, set params, add, their ranges in original slot
 /// numbers too, and every range then follows the drops and the reorder
 /// (see [`anchor_effects`]); the effects are checked against the edited
-/// cut list before any swap searches. Any error leaves `proj` partly
+/// cut list before any swap searches, and a text-behind-subject that was
+/// set or added is checked on its footage last (see
+/// [`check_text_behind`]). Any error leaves `proj` partly
 /// mutated in memory; callers save only on success. Progress and swap
 /// decisions go to stderr; what the caller should report about the edit
 /// (an effect removed or shrunk, a clamped retime, an ignored transition)
@@ -2225,7 +2242,7 @@ pub async fn apply_ops(
     ops: &[EditOp],
     config: &Config,
 ) -> Result<Vec<String>> {
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
 
     let n = proj.slots.len();
     let fx_count = proj.effects.len();
@@ -2384,6 +2401,19 @@ pub async fn apply_ops(
         );
     }
 
+    // The ops that change what a slot shows: a text-behind-subject on
+    // one of those slots is sampled again, as if just added.
+    let reframed: HashMap<usize, String> = retimes
+        .iter()
+        .map(|(i, _)| (*i, format!("retime {}", i + 1)))
+        .chain(
+            rotations
+                .iter()
+                .map(|(i, _)| (*i, format!("rotate {}", i + 1))),
+        )
+        .chain(swaps.iter().map(|(i, _)| (*i, format!("swap {}", i + 1))))
+        .collect();
+
     // Media length of every retimed video, probed off the async executor
     // because ffprobe blocks.
     let to_probe: Vec<(usize, PathBuf)> = retimes
@@ -2437,24 +2467,32 @@ pub async fn apply_ops(
     // anything: the ranges first, which is all the carrying needs, then the
     // limits on the result, so a drop in the same batch can bring a range
     // back inside them.
-    // Each effect with whether its params come from this edit.
-    let mut fx: Vec<(EffectUse, bool)> = proj.effects.iter().cloned().map(|u| (u, false)).collect();
+    // Each effect with the op that set or added it in this edit: those
+    // uses keep their params where anchoring would fit them, and their
+    // footage is sampled below.
+    let mut fx: Vec<(EffectUse, Option<String>)> =
+        proj.effects.iter().cloned().map(|u| (u, None)).collect();
     for (i, e) in set_params {
         fx[i] = (
             EffectUse {
                 effect: e,
                 ..fx[i].0.clone()
             },
-            true,
+            Some(format!("set_effect_params {}", i + 1)),
         );
     }
-    let (fx, asked): (Vec<EffectUse>, Vec<bool>) = fx
+    let (fx, fresh): (Vec<EffectUse>, Vec<Option<String>>) = fx
         .into_iter()
         .enumerate()
         .filter(|(k, _)| !removed.contains(k))
         .map(|(_, p)| p)
-        .chain(added.into_iter().map(|u| (u, true)))
+        .chain(
+            added
+                .into_iter()
+                .map(|u| (u, Some("add_effect".to_string()))),
+        )
         .unzip();
+    let asked: Vec<bool> = fresh.iter().map(Option::is_some).collect();
     let refused = |e: eidetic_render::Error| {
         anyhow::anyhow!(
             "{e}; nothing was changed (retime or drop slots, move the effect with \
@@ -2466,6 +2504,18 @@ pub async fn apply_ops(
     // back inside its limits; slot counts, seconds, joints and the shapes
     // list are checked once the edit is applied.
     effects::check_ranges(&fx, n).map_err(refused)?;
+    // Each text-behind-subject set, added or on a slot whose footage an op
+    // changed, by its original 0-based slot (inside the list, now that the
+    // ranges passed).
+    let sampled: Vec<(usize, String)> = fx
+        .iter()
+        .zip(fresh)
+        .filter(|(u, _)| u.effect.kind() == EffectKind::TextBehindSubject)
+        .filter_map(|(u, op)| {
+            let slot = u.first - 1;
+            Some((slot, op.or_else(|| reframed.get(&slot).cloned())?))
+        })
+        .collect();
     let (fx, fx_notes) = anchor_effects(fx, &asked, n, &order)?;
     effects::check(
         &fx,
@@ -2607,8 +2657,56 @@ pub async fn apply_ops(
     if let Some(look) = look {
         proj.look = look;
     }
+    check_text_behind(proj, config, &order, sampled).await?;
     proj.modified = Utc::now();
     Ok(notes)
+}
+
+/// The text-behind-subject checks an edit runs on the edited cut list:
+/// every use must sit on a cover-framed slot, and each one in `sampled`
+/// (original 0-based slot, the op that set or added it; `order` maps those
+/// to the new positions, and a dropped slot took its use with it) must
+/// pass [`reel::check_text_behind`] on its slot's footage, matted with the
+/// person-matte model (fetched once if missing). The cover rule goes first,
+/// so a refusal there touches no model.
+async fn check_text_behind(
+    proj: &ReelProject,
+    config: &Config,
+    order: &[usize],
+    sampled: Vec<(usize, String)>,
+) -> Result<()> {
+    let fit = reel::Fit::parse(&proj.frame, proj.height > proj.width)?;
+    reel::require_cover(&proj.slots, &proj.effects, fit)
+        .map_err(|e| anyhow::anyhow!("{e:#}; nothing was changed"))?;
+    let ops: std::collections::HashMap<usize, String> = sampled
+        .into_iter()
+        .filter_map(|(old, op)| Some((order.iter().position(|&o| o == old)?, op)))
+        .collect();
+    if ops.is_empty() {
+        return Ok(());
+    }
+    let slots = proj.slots.clone();
+    let fx = proj.effects.clone();
+    let models_dir = config.paths.models_cache.clone();
+    let (size, look) = ((proj.width, proj.height), proj.look);
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let ffmpeg = eidetic_ingest::video::ffmpeg().context(
+            "ffmpeg not found; install it (or set EIDETIC_FFMPEG_PATH) to check a \
+             text-behind-subject",
+        )?;
+        let mut matte =
+            eidetic_ml::matte::PersonMatte::load(&models_dir, eidetic_ml::Fetch::Download)
+                .context("load the person-matte model")?;
+        for (k, i, p) in eidetic_render::effects::text_behind::uses(&fx) {
+            let Some(op) = ops.get(&i) else { continue };
+            reel::check_text_behind(ffmpeg, &slots, i, fit, look, size, p, &mut matte).map_err(
+                |e| anyhow::anyhow!("{op}: {}: {e:#}; nothing was changed", fx[k].name(k + 1)),
+            )?;
+        }
+        Ok(())
+    })
+    .await
+    .context("text-behind check thread panicked")?
 }
 
 #[cfg(test)]
@@ -3754,16 +3852,17 @@ mod tests {
     #[test]
     fn a_newer_project_is_refused_as_newer_before_its_effects_parse() {
         let mut v = serde_json::to_value(four()).unwrap();
-        v["version"] = serde_json::json!(5);
+        v["version"] = serde_json::json!(VERSION + 1);
         v["effects"] = serde_json::json!([{"effect": "sparkle", "version": 1, "first": 1,
                                             "last": 1, "params": {}}]);
         let err = ReelProject::parse(Path::new("p.json"), &serde_json::to_vec(&v).unwrap())
             .unwrap_err()
             .to_string();
-        assert!(
-            err.contains("version 5 project; this build reads up to 4"),
-            "{err}"
+        let newer = format!(
+            "version {} project; this build reads up to {VERSION}",
+            VERSION + 1
         );
+        assert!(err.contains(&newer), "{err}");
     }
 
     /// A project naming an effect this build refuses says which one and
@@ -4302,6 +4401,203 @@ mod tests {
         .await
         .unwrap();
         assert!(p.effects.is_empty());
+    }
+
+    /// Four video slots of 2-5 s with a face, framed `frame` at `size`.
+    fn videos(size: (u32, u32), frame: &str) -> ReelProject {
+        let mut p = four();
+        for s in &mut p.slots {
+            s.kind = SlotKind::Video;
+            s.focus_x = Some(0.5);
+        }
+        p.width = size.0;
+        p.height = size.1;
+        p.frame = frame.into();
+        p
+    }
+
+    fn behind(text: &str, slot: usize) -> EffectUse {
+        EffectUse {
+            effect: Effect::new(
+                EffectKind::TextBehindSubject,
+                serde_json::json!({"text": text}),
+            )
+            .unwrap(),
+            first: slot,
+            last: slot,
+            seed: 0,
+        }
+    }
+
+    /// `apply` with the config's models dir kept, to show nothing reached it.
+    async fn apply_without_models(p: &mut ReelProject, ops: serde_json::Value) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let ops: Vec<EditOp> = serde_json::from_value(ops).unwrap();
+        let err = apply_ops(p, &ops, &config(dir.path())).await.unwrap_err();
+        assert!(
+            !dir.path().join("models").exists(),
+            "a refused edit touched the models dir: {err:#}"
+        );
+        format!("{err:#}")
+    }
+
+    /// Ranges, lengths, params and framing a text-behind-subject cannot
+    /// take are refused naming the field or the limit, before any model is
+    /// loaded, and the effect list stays as it was.
+    #[tokio::test]
+    async fn text_behind_edits_refuse_bad_ranges_params_and_framing() {
+        let add = |first: usize, last: usize, params: serde_json::Value| {
+            serde_json::json!([{"op": "add_effect", "effect": "text-behind-subject",
+                                "first": first, "last": last, "params": params}])
+        };
+        let portrait = (1080, 1920);
+        let text = serde_json::json!({"text": "Ladakh"});
+        for (ops, want) in [
+            (
+                add(1, 2, text.clone()),
+                "covers 2 slots (1-2); a text-behind-subject covers 1 to 1",
+            ),
+            (
+                add(4, 4, serde_json::json!({"text": ""})),
+                "text is empty; text-behind-subject needs 1 to 16 characters",
+            ),
+            (
+                add(4, 4, serde_json::json!({"text": "x".repeat(17)})),
+                "text is 17 characters; at most 16",
+            ),
+            (
+                add(4, 4, serde_json::json!({"text": "x", "size": 3})),
+                "unknown field `size`",
+            ),
+        ] {
+            let mut p = videos(portrait, "cover");
+            let err = apply_without_models(&mut p, ops.clone()).await;
+            assert!(err.contains(want), "{ops}: {err}");
+            assert!(p.effects.is_empty(), "{ops}");
+        }
+
+        // A slot under 1.5 s (slot 1 runs 2 s, retimed to 1.2 s).
+        let mut p = videos(portrait, "cover");
+        let err = apply_without_models(
+            &mut p,
+            serde_json::json!([
+                {"op": "retime", "slot": 1, "secs": 1.2},
+                {"op": "add_effect", "effect": "text-behind-subject", "first": 1, "last": 1,
+                 "params": {"text": "x"}},
+            ]),
+        )
+        .await;
+        assert!(
+            err.contains("slot 1 runs 1.20 s; a text-behind-subject's slots run 1.5 to 6 s"),
+            "{err}"
+        );
+
+        // Framing that is not cover: each cause named, with the way out.
+        let scenic = {
+            let mut p = videos(portrait, "cover");
+            p.slots[1].kind = SlotKind::PhotoScenic;
+            p
+        };
+        let faceless = {
+            let mut p = videos(portrait, "auto");
+            p.slots[1].focus_x = None;
+            p
+        };
+        for (mut p, want) in [
+            (videos(portrait, "pad"), "slot 2 is framed pad"),
+            (
+                videos(portrait, "blur"),
+                "slot 2 is framed blur (--frame blur)",
+            ),
+            (videos((1920, 1080), "auto"), "slot 2 is framed pad"),
+            (scenic, "slot 2 is a scenic photo"),
+            (faceless, "frame auto and the clip has no face data"),
+        ] {
+            let err = apply_without_models(&mut p, add(2, 2, text.clone())).await;
+            assert!(
+                err.contains(
+                    "effect 1 (text-behind-subject over slots 2-2): it needs a cover-framed slot"
+                ),
+                "{err}"
+            );
+            assert!(err.contains(want), "{want}: {err}");
+            assert!(err.contains("nothing was changed"), "{err}");
+        }
+    }
+
+    /// Edits that leave its footage alone keep a text-behind-subject on its
+    /// slot without sampling it (no model is loaded): a transition into it
+    /// and a reorder that carries it along. A retime or rotate of its slot
+    /// mattes it again.
+    #[tokio::test]
+    async fn text_behind_stays_on_its_slot_through_edits_that_keep_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let mut p = videos((1080, 1920), "cover");
+        p.effects = vec![behind("Ladakh", 3)];
+        let ops: Vec<EditOp> = serde_json::from_value(serde_json::json!([
+            {"op": "transition", "slot": 3, "style": "crossfade:0.4"},
+            {"op": "reorder", "order": [3, 1, 2, 4]},
+        ]))
+        .unwrap();
+        apply_ops(&mut p, &ops, &config).await.unwrap();
+        assert_eq!(effect_ranges(&p), [(1, 1)]);
+        assert_eq!(p.effects[0].effect.kind(), EffectKind::TextBehindSubject);
+        assert!(!dir.path().join("models").exists());
+        p.validate().unwrap();
+
+        // A retime or rotate changes the frames its slot shows, so the shot
+        // is matted again: here the models dir is a plain file, so the
+        // model load fails at once (no download) and the edit is refused.
+        std::fs::write(dir.path().join("models"), b"").unwrap();
+        for op in [
+            serde_json::json!({"op": "retime", "slot": 3, "secs": 5.5}),
+            serde_json::json!({"op": "rotate", "slot": 3, "degrees": 90}),
+        ] {
+            let mut q = videos((1080, 1920), "cover");
+            q.effects = vec![behind("Ladakh", 3)];
+            let ops: Vec<EditOp> = serde_json::from_value(serde_json::json!([op])).unwrap();
+            let err = format!("{:#}", apply_ops(&mut q, &ops, &config).await.unwrap_err());
+            // Without ffmpeg (a build without native deps) the check stops
+            // one step earlier; either way the shot is checked again.
+            assert!(
+                err.contains("load the person-matte model")
+                    || err.contains("to check a text-behind-subject"),
+                "{op}: {err}"
+            );
+        }
+        std::fs::remove_file(dir.path().join("models")).unwrap();
+
+        // A retime out of its limits is refused like any effect's.
+        let err = apply_without_models(
+            &mut p,
+            serde_json::json!([{"op": "retime", "slot": 1, "secs": 6.5}]),
+        )
+        .await;
+        assert!(err.contains("slot 1 runs 6.50 s"), "{err}");
+
+        // Dropping its slot removes it, and nothing is sampled.
+        let mut p = videos((1080, 1920), "cover");
+        p.effects = vec![behind("Ladakh", 3)];
+        let notes = apply(&mut p, serde_json::json!([{"op": "drop", "slot": 3}]))
+            .await
+            .unwrap();
+        assert!(p.effects.is_empty());
+        assert!(notes[0].contains("covered only dropped slots"), "{notes:?}");
+    }
+
+    /// The text-behind-subject needs format 5.
+    #[test]
+    fn a_text_behind_project_saves_as_version_5() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.json");
+        let mut p = videos((1080, 1920), "cover");
+        p.effects = vec![behind("Ladakh", 2)];
+        p.save(&path).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(v["version"], 5);
+        assert_eq!(v["effects"][0]["effect"], "text-behind-subject");
+        assert_eq!(ReelProject::load(&path).unwrap().effects, p.effects);
     }
 
     #[tokio::test]
