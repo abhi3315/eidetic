@@ -20,7 +20,8 @@ pub struct Paths {
     pub models_cache: PathBuf,
     /// Where renders keep their intermediates. Eidetic creates and removes
     /// `<cache_dir>/render/reel-*` work directories in it (plus `comp-*`
-    /// compositions, kept when the effects engine fails), and keeps the
+    /// compositions, kept when the effects engine fails, and the preview
+    /// sheets' `preview-*` frames), and keeps the
     /// optional effects engine, a persistent install, in `<cache_dir>/engine`;
     /// by default it is the base directory, which also holds the library and
     /// database.
@@ -86,8 +87,7 @@ fn resolve(
     } else {
         // Scratch space alone must not make startup fail where the data
         // paths were all given; it then lives in the system temp dir.
-        let dir = cache_dir
-            .unwrap_or_else(|| cache().unwrap_or_else(|_| std::env::temp_dir().join("eidetic")));
+        let dir = cache_dir.unwrap_or_else(|| cache().unwrap_or_else(|_| temp_scratch()));
         (None, dir)
     };
     let fallback = |sub: &str| {
@@ -104,6 +104,18 @@ fn resolve(
         },
         database_path: db.unwrap_or_else(|| fallback("eidetic.db")),
     })
+}
+
+/// Scratch space in the system temp dir, named per user on Unix: a shared
+/// `/tmp/eidetic` could be created first by another account, which could
+/// then refuse or tamper with every render's files.
+fn temp_scratch() -> PathBuf {
+    // SAFETY: getuid takes no arguments and cannot fail.
+    #[cfg(unix)]
+    let name = format!("eidetic-{}", unsafe { libc::getuid() });
+    #[cfg(not(unix))]
+    let name = String::from("eidetic");
+    std::env::temp_dir().join(name)
 }
 
 /// The per-platform base directory for an un-overridden install.
@@ -199,7 +211,16 @@ mod tests {
         )
         .expect("data paths alone are enough to start");
 
-        assert_eq!(config.paths.cache_dir, std::env::temp_dir().join("eidetic"));
+        assert_eq!(config.paths.cache_dir, temp_scratch());
+        #[cfg(unix)]
+        assert!(
+            config
+                .paths
+                .cache_dir
+                .ends_with(format!("eidetic-{}", unsafe { libc::getuid() })),
+            "named per user: {:?}",
+            config.paths.cache_dir
+        );
     }
 
     #[test]

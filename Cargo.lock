@@ -1049,6 +1049,7 @@ version = "0.9.0"
 dependencies = [
  "chrono",
  "kamadak-exif",
+ "libc",
  "serde",
  "tempfile",
  "thiserror",

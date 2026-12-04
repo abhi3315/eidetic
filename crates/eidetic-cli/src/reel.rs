@@ -1129,12 +1129,15 @@ pub fn render(
     }
     let effects = engine == Engine::Hyperframes;
     let secs: Vec<f64> = slots.iter().map(|s| s.duration).collect();
+    // Once per video slot, for the holds, the face placement and the
+    // segments alike: each probe is an ffprobe run.
+    let probes: Vec<_> = slots.iter().map(probe_video).collect();
     let holds = if effects {
         eidetic_render::effects::check(fx, &effect_spans(slots))?;
         refuse_nested_joints(slots).map_err(|e| joint_refusal(e, fx))?;
         // Only a covering range's last slot is asked for its overlap out.
         eidetic_render::effects::holds(fx, &secs, |last| {
-            overlap_out(slots, last, probe_video(&slots[last]).as_ref())
+            overlap_out(slots, last, probes[last].as_ref())
         })
     } else {
         vec![0.0; slots.len()]
@@ -1169,6 +1172,7 @@ pub fn render(
             ffmpeg,
             slots,
             i,
+            probes[i].as_ref(),
             (width, height),
             fit,
             look,
@@ -1202,7 +1206,7 @@ pub fn render(
         .unwrap_or_default();
     let mut notes = Vec::new();
     if effects {
-        let focus = panel_focus(slots, fx, fit, (width, height), picture_size);
+        let focus = panel_focus(slots, &probes, fx, fit, (width, height));
         let timeline = compose::Timeline {
             width,
             height,
@@ -1307,8 +1311,8 @@ pub enum SegmentCodec {
     ProRes,
 }
 
-/// Encode slot `i` of `slots` at `size` into `dir`: framed, tone-mapped
-/// when HDR, graded, and, with `tail_fade` (music under an ffmpeg-joined
+/// Encode slot `i` of `slots` at `size` into `dir`, given its `probe`
+/// ([`probe_video`]): framed, tone-mapped when HDR, graded, and, with `tail_fade` (music under an ffmpeg-joined
 /// reel), faded out at the end of the reel.
 ///
 /// Returns the segment's path and the extra seconds it runs past the
@@ -1321,6 +1325,7 @@ pub fn prepare_segment(
     ffmpeg: &Path,
     slots: &[Slot],
     i: usize,
+    probe: Option<&eidetic_ingest::video::VideoProbe>,
     size: (u32, u32),
     fit: Fit,
     look: Look,
@@ -1329,22 +1334,11 @@ pub fn prepare_segment(
     codec: SegmentCodec,
     dir: &Path,
 ) -> Result<(PathBuf, f64)> {
-    let slot = &slots[i];
-    // Once per video slot: its length bounds the overlap, its transfer
-    // decides the tone map.
-    let probe = probe_video(slot);
+    let slot = slots
+        .get(i)
+        .with_context(|| format!("no slot {} in a cut list of {}", i + 1, slots.len()))?;
     let (mut cmd, seg_path, overlap) = segment_command(
-        ffmpeg,
-        slots,
-        i,
-        probe.as_ref(),
-        size,
-        fit,
-        look,
-        hold,
-        tail_fade,
-        codec,
-        dir,
+        ffmpeg, slots, i, probe, size, fit, look, hold, tail_fade, codec, dir,
     );
     let done = subprocess::run(
         &mut cmd,
@@ -1386,7 +1380,10 @@ fn segment_command(
         SlotKind::Photo => format!(
             "{}{}",
             rotation_prefix(slot.rotate),
-            ken_burns_filter(width, height, rendered)
+            // Paced by what plays as a plain slot (its overlap included),
+            // so a covering effect's hold runs on at the zoom reached
+            // instead of slowing the push-in where it is seen.
+            ken_burns_filter(width, height, rendered, slot.duration + fade)
         ),
         SlotKind::Video | SlotKind::PhotoScenic => still_filter(slot, width, height, fit),
     };
@@ -1635,7 +1632,8 @@ fn overlap_out(slots: &[Slot], i: usize, probe: Option<&eidetic_ingest::video::V
     }
 }
 
-/// A video slot's probe; None for photos or an unreadable file.
+/// A video slot's probe (its length bounds the overlap, its transfer
+/// decides the tone map); None for photos or an unreadable file.
 fn probe_video(slot: &Slot) -> Option<eidetic_ingest::video::VideoProbe> {
     match slot.kind {
         SlotKind::Video => eidetic_ingest::video::probe(&slot.source).ok().flatten(),
@@ -1644,10 +1642,13 @@ fn probe_video(slot: &Slot) -> Option<eidetic_ingest::video::VideoProbe> {
 }
 
 /// The display size of what the render reads for `slot`: its recorded
-/// geometry, else a probe of the video.
-fn picture_size(slot: &Slot) -> Option<(u32, u32)> {
+/// geometry, else its `probe`'s.
+fn picture_size(
+    slot: &Slot,
+    probe: Option<&eidetic_ingest::video::VideoProbe>,
+) -> Option<(u32, u32)> {
     slot.geometry.map(|g| (g.width, g.height)).or_else(|| {
-        let p = probe_video(slot)?;
+        let p = probe?;
         Some((
             u32::try_from(p.width?).ok()?,
             u32::try_from(p.height?).ok()?,
@@ -1657,14 +1658,14 @@ fn picture_size(slot: &Slot) -> Option<(u32, u32)> {
 
 /// Where each slot's face lands across a `size` frame (see
 /// [`frame_focus`]), for the slots a covering effect in `fx` keeps faces
-/// inside its shapes; None elsewhere. `dims` gives the picture size the
-/// render reads for a slot.
-pub(crate) fn panel_focus(
+/// inside its shapes; None elsewhere. `probes` are the slots' probes, for
+/// a picture size no recorded geometry gives.
+fn panel_focus(
     slots: &[Slot],
+    probes: &[Option<eidetic_ingest::video::VideoProbe>],
     fx: &[EffectUse],
     fit: Fit,
     size: (u32, u32),
-    dims: impl Fn(&Slot) -> Option<(u32, u32)>,
 ) -> Vec<Option<f64>> {
     let mut focus = vec![None; slots.len()];
     let covering = fx
@@ -1674,7 +1675,8 @@ pub(crate) fn panel_focus(
         for i in u.first - 1..u.last {
             let slot = &slots[i];
             if slot.kind == SlotKind::Video && slot.focus_x.is_some() {
-                focus[i] = dims(slot).and_then(|d| frame_focus(slot, fit, size, d));
+                focus[i] = picture_size(slot, probes[i].as_ref())
+                    .and_then(|d| frame_focus(slot, fit, size, d));
             }
         }
     }
@@ -2580,12 +2582,13 @@ fn blur_fill_filter(w: u32, h: u32) -> String {
 }
 
 /// Ken Burns for stills: cover-crop to the frame, then a slow centred
-/// push-in. `d` is in *output frames* (30fps x hold seconds).
-fn ken_burns_filter(w: u32, h: u32, secs: f64) -> String {
+/// push-in over `secs` of output that reaches ~1.15x after `push_secs`
+/// (at most `secs`) and holds there.
+fn ken_burns_filter(w: u32, h: u32, secs: f64, push_secs: f64) -> String {
     let frames = (secs * 30.0).round().max(1.0) as u32;
     // Zoom rate scales so the push-in always lands at ~1.15x regardless of
-    // how long the beat span holds the photo.
-    let rate = 0.15 / frames as f64;
+    // how long the beat span shows the photo.
+    let rate = 0.15 / (push_secs.min(secs) * 30.0).round().max(1.0);
     format!(
         "{},zoompan=z='min(zoom+{rate:.6},1.15)':\
          x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':\
@@ -4584,6 +4587,7 @@ mod tests {
             ffmpeg,
             &slots,
             0,
+            probe_video(&slots[0]).as_ref(),
             size,
             Fit::Cover,
             Look::Natural,
@@ -4630,6 +4634,60 @@ mod tests {
             "{what}: range {:?}",
             info.range
         );
+    }
+
+    #[test]
+    fn a_prores_last_slot_with_the_tail_fade_encodes_bt709() {
+        let media = tempfile::tempdir().unwrap();
+        let (Some(sdr), Some(photo)) = (
+            synthetic_clip(media.path(), false),
+            synthetic_photo(media.path()),
+        ) else {
+            eprintln!("skipping: ffmpeg/ffprobe not installed");
+            return;
+        };
+        let slots = vec![
+            photo_slot(photo),
+            Slot {
+                source: sdr,
+                duration: 1.0,
+                ..video_at(AssetId::new(), 0.5)
+            },
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let ffmpeg = eidetic_ingest::video::ffmpeg().unwrap();
+        // The music reel's ending: the last slot fades out with the audio.
+        let (path, _) = prepare_segment(
+            ffmpeg,
+            &slots,
+            1,
+            probe_video(&slots[1]).as_ref(),
+            (180, 320),
+            Fit::Cover,
+            Look::Natural,
+            0.0,
+            true,
+            SegmentCodec::ProRes,
+            dir.path(),
+        )
+        .unwrap();
+        assert_bt709_prores(&segment_info(&path), "faded last slot");
+        // Past the end of the list is an error, not a panic.
+        let err = prepare_segment(
+            ffmpeg,
+            &slots,
+            2,
+            None,
+            (180, 320),
+            Fit::Cover,
+            Look::Natural,
+            0.0,
+            false,
+            SegmentCodec::ProRes,
+            dir.path(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("no slot 3"), "{err}");
     }
 
     #[test]
@@ -4755,6 +4813,7 @@ mod tests {
             ffmpeg,
             &[photo_slot(photo)],
             0,
+            None,
             (64, 36),
             Fit::Cover,
             Look::Natural,
@@ -4983,6 +5042,7 @@ mod tests {
                 ffmpeg,
                 &slots,
                 0,
+                probe_video(&slots[0]).as_ref(),
                 (90, 160),
                 Fit::Cover,
                 Look::Natural,
@@ -5109,6 +5169,21 @@ mod tests {
         assert_eq!(frame_focus(&faceless, Fit::Cover, frame, wide), None);
     }
 
+    /// A photo held under a covering effect pushes in at the pace of its
+    /// plain slot, then holds the zoom reached, rather than spreading the
+    /// push over a hold that later shapes mostly hide.
+    #[test]
+    fn a_held_photo_pushes_in_at_its_plain_pace() {
+        let held = ken_burns_filter(360, 640, 2.5, 0.5);
+        assert!(held.contains("zoom+0.010000,1.15"), "{held}");
+        assert!(held.contains("d=75:"), "{held}");
+        // A push longer than the output is cut to it.
+        assert_eq!(
+            ken_burns_filter(360, 640, 0.5, 2.0),
+            ken_burns_filter(360, 640, 0.5, 0.5)
+        );
+    }
+
     #[test]
     fn faces_are_placed_only_for_covering_ranges_from_the_recorded_geometry() {
         use eidetic_render::effects::{Effect, EffectKind};
@@ -5139,12 +5214,17 @@ mod tests {
             },
         ];
         // Recorded geometry only: slot 4's picture size is unknown.
-        let dims = |s: &Slot| s.geometry.map(|g| (g.width, g.height));
-        let focus = panel_focus(&slots, &fx, Fit::Cover, (1080, 1920), dims);
+        let focus = panel_focus(&slots, &vec![None; 6], &fx, Fit::Cover, (1080, 1920));
         let placed: Vec<bool> = focus.iter().map(Option::is_some).collect();
         assert_eq!(placed, [false, false, true, false, true, false]);
         assert!((focus[2].unwrap() - 0.526).abs() < 1e-3);
-        // The render's own lookup reads the recorded geometry first.
-        assert_eq!(picture_size(&slots[2]), Some((1920, 1080)));
+        // The recorded geometry comes before a probe.
+        let probe = eidetic_ingest::video::VideoProbe {
+            width: Some(640),
+            height: Some(360),
+            ..Default::default()
+        };
+        assert_eq!(picture_size(&slots[2], Some(&probe)), Some((1920, 1080)));
+        assert_eq!(picture_size(&slots[3], Some(&probe)), Some((640, 360)));
     }
 }
