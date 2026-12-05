@@ -3329,6 +3329,307 @@ fn a_reel_whose_music_starts_mid_track_renders_from_there() {
     assert_eq!(std::fs::read(&output).unwrap(), before);
 }
 
+/// Integrated loudness (LUFS), true peak (dBTP) and loudness range (LU)
+/// of a file's audio, from ffmpeg's ebur128 summary.
+fn loudness(path: &Path) -> (f64, f64, f64) {
+    let out = Command::new(eidetic_ingest::video::ffmpeg().unwrap())
+        .args(["-hide_banner", "-nostats", "-v", "info", "-i"])
+        .arg(path)
+        .args(["-map", "0:a", "-af", "ebur128=peak=true", "-f", "null", "-"])
+        .output()
+        .unwrap();
+    let log = String::from_utf8_lossy(&out.stderr);
+    let summary = log
+        .rsplit_once("Summary:")
+        .unwrap_or_else(|| panic!("no ebur128 summary for {}: {log}", path.display()))
+        .1;
+    let value = |key: &str| -> f64 {
+        summary
+            .lines()
+            .find_map(|l| l.trim().strip_prefix(key))
+            .and_then(|v| v.split_whitespace().next())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| panic!("no {key} in the ebur128 summary: {summary}"))
+    };
+    (value("I:"), value("Peak:"), value("LRA:"))
+}
+
+/// `source` (mono, 44.1 kHz) through `af`, as a stereo 16-bit wav,
+/// `dir/<name>.wav`.
+fn synthetic_track(dir: &Path, name: &str, source: &str, af: &str) -> PathBuf {
+    let path = dir.join(format!("{name}.wav"));
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        source,
+        "-af",
+        &format!("{af},pan=stereo|c0=c0|c1=c0"),
+        "-c:a",
+        "pcm_s16le",
+        path.to_str().unwrap(),
+    ]);
+    path
+}
+
+/// A track mastered loud: pink noise pushed 3 dB into clipping, about
+/// -9 LUFS with its true peak over 0 dBTP. One linear gain brings it to
+/// -14 LUFS under the true-peak ceiling.
+fn loud_track(dir: &Path) -> PathBuf {
+    let track = synthetic_track(
+        dir,
+        "loud",
+        "anoisesrc=d=20:c=pink:r=44100:a=1:seed=7",
+        "volume=3dB",
+    );
+    let (i, tp, lra) = loudness(&track);
+    assert!((-10.0..=-8.0).contains(&i), "loud fixture at {i} LUFS");
+    assert!(tp >= -1.0, "loud fixture peaks at {tp} dBTP");
+    assert!(
+        tp - i <= 12.0 && lra > 0.0,
+        "loud fixture: {tp} dBTP, LRA {lra}"
+    );
+    track
+}
+
+/// A quiet track: pink noise at about -35 LUFS with a -12 dBFS click every
+/// 2 s. The gain that would bring it to -14 LUFS puts the clicks over the
+/// true-peak ceiling, so loudnorm has to ride the gain.
+fn quiet_track(dir: &Path) -> PathBuf {
+    let track = synthetic_track(
+        dir,
+        "quiet",
+        "anoisesrc=d=20:c=pink:r=44100:a=0.07:seed=7[n];\
+         aevalsrc=0.25*eq(mod(n\\,88200)\\,0):s=44100:d=20[c];\
+         [n][c]amix=inputs=2:normalize=0[out0]",
+        "anull",
+    );
+    let (i, tp, _) = loudness(&track);
+    assert!((-37.0..=-33.0).contains(&i), "quiet fixture at {i} LUFS");
+    assert!(tp - i > 14.0, "quiet fixture: {tp} dBTP at {i} LUFS");
+    track
+}
+
+/// The length of [`music_project`]'s reel (s).
+const MUSIC_REEL_SECS: f64 = 15.0;
+
+/// Five 3 s photo slots, a reel of [`MUSIC_REEL_SECS`].
+fn music_project(dir: &Path) -> PathBuf {
+    let still = dir.join("still.png");
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=blue:s=64x36",
+        "-frames:v",
+        "1",
+        still.to_str().unwrap(),
+    ]);
+    let slots: Vec<SlotSpec> = (0..5).map(|_| photo(&still, 3.0)).collect();
+    write_project(dir, (64, 36), "cover", &slots)
+}
+
+/// Set `project`'s music to `track` from its top (none with `None`) and
+/// run `eidetic reel edit --engine ffmpeg` on it.
+fn render_with_music(dir: &Path, project: &Path, track: Option<&Path>) -> std::process::Output {
+    let mut v = saved(project);
+    v["audio"] = json!(track);
+    v["audio_start"] = json!(0.0);
+    std::fs::write(project, serde_json::to_vec(&v).unwrap()).unwrap();
+    eidetic(
+        dir,
+        &[
+            "reel",
+            "edit",
+            project.to_str().unwrap(),
+            "--engine",
+            "ffmpeg",
+        ],
+    )
+}
+
+/// One field of each audio stream of `video` (one line each), by ffprobe.
+fn audio_streams(video: &Path, field: &str) -> String {
+    let out = Command::new(eidetic_ingest::video::ffprobe().unwrap())
+        .args(["-v", "error", "-select_streams", "a"])
+        .args([
+            "-show_entries",
+            &format!("stream={field}"),
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(video)
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// A loud master and a quiet, peaky track both come out at -14 LUFS under
+/// -1 dBTP, at 48 kHz, with the tail fade intact; the render says what it
+/// measured and which mode ran.
+#[test]
+fn music_is_normalised_to_minus_14_lufs_and_keeps_its_tail_fade() {
+    if eidetic_ingest::video::ffmpeg().is_none() || eidetic_ingest::video::ffprobe().is_none() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let home = scratch();
+    let dir = home.path();
+    let project = music_project(dir);
+    let output = dir.join("reel.mp4");
+    for (track, mode) in [(loud_track(dir), "linear"), (quiet_track(dir), "dynamic")] {
+        let name = track.file_name().unwrap().to_string_lossy().into_owned();
+        let (before, ..) = loudness(&track);
+        let out = render_with_music(dir, &project, Some(&track));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{name}: {stderr}");
+
+        let (i, tp, _) = loudness(&output);
+        assert!((-15.0..=-13.0).contains(&i), "{name}: {i} LUFS");
+        assert!(tp <= -1.0, "{name}: true peak {tp} dBTP");
+        assert_eq!(audio_streams(&output, "sample_rate"), "48000", "{name}");
+
+        // The line reports the level before, over the reel's span.
+        let line = stderr
+            .lines()
+            .find(|l| l.starts_with(&format!("music {name}: ")))
+            .unwrap_or_else(|| panic!("no loudness line: {stderr}"));
+        let measured: f64 = line
+            .split_whitespace()
+            .nth(2)
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| panic!("no level in {line:?}"));
+        assert!((measured - before).abs() <= 1.5, "{line} (file: {before})");
+        assert!(line.contains("dBTP true peak"), "{line}");
+        assert!(line.contains(&format!("normalised ({mode})")), "{line}");
+
+        // The last 0.1 s of the 1 s linear fade-out ramps down from a
+        // tenth of full amplitude (about -25 dB) against the middle of the
+        // reel; normalising must not lift it.
+        let middle = mean_volume(&output, MUSIC_REEL_SECS / 2.0, 1.0);
+        let tail = mean_volume(&output, MUSIC_REEL_SECS - 0.1, 0.1);
+        assert!(
+            middle - tail >= 20.0,
+            "{name}: tail {tail} dB against {middle} dB"
+        );
+        // Over its last 0.2 s the same ramp's RMS is 0.2/sqrt(3) of full
+        // amplitude, -18.75 dB: the most that fade gives over that window.
+        let tail = mean_volume(&output, MUSIC_REEL_SECS - 0.2, 0.2);
+        assert!(
+            middle - tail >= 18.0,
+            "{name}: last 0.2 s at {tail} dB against {middle} dB"
+        );
+    }
+}
+
+/// A span at hiss level (about -60 LUFS) is not boosted 46 dB to -14: it
+/// stays at its own level, and the render says so.
+#[test]
+fn a_near_silent_span_is_left_at_its_level() {
+    if eidetic_ingest::video::ffmpeg().is_none() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let home = scratch();
+    let dir = home.path();
+    let project = music_project(dir);
+    let hiss = synthetic_track(
+        dir,
+        "hiss",
+        "anoisesrc=d=20:c=pink:r=44100:a=0.004:seed=7",
+        "anull",
+    );
+    let (before, ..) = loudness(&hiss);
+    assert!((-64.0..=-56.0).contains(&before), "hiss at {before} LUFS");
+    let out = render_with_music(dir, &project, Some(&hiss));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("music hiss.wav: ") && stderr.contains("left as is"),
+        "{stderr}"
+    );
+    let (after, ..) = loudness(&dir.join("reel.mp4"));
+    assert!((after - before).abs() <= 1.5, "{before} -> {after} LUFS");
+}
+
+#[test]
+fn two_renders_of_one_project_carry_the_same_audio() {
+    if eidetic_ingest::video::ffmpeg().is_none() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let home = scratch();
+    let dir = home.path();
+    let project = music_project(dir);
+    let track = loud_track(dir);
+    let output = dir.join("reel.mp4");
+    let first = dir.join("first.mp4");
+    for _ in 0..2 {
+        let out = render_with_music(dir, &project, Some(&track));
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if !first.exists() {
+            std::fs::rename(&output, &first).unwrap();
+        }
+    }
+    let md5 = audio_md5(&first);
+    assert!(!md5.is_empty(), "no audio in {}", first.display());
+    assert_eq!(audio_md5(&output), md5);
+}
+
+#[test]
+fn a_reel_without_music_has_no_audio_stream_and_no_measurement() {
+    if eidetic_ingest::video::ffmpeg().is_none() || eidetic_ingest::video::ffprobe().is_none() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let home = scratch();
+    let dir = home.path();
+    let project = music_project(dir);
+    let out = render_with_music(dir, &project, None);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(audio_streams(&dir.join("reel.mp4"), "index"), "");
+    assert!(!stderr.contains("LUFS"), "{stderr}");
+}
+
+/// A track ffmpeg cannot decode fails the render at the measurement, naming
+/// the track, and replaces nothing.
+#[test]
+fn an_undecodable_track_fails_the_render_naming_it() {
+    if eidetic_ingest::video::ffmpeg().is_none() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let home = scratch();
+    let dir = home.path();
+    let project = music_project(dir);
+    let out = render_with_music(dir, &project, None);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let output = dir.join("reel.mp4");
+    let before = bytes(&output);
+    let broken = dir.join("broken.mp3");
+    std::fs::write(&broken, b"this is not audio, whatever its name says").unwrap();
+    let out = render_with_music(dir, &project, Some(&broken));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("could not measure the loudness of the music")
+            && stderr.contains("broken.mp3"),
+        "{stderr}"
+    );
+    assert_eq!(bytes(&output), before);
+    assert_eq!(render_litter(dir), Vec::<String>::new());
+    assert_eq!(render_dir_listing(dir), Vec::<String>::new());
+}
+
 /// `profile,pix_fmt` of a file's video stream, as ffprobe prints them.
 fn video_format(path: &Path) -> String {
     let ffprobe = eidetic_ingest::video::ffprobe().unwrap();
@@ -4189,7 +4490,7 @@ fn audio_md5(video: &Path) -> String {
 /// The same project of four solid-colour clips (cut, a 0.5 s crossfade,
 /// cut, music under it) rendered by both engines, full size and preview,
 /// cuts and blends in the same frames, black only in the tail fade, the
-/// same length, tag and audio.
+/// same length, tag and audio, the music normalised to -14 LUFS.
 #[test]
 fn both_engines_cut_the_same_reel_at_full_and_preview_size() {
     let Some(engine_dir) = test_engine() else {
@@ -4198,14 +4499,7 @@ fn both_engines_cut_the_same_reel_at_full_and_preview_size() {
     let home = scratch();
     let dir = home.path();
     let clips = solid_clips(dir);
-    let track = dir.join("track.wav");
-    ffmpeg(&[
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=440:sample_rate=44100:duration=6",
-        track.to_str().unwrap(),
-    ]);
+    let track = loud_track(dir);
     let project = write_project(
         dir,
         (320, 180),
@@ -4274,6 +4568,10 @@ fn both_engines_cut_the_same_reel_at_full_and_preview_size() {
             );
             let n = frames(out);
             assert!((149..=151).contains(&n), "{what}: {n} frames");
+            // The loud master is normalised whichever engine drew the video.
+            let (i, tp, _) = loudness(out);
+            assert!((-15.0..=-13.0).contains(&i), "{what}: {i} LUFS");
+            assert!(tp <= -1.0, "{what}: true peak {tp} dBTP");
         }
         let (f, hf) = (&outputs[0].1, &outputs[1].1);
         assert!(
