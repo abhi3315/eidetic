@@ -3252,9 +3252,10 @@ fn mean_volume(path: &Path, from: f64, secs: f64) -> f64 {
         .unwrap()
 }
 
-/// A project whose music starts mid-track renders that part of the track:
-/// a track silent for its first 3 s and loud after, started at 3 s, is
-/// loud from the reel's first moment; started at the top it is silent.
+/// A project whose music starts mid-track renders, and measures, that part
+/// of the track: a track silent for its first 3 s and a tone after, started
+/// at 3 s, is the tone brought to -14 LUFS from the reel's first moment;
+/// started at the top it is silence, left as is.
 #[test]
 fn a_reel_whose_music_starts_mid_track_renders_from_there() {
     if eidetic_ingest::video::ffmpeg().is_none() {
@@ -3296,19 +3297,32 @@ fn a_reel_whose_music_starts_mid_track_renders_from_there() {
     let mut render_at = |mcp: &mut Mcp, start: f64| {
         v["audio_start"] = json!(start);
         std::fs::write(&project, serde_json::to_vec(&v).unwrap()).unwrap();
-        mcp.call("render", json!({"project": arg(&project)}))
+        let out = mcp
+            .call("render", json!({"project": arg(&project)}))
             .unwrap();
-        mean_volume(&output, 0.2, 1.0)
+        (mean_volume(&output, 0.2, 1.0), out["notes"].to_string())
     };
-    let mid = render_at(&mut mcp, 3.0);
+    let (mid, notes) = render_at(&mut mcp, 3.0);
     assert!(
         mid > -30.0,
         "started at 3 s the reel opens on the tone: {mid} dB"
     );
-    let top = render_at(&mut mcp, 0.0);
+    // The tone sits near -22 LUFS: measured from the top instead, the span
+    // would read silent and stay there.
+    let (i, ..) = loudness(&output);
+    assert!((-15.0..=-13.0).contains(&i), "started at 3 s: {i} LUFS");
+    assert!(
+        notes.contains("music track.wav: ") && notes.contains("normalised ("),
+        "{notes}"
+    );
+    let (top, notes) = render_at(&mut mcp, 0.0);
     assert!(
         top < -60.0,
         "started at the top it opens on silence: {top} dB"
+    );
+    assert!(
+        notes.contains("silent over the reel's span; left as is"),
+        "{notes}"
     );
     // A negative start is refused when the project loads; a start past
     // the track's end (ffmpeg would write a reel with no audio at all and
@@ -3448,22 +3462,6 @@ fn render_with_music(dir: &Path, project: &Path, track: Option<&Path>) -> std::p
     )
 }
 
-/// One field of each audio stream of `video` (one line each), by ffprobe.
-fn audio_streams(video: &Path, field: &str) -> String {
-    let out = Command::new(eidetic_ingest::video::ffprobe().unwrap())
-        .args(["-v", "error", "-select_streams", "a"])
-        .args([
-            "-show_entries",
-            &format!("stream={field}"),
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(video)
-        .output()
-        .unwrap();
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
 /// A loud master and a quiet, peaky track both come out at -14 LUFS under
 /// -1 dBTP, at 48 kHz, with the tail fade intact; the render says what it
 /// measured and which mode ran.
@@ -3487,16 +3485,16 @@ fn music_is_normalised_to_minus_14_lufs_and_keeps_its_tail_fade() {
         let (i, tp, _) = loudness(&output);
         assert!((-15.0..=-13.0).contains(&i), "{name}: {i} LUFS");
         assert!(tp <= -1.0, "{name}: true peak {tp} dBTP");
-        assert_eq!(audio_streams(&output, "sample_rate"), "48000", "{name}");
+        assert_eq!(stream_field(&output, "a", "sample_rate"), "48000", "{name}");
 
-        // The line reports the level before, over the reel's span.
+        // The note reports the level before, over the reel's span.
         let line = stderr
             .lines()
-            .find(|l| l.starts_with(&format!("music {name}: ")))
-            .unwrap_or_else(|| panic!("no loudness line: {stderr}"));
+            .find(|l| l.starts_with(&format!("note: music {name}: ")))
+            .unwrap_or_else(|| panic!("no loudness note: {stderr}"));
         let measured: f64 = line
             .split_whitespace()
-            .nth(2)
+            .nth(3)
             .and_then(|v| v.parse().ok())
             .unwrap_or_else(|| panic!("no level in {line:?}"));
         assert!((measured - before).abs() <= 1.5, "{line} (file: {before})");
@@ -3592,7 +3590,7 @@ fn a_reel_without_music_has_no_audio_stream_and_no_measurement() {
     let out = render_with_music(dir, &project, None);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "{stderr}");
-    assert_eq!(audio_streams(&dir.join("reel.mp4"), "index"), "");
+    assert_eq!(stream_field(&dir.join("reel.mp4"), "a", "index"), "");
     assert!(!stderr.contains("LUFS"), "{stderr}");
 }
 
@@ -4456,10 +4454,12 @@ fn black_starts(video: &Path) -> Vec<f64> {
         .collect()
 }
 
-/// One video stream field (`nb_read_frames`, `color_range`, …) by ffprobe.
-fn stream_field(video: &Path, field: &str) -> String {
+/// One field (`nb_read_frames`, `color_range`, `sample_rate`, …) of each
+/// stream of `video` that `streams` selects (`v:0`, `a`), one line each,
+/// by ffprobe.
+fn stream_field(video: &Path, streams: &str, field: &str) -> String {
     let out = Command::new(eidetic_ingest::video::ffprobe().unwrap())
-        .args(["-v", "error", "-count_frames", "-select_streams", "v:0"])
+        .args(["-v", "error", "-count_frames", "-select_streams", streams])
         .args([
             "-show_entries",
             &format!("stream={field}"),
@@ -4473,7 +4473,9 @@ fn stream_field(video: &Path, field: &str) -> String {
 }
 
 fn frames(video: &Path) -> i64 {
-    stream_field(video, "nb_read_frames").parse().unwrap()
+    stream_field(video, "v:0", "nb_read_frames")
+        .parse()
+        .unwrap()
 }
 
 /// The MD5 of a file's decoded audio.
@@ -4534,7 +4536,7 @@ fn both_engines_cut_the_same_reel_at_full_and_preview_size() {
             let what = format!("{engine} {size}");
             assert_eq!(size_of(out), (w as i64, h as i64), "{what}");
             assert_eq!(video_format(out), "High,yuv420p", "{what}");
-            let range = stream_field(out, "color_range");
+            let range = stream_field(out, "v:0", "color_range");
             if *engine == "hyperframes" {
                 assert_eq!(range, "tv", "{what}");
             } else {

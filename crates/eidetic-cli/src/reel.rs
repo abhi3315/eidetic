@@ -1100,11 +1100,11 @@ pub fn effect_spans<'a>(
 
 /// Render the cut list to `output` at `width`x`height`, 30fps, H.264. With
 /// `audio`, the track is laid under the cut, trimmed to the reel length
-/// with a one-second fade-out, and normalised in two passes: the span the
-/// reel carries is measured (fades included), then brought to -14 LUFS
-/// integrated with a -1.5 dBTP true-peak ceiling by ffmpeg's EBU R128
-/// `loudnorm` and resampled to 48 kHz. A span quieter than -50 LUFS is left
-/// as is. Prints one line with the measured level and the mode that ran.
+/// with a one-second fade-out and resampled to 48 kHz. Before any segment
+/// is encoded, the span the reel carries is measured (fades included); a
+/// span louder than -50 LUFS is then brought to -14 LUFS integrated with a
+/// -1.5 dBTP true-peak ceiling by ffmpeg's EBU R128 `loudnorm`, and a
+/// quieter one is left as is.
 ///
 /// `output` is only replaced once every ffmpeg step and `publish.check`
 /// have succeeded: the final encode lands in a staging directory beside it
@@ -1125,7 +1125,9 @@ pub fn effect_spans<'a>(
 /// music's tail fade is drawn in the composition.
 ///
 /// Returns notes on what the effects could not do as asked (a face a
-/// shape-split could not keep inside its shape); none from ffmpeg.
+/// shape-split could not keep inside its shape) and, with `audio`, one
+/// giving the music's measured level and whether, and in which loudnorm
+/// mode, it was normalised.
 ///
 /// A text-behind-subject's slot must be cover-framed ([`require_cover`]);
 /// its segment is matted frame by frame with the person-matte model from
@@ -1172,6 +1174,22 @@ pub fn render(
     } else {
         vec![0.0; slots.len()]
     };
+    let total = total_secs(slots);
+    // The music's fades and its level over the reel's span, measured before
+    // any encode so a track ffmpeg cannot read fails the render at once.
+    let music = audio
+        .map(|Music { track, start }| -> Result<_> {
+            let fade_start = (total - 1.0).max(0.0);
+            // Music cut in mid-track gets a 50 ms fade-in so it does not click.
+            let fades = if start > 0.0 {
+                format!("afade=t=in:st=0:d=0.05,afade=t=out:st={fade_start:.3}:d=1")
+            } else {
+                format!("afade=t=out:st={fade_start:.3}:d=1")
+            };
+            let measured = measure_loudness(ffmpeg, track, start, total, &fades)?;
+            Ok((track, start, fades, measured))
+        })
+        .transpose()?;
 
     // Off /tmp, often a small tmpfs: a long reel's segments add up.
     // Absolute because concat.txt lists the segment paths, and ffmpeg
@@ -1241,7 +1259,6 @@ pub fn render(
         }
     }
 
-    let total = total_secs(slots);
     // The ffmpeg joins can write the tag themselves; the effects engine
     // cannot, so its output always passes through one more ffmpeg run.
     let silent = if audio.is_none() && !effects {
@@ -1307,15 +1324,7 @@ pub fn render(
         xfade_chain(ffmpeg, &seg_paths, slots, &tag, &silent, join_deadline)?;
     }
 
-    if let Some(Music { track, start }) = audio {
-        let fade_start = (total - 1.0).max(0.0);
-        // Music cut in mid-track gets a 50 ms fade-in so it does not click.
-        let fades = if start > 0.0 {
-            format!("afade=t=in:st=0:d=0.05,afade=t=out:st={fade_start:.3}:d=1")
-        } else {
-            format!("afade=t=out:st={fade_start:.3}:d=1")
-        };
-        let measured = measure_loudness(ffmpeg, track, start, total, &fades)?;
+    if let Some((track, start, fades, measured)) = music {
         let normalise = measured.i > QUIET_LUFS;
         // loudnorm's output rate is its own (192 kHz when it rides the
         // gain), so every reel's audio is resampled to 48 kHz. The fades
@@ -1357,19 +1366,21 @@ pub fn render(
                     subprocess::stderr_tail(&done.stderr)
                 )
             })?;
-            eprintln!(
+            notes.push(format!(
                 "music {name}: {:.1} LUFS integrated, {:.1} dBTP true peak over the reel's span; \
                  normalised ({}) to {LOUDNESS_I} LUFS, true peak at most {LOUDNESS_TP} dBTP",
                 measured.i, measured.tp, ran.mode
-            );
+            ));
         } else if measured.i.is_finite() {
-            eprintln!(
+            notes.push(format!(
                 "music {name}: {:.1} LUFS over the reel's span, quieter than {QUIET_LUFS} LUFS; \
                  left as is",
                 measured.i
-            );
+            ));
         } else {
-            eprintln!("music {name}: silent over the reel's span; left as is");
+            notes.push(format!(
+                "music {name}: silent over the reel's span; left as is"
+            ));
         }
     } else if effects {
         let done = subprocess::run(
