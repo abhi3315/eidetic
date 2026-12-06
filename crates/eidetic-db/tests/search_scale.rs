@@ -10,7 +10,7 @@
 //! For each frame count in `EIDETIC_BENCH_FRAMES` (comma-separated, default
 //! `5,60`): `EIDETIC_BENCH_VIDEOS` (default 10000) videos of that many
 //! frames, plus 1000 photos, all 1152-dim. At 10k x 60 the database is about
-//! 2.7 GB; it goes under `EIDETIC_BENCH_DIR`, by default Cargo's
+//! 3 GB; it goes under `EIDETIC_BENCH_DIR`, by default Cargo's
 //! `CARGO_TARGET_TMPDIR` inside `target/` (a real disk, unlike a tmpfs
 //! `/tmp`), and is deleted afterwards. Only the public API is used, so the
 //! same file runs against any revision of the repo.

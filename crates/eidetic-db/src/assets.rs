@@ -107,6 +107,38 @@ pub const FRAME_SAMPLING: i64 = 2;
 /// Vector rows [`AssetsRepo::search_similar`] reads and scores at a time.
 const SEARCH_PAGE_ROWS: usize = 4096;
 
+/// A bound on one video's stored frames (the embed sampler keeps at most
+/// 60), so a filtered search that looks up `page_rows / VIDEO_FRAMES_BOUND`
+/// assets at a time reads at most a page of rows.
+const VIDEO_FRAMES_BOUND: usize = 64;
+
+/// One page of a model's photo rows after a rowid, in storage order.
+/// `+model_id` keeps SQLite off the model index, which would have to sort
+/// every page. Placeholders: model id, last rowid read, page size.
+const PHOTO_PAGE: &str = "SELECT rowid, asset_id, vector FROM embeddings \
+     WHERE +model_id = ? AND rowid > ? ORDER BY rowid LIMIT ?";
+
+/// One page of a model's frame rows after an `(asset_id, ts_secs)` key, in
+/// primary-key order; `+model_id` as in [`PHOTO_PAGE`]. Placeholders: model
+/// id, last asset id and timestamp read, page size.
+const FRAME_PAGE: &str = "SELECT asset_id, ts_secs, vector FROM frame_embeddings \
+     WHERE +model_id = ? AND (asset_id, ts_secs) > (?, ?) \
+     ORDER BY asset_id, ts_secs LIMIT ?";
+
+/// The photo and frame rows of `n` given assets from one model, looked up by
+/// primary key (`+model_id` keeps SQLite off the model indexes). A photo row
+/// has a NULL timestamp. Placeholders: model id, the `n` ids, then both again.
+fn allowed_rows_sql(n: usize) -> String {
+    let marks = std::iter::repeat_n("?", n).collect::<Vec<_>>().join(", ");
+    format!(
+        "SELECT asset_id, NULL, vector FROM embeddings \
+         WHERE +model_id = ? AND asset_id IN ({marks}) \
+         UNION ALL \
+         SELECT asset_id, ts_secs, vector FROM frame_embeddings \
+         WHERE +model_id = ? AND asset_id IN ({marks})"
+    )
+}
+
 /// The embed backlog for videos: no frame from the model sampled by the
 /// current [`FRAME_SAMPLING`]. Read by `fetch_videos_unembedded` and
 /// `fetch_stats`, like [`PENDING_IMAGES`]. Two placeholders: the model id,
@@ -378,7 +410,9 @@ impl AssetsRepo {
         }
     }
 
-    /// Override the ranking strategy — the seam for an approximate index.
+    /// Override how search scores each batch of rows it reads. An
+    /// approximate index needs more than this: search reads every candidate
+    /// row and keeps the best per asset itself (ADR-0005).
     pub fn with_index(pool: SqlitePool, index: Box<dyn VectorIndex>) -> Self {
         Self { pool, index }
     }
@@ -688,14 +722,19 @@ impl AssetsRepo {
     /// (delete + insert), so re-embedding is idempotent like
     /// [`Self::store_embedding`]. Each frame's motion is stored as given:
     /// `None` stays NULL ("not measured"), and a non-finite or out-of-range
-    /// value is refused before anything is written. The frames are recorded
-    /// as chosen by the current sampler, [`FRAME_SAMPLING`].
+    /// value is refused before anything is written, and so is an empty
+    /// `frames` ([`crate::Error::NoFrames`]), which would erase the video's
+    /// old frames. The frames are recorded as chosen by the current sampler,
+    /// [`FRAME_SAMPLING`].
     pub async fn store_frame_embeddings(
         &self,
         id: AssetId,
         frames: &[NewFrame],
         model_id: &str,
     ) -> crate::Result<()> {
+        if frames.is_empty() {
+            return Err(crate::Error::NoFrames { asset: id_text(id) });
+        }
         for f in frames {
             check_motion(id, f.motion)?;
             check_sideways(id, f.sideways)?;
@@ -1633,9 +1672,9 @@ impl AssetsRepo {
     /// Only rows produced by `model_id`, the model that embedded
     /// `query_vec`, take part. Width alone cannot say that: two exports of
     /// the same variant share a width, and so do rows written before model
-    /// ids named a pinned revision. Rows of assets outside `allowed` are
-    /// skipped before they are decoded, so a corrupt vector only fails a
-    /// search it could have ranked in.
+    /// ids named a pinned revision. With `allowed` set, only those assets'
+    /// rows are read, so a filtered search costs what its candidates hold
+    /// and a corrupt vector only fails a search it could have ranked in.
     pub async fn search_similar(
         &self,
         query_vec: &[f32],
@@ -1728,14 +1767,18 @@ impl AssetsRepo {
             .collect())
     }
 
-    /// Score `model_id`'s photo and frame rows against `query`, `page_rows`
-    /// at a time, keeping each allowed asset's best score (and, for a video,
-    /// the timestamp it came from). Returns how many rows the model has,
-    /// allowed or not, with the best scores.
+    /// Score `model_id`'s photo and frame rows against `query`, keeping each
+    /// asset's best score (and, for a video, the timestamp it came from).
+    /// Returns how many rows were read, with the best scores.
     ///
-    /// Pages are keyset seeks in storage order (rowid for photos, the
-    /// `(asset_id, ts_secs)` primary key for frames). `+model_id` keeps
-    /// SQLite off the model index, which would have to sort every page.
+    /// Without `allowed`, both tables are read `page_rows` at a time by
+    /// keyset seeks in storage order ([`PHOTO_PAGE`], [`FRAME_PAGE`]). With
+    /// it, only the allowed assets' rows are looked up by key
+    /// ([`allowed_rows_sql`]), so a photos-only or person filter never reads
+    /// frames it could not rank.
+    ///
+    /// Ranking and the collapse to one row per asset happen here, and
+    /// [`VectorIndex::top_k`] only scores one batch of rows at a time.
     async fn best_per_asset(
         &self,
         conn: &mut sqlx::SqliteConnection,
@@ -1750,22 +1793,22 @@ impl AssetsRepo {
         let mut best: std::collections::HashMap<AssetId, (f32, Option<f64>)> =
             std::collections::HashMap::new();
         let mut read = 0usize;
-        let mut score_page = |rows: Vec<(String, Option<f64>, Vec<u8>)>,
-                              table: &'static str|
-         -> crate::Result<()> {
+        // A photo row carries no timestamp, a frame row always does.
+        let mut score_page = |rows: Vec<(String, Option<f64>, Vec<u8>)>| -> crate::Result<()> {
+            read += rows.len();
             let mut keys = Vec::with_capacity(rows.len());
             let mut vectors = Vec::with_capacity(rows.len());
             for (id, ts, blob) in rows {
-                let asset = parse_id(&id);
-                if allowed.is_some_and(|a| !a.contains(&asset)) {
-                    continue;
-                }
                 let v = vector::decode(&blob).ok_or_else(|| crate::Error::CorruptRow {
-                    table,
+                    table: if ts.is_some() {
+                        "frame_embeddings"
+                    } else {
+                        "embeddings"
+                    },
                     column: "vector",
                     detail: format!("asset {id}: blob of {} bytes is not whole f32s", blob.len()),
                 })?;
-                keys.push((asset, ts));
+                keys.push((parse_id(&id), ts));
                 vectors.push(v);
             }
             for (i, score) in self.index.top_k(query, &vectors, vectors.len()) {
@@ -1778,63 +1821,72 @@ impl AssetsRepo {
             Ok(())
         };
 
-        let mut after_rowid = 0i64;
-        loop {
-            let rows: Vec<(i64, String, Vec<u8>)> = sqlx::query_as(
-                "SELECT rowid, asset_id, vector FROM embeddings \
-                 WHERE +model_id = ? AND rowid > ? ORDER BY rowid LIMIT ?",
-            )
-            .bind(model_id)
-            .bind(after_rowid)
-            .bind(page_rows as i64)
-            .fetch_all(&mut *conn)
-            .await
-            .map_err(crate::Error::Query)?;
-            let Some(last) = rows.last().map(|r| r.0) else {
-                break;
-            };
-            after_rowid = last;
-            read += rows.len();
-            let last_page = rows.len() < page_rows;
-            score_page(
-                rows.into_iter()
-                    .map(|(_, id, blob)| (id, None, blob))
-                    .collect(),
-                "embeddings",
-            )?;
-            if last_page {
-                break;
+        if let Some(allowed) = allowed {
+            let ids: Vec<String> = allowed.iter().map(|id| id_text(*id)).collect();
+            for chunk in ids.chunks((page_rows / VIDEO_FRAMES_BOUND).max(1)) {
+                // Safe: constant text plus `?` placeholders; every value goes
+                // through `.bind`.
+                let mut q = sqlx::query_as::<_, (String, Option<f64>, Vec<u8>)>(
+                    sqlx::AssertSqlSafe(allowed_rows_sql(chunk.len())),
+                )
+                .bind(model_id);
+                for id in chunk {
+                    q = q.bind(id.as_str());
+                }
+                q = q.bind(model_id);
+                for id in chunk {
+                    q = q.bind(id.as_str());
+                }
+                score_page(q.fetch_all(&mut *conn).await.map_err(crate::Error::Query)?)?;
             }
-        }
+        } else {
+            let mut after_rowid = 0i64;
+            loop {
+                let rows: Vec<(i64, String, Vec<u8>)> = sqlx::query_as(PHOTO_PAGE)
+                    .bind(model_id)
+                    .bind(after_rowid)
+                    .bind(page_rows as i64)
+                    .fetch_all(&mut *conn)
+                    .await
+                    .map_err(crate::Error::Query)?;
+                let Some(last) = rows.last().map(|r| r.0) else {
+                    break;
+                };
+                after_rowid = last;
+                let last_page = rows.len() < page_rows;
+                score_page(
+                    rows.into_iter()
+                        .map(|(_, id, blob)| (id, None, blob))
+                        .collect(),
+                )?;
+                if last_page {
+                    break;
+                }
+            }
 
-        let mut after: (String, f64) = (String::new(), 0.0);
-        loop {
-            let rows: Vec<(String, f64, Vec<u8>)> = sqlx::query_as(
-                "SELECT asset_id, ts_secs, vector FROM frame_embeddings \
-                 WHERE +model_id = ? AND (asset_id, ts_secs) > (?, ?) \
-                 ORDER BY asset_id, ts_secs LIMIT ?",
-            )
-            .bind(model_id)
-            .bind(&after.0)
-            .bind(after.1)
-            .bind(page_rows as i64)
-            .fetch_all(&mut *conn)
-            .await
-            .map_err(crate::Error::Query)?;
-            let Some((id, ts, _)) = rows.last() else {
-                break;
-            };
-            after = (id.clone(), *ts);
-            read += rows.len();
-            let last_page = rows.len() < page_rows;
-            score_page(
-                rows.into_iter()
-                    .map(|(id, ts, blob)| (id, Some(ts), blob))
-                    .collect(),
-                "frame_embeddings",
-            )?;
-            if last_page {
-                break;
+            let mut after: (String, f64) = (String::new(), 0.0);
+            loop {
+                let rows: Vec<(String, f64, Vec<u8>)> = sqlx::query_as(FRAME_PAGE)
+                    .bind(model_id)
+                    .bind(&after.0)
+                    .bind(after.1)
+                    .bind(page_rows as i64)
+                    .fetch_all(&mut *conn)
+                    .await
+                    .map_err(crate::Error::Query)?;
+                let Some((id, ts, _)) = rows.last() else {
+                    break;
+                };
+                after = (id.clone(), *ts);
+                let last_page = rows.len() < page_rows;
+                score_page(
+                    rows.into_iter()
+                        .map(|(id, ts, blob)| (id, Some(ts), blob))
+                        .collect(),
+                )?;
+                if last_page {
+                    break;
+                }
             }
         }
         Ok((read, best))
@@ -2088,6 +2140,13 @@ mod tests {
             .expect("other");
 
         let query = [1.0f32, 0.0];
+        let mut photo_and_video: Vec<AssetId> = want.keys().copied().collect();
+        photo_and_video.sort_by_key(|id| want[id].1.is_some());
+        let some: std::collections::HashSet<AssetId> =
+            [photo_and_video[0], photo_and_video[6]].into();
+        let everything: std::collections::HashSet<AssetId> = want.keys().copied().collect();
+        // Page sizes under one video's frame bound look up one asset at a
+        // time; 4096 looks them all up at once.
         for page in [1, 3, 4096] {
             let mut conn = repo.pool.acquire().await.expect("conn");
             let (read, best) = repo
@@ -2101,7 +2160,30 @@ mod tests {
                 assert!((got - score).abs() < 1e-6, "page {page}: {got} vs {score}");
                 assert_eq!(got_ts, *ts, "page {page}");
             }
+
+            for (allowed, rows) in [(&everything, 4 + 21), (&some, 1 + 7)] {
+                let (read, filtered) = repo
+                    .best_per_asset(&mut conn, &query, model, Some(allowed), page)
+                    .await
+                    .expect("filtered");
+                assert_eq!(read, rows, "page {page}: only the allowed rows are read");
+                assert_eq!(filtered.len(), allowed.len(), "page {page}");
+                for id in allowed {
+                    assert_eq!(filtered[id], best[id], "page {page}");
+                }
+            }
         }
+    }
+
+    /// The `EXPLAIN QUERY PLAN` detail lines of `sql`, with every
+    /// placeholder bound to NULL.
+    async fn plan(repo: &AssetsRepo, sql: &str) -> Vec<String> {
+        let rows: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                .fetch_all(&repo.pool)
+                .await
+                .expect("plan");
+        rows.into_iter().map(|r| r.3).collect()
     }
 
     /// The page queries seek in storage order; neither sorts, since a sort
@@ -2109,19 +2191,8 @@ mod tests {
     #[tokio::test]
     async fn page_queries_seek_without_sorting() {
         let (_dir, repo) = repo().await;
-        let plans = [
-            "EXPLAIN QUERY PLAN SELECT rowid, asset_id, vector FROM embeddings \
-             WHERE +model_id = ? AND rowid > ? ORDER BY rowid LIMIT ?",
-            "EXPLAIN QUERY PLAN SELECT asset_id, ts_secs, vector FROM frame_embeddings \
-             WHERE +model_id = ? AND (asset_id, ts_secs) > (?, ?) \
-             ORDER BY asset_id, ts_secs LIMIT ?",
-        ];
-        for sql in plans {
-            let rows: Vec<(i64, i64, i64, String)> = sqlx::query_as(sql)
-                .fetch_all(&repo.pool)
-                .await
-                .expect("plan");
-            let plan: Vec<&str> = rows.iter().map(|r| r.3.as_str()).collect();
+        for sql in [PHOTO_PAGE, FRAME_PAGE] {
+            let plan = plan(&repo, sql).await;
             assert!(
                 plan.iter().all(|step| !step.contains("TEMP B-TREE")),
                 "{sql}: {plan:?}"
@@ -2129,6 +2200,44 @@ mod tests {
             assert!(
                 plan.iter().any(|step| step.starts_with("SEARCH")),
                 "a keyset seek, not a scan from the start: {plan:?}"
+            );
+        }
+    }
+
+    /// A filtered search looks its assets up by primary key in both tables,
+    /// never by scanning one.
+    #[tokio::test]
+    async fn allowed_rows_are_looked_up_by_key() {
+        let (_dir, repo) = repo().await;
+        let plan = plan(&repo, &allowed_rows_sql(3)).await;
+        let reads: Vec<&String> = plan.iter().filter(|s| s.contains("embeddings")).collect();
+        assert_eq!(reads.len(), 2, "{plan:?}");
+        for step in reads {
+            assert!(
+                step.starts_with("SEARCH")
+                    && step.contains("(asset_id=?)")
+                    && !step.contains("model_idx"),
+                "{plan:?}"
+            );
+        }
+    }
+
+    /// The video backlog answers "has this video a current frame?" from the
+    /// `(model_id, sampling)` index alone, never touching the frame rows and
+    /// their vector overflow pages.
+    #[tokio::test]
+    async fn the_video_backlog_reads_only_the_sampling_index() {
+        let (_dir, repo) = repo().await;
+        let plan = plan(&repo, &format!("SELECT COUNT(*) {PENDING_VIDEOS}")).await;
+        let frames: Vec<&String> = plan
+            .iter()
+            .filter(|s| s.contains("frame_embeddings"))
+            .collect();
+        assert!(!frames.is_empty(), "{plan:?}");
+        for step in frames {
+            assert!(
+                step.contains("USING COVERING INDEX frame_embeddings_model_idx"),
+                "{plan:?}"
             );
         }
     }

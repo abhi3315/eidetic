@@ -1,22 +1,23 @@
 //! Vector search strategy (ADR-0005).
 //!
 //! Embeddings are stored as raw little-endian f32 blobs in the `embeddings`
-//! table and ranked in-process. The strategy sits behind [`VectorIndex`] so it
-//! can be swapped for an approximate index (usearch HNSW, or sqlite-vec's ANN
-//! once it stabilises) without touching any caller.
+//! and `frame_embeddings` tables and ranked in-process. Search
+//! (`AssetsRepo::search_similar`) reads them a batch of rows at a time and
+//! hands each batch to a [`VectorIndex`] to score; keeping the best row per
+//! asset and the final ranking happen in the repo.
 //!
 //! The default [`BruteForce`] is *exact*: it scores every stored vector, so
-//! recall is 100%. At personal-library scale that is both more accurate than
-//! an ANN index and fast enough — a few hundred thousand 1152-dim vectors is
-//! tens of milliseconds of SIMD-friendly dot products.
+//! recall is 100%. An approximate index (usearch HNSW, or sqlite-vec's ANN
+//! once it stabilises) would answer from its own persistent index instead of
+//! the rows search reads, so adopting one replaces the repo's batch scan, not
+//! only this trait's implementation (ADR-0005).
 
-/// Ranking strategy over stored embeddings.
+/// Scores a batch of candidate rows against a query.
 ///
-/// Results are indices into `stored` rather than asset ids: since video
-/// support (ADR-0011) one asset can own several frame vectors, and the
-/// caller needs to know *which row* matched (it carries the timestamp). An
-/// approximate implementation would keep its own persistent index and use
-/// `stored` only for dimensions; the exact implementation reads it directly.
+/// Results are indices into `stored`, the batch the caller passed, rather
+/// than asset ids: since video support (ADR-0011) one asset can own several
+/// frame vectors, and the caller needs to know *which row* matched (it
+/// carries the timestamp).
 pub trait VectorIndex: Send + Sync {
     /// Return up to `limit` `(index_into_stored, score)` pairs, highest
     /// score first.

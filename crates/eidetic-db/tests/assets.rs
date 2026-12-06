@@ -1311,11 +1311,23 @@ async fn a_video_sampled_at_the_current_density_is_never_pending() {
     assert_eq!((s.pending_videos, s.ready()), (0, 2));
 }
 
-/// A re-sample that stored nothing (every frame failed to decode) leaves the
-/// old frames in place: the video stays pending and searchable.
+/// A re-sample with no frame to store (every frame failed to decode) is
+/// refused and leaves the old frames in place: the video stays pending and
+/// searchable.
 #[tokio::test]
 async fn a_failed_re_sample_keeps_the_old_frames() {
-    let (_tmp, _pool, repo, video) = library_with_an_old_density_video().await;
+    let (_tmp, pool, repo, video) = library_with_an_old_density_video().await;
+    let err = repo
+        .store_frame_embeddings(video, &[], PINNED)
+        .await
+        .expect_err("an empty frame list is refused");
+    assert!(matches!(err, eidetic_db::Error::NoFrames { .. }), "{err}");
+    let (old,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM frame_embeddings WHERE sampling IS NULL")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    assert_eq!(old, 5, "the old frames survive");
     for _ in 0..2 {
         let backlog = repo.fetch_videos_unembedded(PINNED).await.expect("backlog");
         assert_eq!(backlog.iter().map(|v| v.0).collect::<Vec<_>>(), vec![video]);

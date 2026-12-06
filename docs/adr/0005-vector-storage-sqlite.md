@@ -41,6 +41,7 @@ Migrations: port the six `migrations/*.sql` to SQLite dialect (`$1`→`?`, JSONB
 **Bad / accepted:**
 
 - Brute-force scales linearly. Low tens of ms at a few hundred thousand; past ~1M it degrades and we take the usearch escalation. Acceptable given the anti-goals.
+  - *Update (2026-12):* since dense frame sampling (ADR-0011, 2026-12 update) a video stores up to 60 frame rows, so the vector count grows up to 60 per video, and about 17k long videos reach ~1M. The measured cost is about 1.2 s per unfiltered query at 1000 photos plus 10k videos × 60 frames (~601k rows, about 3 GB of blobs read), linear in frame rows; filtered searches read only their candidates' rows. See ADR-0011's "Search cost" for the numbers. Search now reads rows in batches and keeps the best row per asset in `AssetsRepo`, with `VectorIndex` scoring one batch at a time, so the ANN escalation replaces that scan rather than only the trait implementation.
 - SQLite has no native `vector`/UUID/`TIMESTAMPTZ`/JSONB types — the repo encodes them (sqlx `uuid`/`chrono` map to text/blob). One-time repo-layer cost.
 - sqlite-vec is a loadable extension and sqlx's extension-loading is currently rough — a reason v1 does brute-force-in-Rust rather than adopt sqlite-vec now.
 

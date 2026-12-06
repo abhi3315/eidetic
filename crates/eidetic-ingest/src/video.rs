@@ -776,13 +776,22 @@ const EMBED_SPACING_SECS: f64 = 3.0;
 /// The most frames the embed pass samples from one video.
 const EMBED_MAX_FRAMES: usize = 60;
 
+/// The fewest frames the embed pass gives a single-shot video of `d`
+/// seconds: the first sampler's count (one per ~2 s, at most 5), so no short
+/// clip lost samples when density rose. Part of `FRAME_SAMPLING` 2, and
+/// separate from the faces pass's count so a faces change leaves it alone.
+fn embed_single_shot_floor(d: f64) -> usize {
+    ((d / 2.0).round() as usize).clamp(1, 5)
+}
+
 /// The embed pass's sample timestamps (ADR-0011): about one frame every
 /// [`EMBED_SPACING_SECS`], at most [`EMBED_MAX_FRAMES`], so search can find a
 /// moment inside a long single-shot clip.
 ///
 /// A single-shot video (at most one shot of at least half a second, whatever
 /// cuts were detected around it) is sampled evenly between 10% and 90% of
-/// its duration, never fewer frames than the faces pass takes. With scenes, each shot wants one sample per
+/// its duration, never fewer frames than the first sampler took
+/// ([`embed_single_shot_floor`]). With scenes, each shot wants one sample per
 /// [`EMBED_SPACING_SECS`] (at least one) placed at the centres of equal bins,
 /// so every sample stays half a bin away from a cut. When the wants exceed
 /// the cap, every shot keeps one and the rest go to the shot with the longest
@@ -799,7 +808,10 @@ pub fn embed_sample_timestamps(duration_secs: Option<f64>, scenes: &[f64]) -> Ve
     let mut shots = shots(d, scenes);
     if shots.len() <= 1 {
         let dense = (0.8 * d / EMBED_SPACING_SECS).round() as usize + 1;
-        return even_spread(d, face_even_count(d).max(dense).min(EMBED_MAX_FRAMES));
+        return even_spread(
+            d,
+            embed_single_shot_floor(d).max(dense).min(EMBED_MAX_FRAMES),
+        );
     }
 
     if shots.len() > EMBED_MAX_FRAMES {
@@ -1424,16 +1436,14 @@ mod tests {
         let shots = shot_bounds(600.0, &cuts);
         let ts = embed_sample_timestamps(Some(600.0), &cuts);
         assert_eq!(ts.len(), 60, "the cap binds: {ts:?}");
-        let counts = per_shot(&ts, &shots);
-        assert!(counts.iter().all(|n| *n >= 1), "{counts:?}");
-        for i in 0..shots.len() {
-            for j in 0..shots.len() {
-                let (li, lj) = (shots[i].1 - shots[i].0, shots[j].1 - shots[j].0);
-                if li > lj {
-                    assert!(counts[i] >= counts[j], "{shots:?} got {counts:?}");
-                }
-            }
-        }
+        // Lengths 5, 15, 40, 10, 80, 150, 10, 90, 50, 140, 10 want 200 in
+        // all. Each keeps one and the 49 spare go by length per sample, so
+        // the counts follow the lengths rather than piling onto one shot.
+        assert_eq!(
+            per_shot(&ts, &shots),
+            vec![1, 2, 4, 1, 8, 14, 1, 9, 5, 14, 1],
+            "{ts:?}"
+        );
         assert!(ts.windows(2).all(|w| w[0] < w[1]), "sorted: {ts:?}");
     }
 
@@ -1446,8 +1456,10 @@ mod tests {
                     and update these pins";
         assert_eq!(eidetic_db::FRAME_SAMPLING, 2, "{bump}");
         let want_30: Vec<f64> = (1..=9).map(|k| 3.0 * k as f64).collect();
-        let pins: [(f64, &[f64], &[f64]); 4] = [
+        let pins: [(f64, &[f64], &[f64]); 5] = [
             (4.0, &[], &[0.4, 3.6]),
+            // The single-shot floor decides here, not the 3 s spacing.
+            (10.0, &[], &[1.0, 3.0, 5.0, 7.0, 9.0]),
             (30.0, &[], &want_30),
             (10.0, &[4.0, 7.0], &[2.0, 5.5, 8.5]),
             (12.0, &[6.0], &[1.5, 4.5, 7.5, 10.5]),
@@ -1465,6 +1477,14 @@ mod tests {
             (long[0] - 24.0).abs() < 1e-9 && (long[59] - 216.0).abs() < 1e-9,
             "{bump}"
         );
+        // Multi-shot with the 60-frame cap binding (the shots want 200).
+        let cuts = [
+            5.0, 20.0, 60.0, 70.0, 150.0, 300.0, 310.0, 400.0, 450.0, 590.0,
+        ];
+        let capped = embed_sample_timestamps(Some(600.0), &cuts);
+        assert_eq!(capped.len(), 60, "{bump}: {capped:?}");
+        assert_close(&capped[..7], &[2.5, 8.75, 16.25, 25.0, 35.0, 45.0, 55.0]);
+        assert_close(&capped[58..], &[585.0, 595.0]);
     }
 
     /// Playback transcode paths: an unsafe codec re-encodes to H.264; a safe
