@@ -235,8 +235,10 @@ opening and a shape-split on the drop.
   text lands only with `frame: "cover"`.
 - **Read the notes.** Each project in `create_reel`'s result has `notes`
   with one line per effect asked for, saying where it went (`drop:
-  shape-split placed on slots 9-13 (4.6 s)`) or why not. Tell the human
-  what landed and what did not. What to do about each:
+  shape-split placed on slots 9-13 (4.6 s)`) or why not. When `portrait`
+  overrode the recipe's orientation, they open with an `orientation:`
+  line; leave `portrait` out to follow the recipe. Tell the human what
+  landed and what did not. What to do about each:
   - **No engine** (`… not installed …; run eidetic engine install`): the
     reel was cut without effects. Ask the human to run `eidetic engine
     install` and plan again, or add the effects by hand once it is in.

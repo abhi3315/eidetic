@@ -207,8 +207,9 @@ enum Command {
         #[arg(long, value_parser = reel::Look::parse)]
         look: Option<reel::Look>,
 
-        /// Framing style: auto (faces → follow them with a cover-crop;
-        /// scenic shots → fit over a blurred backdrop), cover, blur, pad.
+        /// Framing style: auto (on portrait output, faces → follow them with
+        /// a cover-crop, scenic shots → fit over a blurred backdrop;
+        /// landscape output pads), cover, blur, pad.
         #[arg(long, default_value = "auto")]
         frame: String,
 

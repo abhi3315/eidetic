@@ -3116,6 +3116,14 @@ fn check_recipe_cli_validates_without_a_model_or_library() {
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(stdout.contains("valid recipe"), "{stdout}");
+        // Only the postcard says its orientation, and the line shows it.
+        if path.file_name().is_some_and(|f| f == "postcard.json") {
+            assert!(stdout.contains("(format 2, portrait)"), "{stdout}");
+        } else {
+            for o in [", portrait)", ", landscape)"] {
+                assert!(!stdout.contains(o), "{}: {stdout}", path.display());
+            }
+        }
     }
 
     let bad = dir.join("bad.json");
@@ -5469,6 +5477,44 @@ fn a_recipes_orientation_sizes_the_reel_unless_the_caller_gives_one() {
         orientation_notes(&dry(&["--portrait"]).stderr),
         Vec::<String>::new()
     );
+
+    // The saved project holds the size planned. Squad has no orientation,
+    // so it sizes as a prompt reel does: it takes --size, and --portrait
+    // beats --size; a --size against Postcard's orientation wins.
+    for (n, (recipe, extra, size, noted)) in [
+        (&squad, &["--size", "1280x720"][..], (1280, 720), false),
+        (
+            &squad,
+            &["--portrait", "--size", "1280x720"][..],
+            (1080, 1920),
+            false,
+        ),
+        (&postcard, &["--size", "1920x1080"][..], (1920, 1080), true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let output = dir.join(format!("sized{n}.mp4"));
+        let mut args: Vec<&std::ffi::OsStr> = vec![
+            "reel".as_ref(),
+            "--recipe".as_ref(),
+            recipe.as_os_str(),
+            "--duration".as_ref(),
+            "12".as_ref(),
+            "-o".as_ref(),
+            output.as_os_str(),
+        ];
+        args.extend(extra.iter().map(std::ffi::OsStr::new));
+        let out = planned(dir, &models, &args);
+        let project = saved(&output.with_extension("eidetic.json"));
+        assert_eq!(
+            (&project["width"], &project["height"]),
+            (&json!(size.0), &json!(size.1)),
+            "{extra:?}"
+        );
+        let notes = orientation_notes(&out.stderr);
+        assert_eq!(notes.len(), usize::from(noted), "{extra:?}: {notes:?}");
+    }
 
     let mut mcp = Mcp::start_env(dir, &[], &[("EIDETIC_MODELS_CACHE", models.as_path())]);
     for (n, (recipe, portrait, size, noted)) in [
