@@ -14,8 +14,9 @@ use tracing::info;
 
 pub mod assets;
 pub use assets::{
-    AssetDetail, AssetsRepo, DavAsset, FrameBacklog, InsertOutcome, LibraryStats, MomentKey,
-    MomentSignals, NewAsset, NewFrame, RecentAsset, RemovalManifest, SearchFilters, SearchResult,
+    AssetDetail, AssetsRepo, DavAsset, FRAME_SAMPLING, FrameBacklog, InsertOutcome, LibraryStats,
+    MomentKey, MomentSignals, NewAsset, NewFrame, RecentAsset, RemovalManifest, SearchFilters,
+    SearchResult,
 };
 
 pub mod cluster;

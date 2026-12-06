@@ -688,34 +688,40 @@ fn scene_cuts(path: &Path, deadline: Duration, gpu: bool) -> Result<Vec<f64>> {
     Ok(scenes)
 }
 
-/// One sample per scene, capped and duration-scaled (goals-v0.5.md #3).
+/// The shots scene boundaries split `[0, d)` into: `[0, s1), [s1, s2), …,
+/// [sn, d)`. Degenerate slivers under half a second are noise from rapid cuts
+/// and are dropped.
+fn shots(d: f64, scenes: &[f64]) -> Vec<(f64, f64)> {
+    let mut bounds = Vec::with_capacity(scenes.len() + 2);
+    bounds.push(0.0);
+    bounds.extend(scenes.iter().copied().filter(|s| *s > 0.0 && *s < d));
+    bounds.push(d);
+    bounds
+        .windows(2)
+        .map(|w| (w[0], w[1]))
+        .filter(|(a, b)| b - a >= 0.5)
+        .collect()
+}
+
+/// The faces pass's sample timestamps: one sample per scene, capped and
+/// duration-scaled (goals-v0.5.md #3).
 ///
 /// Scene boundaries split `[0, duration)` into shots; each shot contributes
 /// its midpoint. When there are more shots than the cap allows, the longest
 /// shots win (length is the cheap proxy for "this is where the content is").
 /// With no detected scenes — single-shot video, or detection unavailable —
-/// falls back to the plain even sampler.
-pub fn scene_sample_timestamps(duration_secs: Option<f64>, scenes: &[f64]) -> Vec<f64> {
+/// falls back to the faces pass's even sampler (at most 5 frames).
+pub fn face_sample_timestamps(duration_secs: Option<f64>, scenes: &[f64]) -> Vec<f64> {
     let Some(d) = duration_secs.filter(|d| *d > 0.0) else {
-        return sample_timestamps(duration_secs);
+        return face_even_timestamps(duration_secs);
     };
     if scenes.is_empty() {
-        return sample_timestamps(duration_secs);
+        return face_even_timestamps(duration_secs);
     }
 
-    // Shot list: [0, s1), [s1, s2), ..., [sn, d). Degenerate slivers under
-    // half a second are noise from rapid cuts and are dropped.
-    let mut bounds = Vec::with_capacity(scenes.len() + 2);
-    bounds.push(0.0);
-    bounds.extend(scenes.iter().copied().filter(|s| *s > 0.0 && *s < d));
-    bounds.push(d);
-    let mut shots: Vec<(f64, f64)> = bounds
-        .windows(2)
-        .map(|w| (w[0], w[1]))
-        .filter(|(a, b)| b - a >= 0.5)
-        .collect();
+    let mut shots = shots(d, scenes);
     if shots.is_empty() {
-        return sample_timestamps(duration_secs);
+        return face_even_timestamps(duration_secs);
     }
 
     // Cap scales with duration: a 10s clip keeps ~5, a long video up to 24.
@@ -740,20 +746,97 @@ pub fn thumbnail_ts(duration_secs: Option<f64>) -> f64 {
     }
 }
 
-/// Evenly spaced sample points across the middle 80% of the video, for frame
-/// embeddings. Sample count scales with duration (one per ~2s) and is capped
-/// at 5 (ADR-0011); a zero/unknown duration falls back to a single t=0 frame.
-pub fn sample_timestamps(duration_secs: Option<f64>) -> Vec<f64> {
+/// The faces pass's sample points for a single-shot video: evenly spaced
+/// across the middle 80%, one per ~2s, at most 5 (ADR-0011); a zero/unknown
+/// duration falls back to a single t=0 frame.
+fn face_even_timestamps(duration_secs: Option<f64>) -> Vec<f64> {
     let Some(d) = duration_secs.filter(|d| *d > 0.0) else {
         return vec![0.0];
     };
-    let count = ((d / 2.0).round() as usize).clamp(1, 5);
+    even_spread(d, face_even_count(d))
+}
+
+fn face_even_count(d: f64) -> usize {
+    ((d / 2.0).round() as usize).clamp(1, 5)
+}
+
+/// `count` points evenly spaced from 10% to 90% of `d` (the margins skip
+/// fade-ins and fade-outs); a single point sits at the middle.
+fn even_spread(d: f64, count: usize) -> Vec<f64> {
     if count == 1 {
         return vec![d * 0.5];
     }
     (0..count)
         .map(|i| d * (0.1 + 0.8 * i as f64 / (count - 1) as f64))
         .collect()
+}
+
+/// Seconds between the embed pass's samples.
+const EMBED_SPACING_SECS: f64 = 3.0;
+/// The most frames the embed pass samples from one video.
+const EMBED_MAX_FRAMES: usize = 60;
+
+/// The embed pass's sample timestamps (ADR-0011): about one frame every
+/// [`EMBED_SPACING_SECS`], at most [`EMBED_MAX_FRAMES`], so search can find a
+/// moment inside a long single-shot clip.
+///
+/// A single-shot video (at most one shot of at least half a second, whatever
+/// cuts were detected around it) is sampled evenly between 10% and 90% of
+/// its duration, never fewer frames than the faces pass takes. With scenes, each shot wants one sample per
+/// [`EMBED_SPACING_SECS`] (at least one) placed at the centres of equal bins,
+/// so every sample stays half a bin away from a cut. When the wants exceed
+/// the cap, every shot keeps one and the rest go to the shot with the longest
+/// stretch per sample, so a longer shot never gets fewer samples than a
+/// shorter one; with more shots than the cap, the longest shots win one
+/// each. A rapid-cut montage therefore samples once per shot, up to the cap.
+///
+/// Any change to the output must bump `eidetic_db::FRAME_SAMPLING`, which is
+/// how already-embedded videos are known to need re-sampling.
+pub fn embed_sample_timestamps(duration_secs: Option<f64>, scenes: &[f64]) -> Vec<f64> {
+    let Some(d) = duration_secs.filter(|d| *d > 0.0) else {
+        return vec![0.0];
+    };
+    let mut shots = shots(d, scenes);
+    if shots.len() <= 1 {
+        let dense = (0.8 * d / EMBED_SPACING_SECS).round() as usize + 1;
+        return even_spread(d, face_even_count(d).max(dense).min(EMBED_MAX_FRAMES));
+    }
+
+    if shots.len() > EMBED_MAX_FRAMES {
+        shots.sort_by(|a, b| (b.1 - b.0).total_cmp(&(a.1 - a.0)));
+        shots.truncate(EMBED_MAX_FRAMES);
+    }
+    let len = |(a, b): (f64, f64)| b - a;
+    let wants: Vec<usize> = shots
+        .iter()
+        .map(|s| ((len(*s) / EMBED_SPACING_SECS).round() as usize).max(1))
+        .collect();
+    let mut counts = vec![1usize; shots.len()];
+    for _ in shots.len()..EMBED_MAX_FRAMES {
+        // The shot whose samples are furthest apart, among those still short
+        // of their want; ties go to the earlier shot.
+        let next =
+            (0..shots.len())
+                .filter(|&i| counts[i] < wants[i])
+                .fold(None::<usize>, |best, i| match best {
+                    Some(b)
+                        if len(shots[b]) / counts[b] as f64 >= len(shots[i]) / counts[i] as f64 =>
+                    {
+                        Some(b)
+                    }
+                    _ => Some(i),
+                });
+        let Some(i) = next else { break };
+        counts[i] += 1;
+    }
+
+    let mut ts: Vec<f64> = shots
+        .iter()
+        .zip(&counts)
+        .flat_map(|(&(a, b), &n)| (0..n).map(move |k| a + (k as f64 + 0.5) * (b - a) / n as f64))
+        .collect();
+    ts.sort_by(f64::total_cmp);
+    ts
 }
 
 #[cfg(test)]
@@ -1051,17 +1134,17 @@ mod tests {
     }
 
     #[test]
-    fn sample_timestamps_scale_with_duration_and_cap_at_five() {
-        assert_eq!(sample_timestamps(Some(1.0)), vec![0.5]);
-        assert_eq!(sample_timestamps(Some(4.0)).len(), 2);
-        assert_eq!(sample_timestamps(Some(60.0)).len(), 5);
-        let ts = sample_timestamps(Some(10.0));
+    fn face_even_timestamps_scale_with_duration_and_cap_at_five() {
+        assert_eq!(face_even_timestamps(Some(1.0)), vec![0.5]);
+        assert_eq!(face_even_timestamps(Some(4.0)).len(), 2);
+        assert_eq!(face_even_timestamps(Some(60.0)).len(), 5);
+        let ts = face_even_timestamps(Some(10.0));
         assert_eq!(ts.len(), 5);
         assert!(
             (ts[0] - 1.0).abs() < 1e-9 && (ts[4] - 9.0).abs() < 1e-9,
             "middle 80%: {ts:?}"
         );
-        assert_eq!(sample_timestamps(None), vec![0.0]);
+        assert_eq!(face_even_timestamps(None), vec![0.0]);
     }
 
     #[test]
@@ -1181,37 +1264,207 @@ mod tests {
     }
 
     #[test]
-    fn scene_sampling_takes_shot_midpoints() {
+    fn face_sampling_takes_shot_midpoints() {
         // 10s video, cuts at 4 and 7: shots [0,4) [4,7) [7,10) -> midpoints.
-        let ts = scene_sample_timestamps(Some(10.0), &[4.0, 7.0]);
+        let ts = face_sample_timestamps(Some(10.0), &[4.0, 7.0]);
         assert_eq!(ts, vec![2.0, 5.5, 8.5]);
     }
 
     #[test]
-    fn scene_sampling_falls_back_without_scenes() {
+    fn face_sampling_falls_back_without_scenes() {
         assert_eq!(
-            scene_sample_timestamps(Some(10.0), &[]),
-            sample_timestamps(Some(10.0)),
+            face_sample_timestamps(Some(10.0), &[]),
+            face_even_timestamps(Some(10.0)),
             "single-shot video uses the even sampler"
         );
-        assert_eq!(scene_sample_timestamps(None, &[1.0]), vec![0.0]);
+        assert_eq!(face_sample_timestamps(None, &[1.0]), vec![0.0]);
     }
 
     #[test]
-    fn scene_sampling_caps_by_longest_shots() {
+    fn face_sampling_caps_by_longest_shots() {
         // 20 rapid cuts every 0.6s in a 12s video -> cap is max(5, 12/5)=5;
         // survivors are shots, all >= 0.5s, count capped.
         let scenes: Vec<f64> = (1..20).map(|i| i as f64 * 0.6).collect();
-        let ts = scene_sample_timestamps(Some(12.0), &scenes);
+        let ts = face_sample_timestamps(Some(12.0), &scenes);
         assert!(ts.len() <= 5, "capped: {ts:?}");
         assert!(ts.windows(2).all(|w| w[0] < w[1]), "sorted: {ts:?}");
     }
 
     #[test]
-    fn scene_sampling_drops_sub_half_second_slivers() {
+    fn face_sampling_drops_sub_half_second_slivers() {
         // Cut at 0.2s: the [0, 0.2) sliver is noise; the rest samples fine.
-        let ts = scene_sample_timestamps(Some(10.0), &[0.2]);
+        let ts = face_sample_timestamps(Some(10.0), &[0.2]);
         assert_eq!(ts, vec![5.1], "midpoint of [0.2, 10)");
+    }
+
+    fn assert_close(got: &[f64], want: &[f64]) {
+        assert_eq!(got.len(), want.len(), "{got:?} vs {want:?}");
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() < 1e-9, "{got:?} vs {want:?}");
+        }
+    }
+
+    /// The faces pass keeps its sparse sampling: at most 5 frames for a
+    /// single-shot video, however long.
+    #[test]
+    fn face_sampling_stays_sparse_on_long_single_shots() {
+        assert_close(
+            &face_sample_timestamps(Some(240.0), &[]),
+            &[24.0, 72.0, 120.0, 168.0, 216.0],
+        );
+        assert_close(
+            &face_sample_timestamps(Some(30.0), &[]),
+            &[3.0, 9.0, 15.0, 21.0, 27.0],
+        );
+    }
+
+    /// The samples each shot `[a, b)` holds.
+    fn per_shot(ts: &[f64], shots: &[(f64, f64)]) -> Vec<usize> {
+        shots
+            .iter()
+            .map(|&(a, b)| ts.iter().filter(|t| **t >= a && **t < b).count())
+            .collect()
+    }
+
+    /// Shot bounds from cut points, as `shots` builds them (no slivers in
+    /// these fixtures).
+    fn shot_bounds(d: f64, cuts: &[f64]) -> Vec<(f64, f64)> {
+        let mut b = vec![0.0];
+        b.extend_from_slice(cuts);
+        b.push(d);
+        b.windows(2).map(|w| (w[0], w[1])).collect()
+    }
+
+    #[test]
+    fn embed_sampling_spaces_a_long_single_shot_about_three_seconds_apart() {
+        let ts = embed_sample_timestamps(Some(240.0), &[]);
+        assert!(ts.len() <= 60 && ts.len() >= 50, "{} samples", ts.len());
+        assert!(
+            ts[0] >= 24.0 - 1e-9 && ts[ts.len() - 1] <= 216.0 + 1e-9,
+            "margins: {ts:?}"
+        );
+        for w in ts.windows(2) {
+            let gap = w[1] - w[0];
+            assert!((gap - 3.0).abs() <= 0.5, "gap {gap} in {ts:?}");
+        }
+        // Ten minutes still stops at the cap.
+        assert_eq!(embed_sample_timestamps(Some(600.0), &[]).len(), 60);
+    }
+
+    #[test]
+    fn embed_sampling_keeps_short_clips_at_least_as_dense_as_before() {
+        assert_close(&embed_sample_timestamps(Some(4.0), &[]), &[0.4, 3.6]);
+        let n = embed_sample_timestamps(Some(30.0), &[]).len();
+        assert!((9..=10).contains(&n), "30s clip: {n} samples");
+        for d in [0.5, 1.0, 2.0, 3.0, 4.0, 7.0, 10.0, 12.0, 20.0, 60.0] {
+            assert!(
+                embed_sample_timestamps(Some(d), &[]).len()
+                    >= face_sample_timestamps(Some(d), &[]).len(),
+                "{d}s"
+            );
+        }
+        assert_eq!(embed_sample_timestamps(None, &[1.0]), vec![0.0]);
+        assert_eq!(embed_sample_timestamps(Some(0.0), &[]), vec![0.0]);
+    }
+
+    #[test]
+    fn embed_sampling_gives_every_real_shot_a_sample() {
+        let cuts = [1.0, 1.6, 10.0, 25.0];
+        let ts = embed_sample_timestamps(Some(30.0), &cuts);
+        let counts = per_shot(&ts, &shot_bounds(30.0, &cuts));
+        assert!(counts.iter().all(|n| *n >= 1), "{counts:?} from {ts:?}");
+        // [1.6, 10) wants 3 and [10, 25) wants 5: denser than one per shot.
+        assert_eq!(counts, vec![1, 1, 3, 5, 2], "{ts:?}");
+    }
+
+    /// A cut that leaves one real shot (a sliver under half a second beside
+    /// it, or a cut outside the clip) samples like a single shot, keeping the
+    /// 10%/90% margins that skip fades.
+    #[test]
+    fn embed_sampling_treats_one_surviving_shot_as_a_single_shot() {
+        let single = embed_sample_timestamps(Some(240.0), &[]);
+        for cuts in [&[0.2][..], &[239.8], &[0.0, 240.0, 300.0]] {
+            assert_close(&embed_sample_timestamps(Some(240.0), cuts), &single);
+        }
+        assert_close(
+            &embed_sample_timestamps(Some(10.0), &[0.2]),
+            &embed_sample_timestamps(Some(10.0), &[]),
+        );
+    }
+
+    #[test]
+    fn embed_sampling_keeps_the_sixty_longest_of_many_shots() {
+        // 100 shots of distinct lengths, longest not grouped together.
+        let lens: Vec<f64> = (0..100)
+            .map(|i| 0.6 + ((i * 37) % 100) as f64 * 0.01)
+            .collect();
+        let mut cuts = Vec::new();
+        let mut t = 0.0;
+        for l in &lens[..99] {
+            t += l;
+            cuts.push(t);
+        }
+        let d = t + lens[99];
+        let ts = embed_sample_timestamps(Some(d), &cuts);
+        assert_eq!(ts.len(), 60);
+        let counts = per_shot(&ts, &shot_bounds(d, &cuts));
+        let mut by_len: Vec<usize> = (0..100).collect();
+        by_len.sort_by(|a, b| lens[*b].total_cmp(&lens[*a]));
+        for (rank, i) in by_len.iter().enumerate() {
+            let want = usize::from(rank < 60);
+            assert_eq!(counts[*i], want, "shot {i} (rank {rank})");
+        }
+    }
+
+    #[test]
+    fn embed_sampling_shares_the_cap_by_shot_length() {
+        let cuts = [
+            5.0, 20.0, 60.0, 70.0, 150.0, 300.0, 310.0, 400.0, 450.0, 590.0,
+        ];
+        let shots = shot_bounds(600.0, &cuts);
+        let ts = embed_sample_timestamps(Some(600.0), &cuts);
+        assert_eq!(ts.len(), 60, "the cap binds: {ts:?}");
+        let counts = per_shot(&ts, &shots);
+        assert!(counts.iter().all(|n| *n >= 1), "{counts:?}");
+        for i in 0..shots.len() {
+            for j in 0..shots.len() {
+                let (li, lj) = (shots[i].1 - shots[i].0, shots[j].1 - shots[j].0);
+                if li > lj {
+                    assert!(counts[i] >= counts[j], "{shots:?} got {counts:?}");
+                }
+            }
+        }
+        assert!(ts.windows(2).all(|w| w[0] < w[1]), "sorted: {ts:?}");
+    }
+
+    /// Pins the embed sampler's output. Changing it means already-embedded
+    /// videos were sampled differently: bump `eidetic_db::FRAME_SAMPLING`
+    /// with the change so `eidetic embed` re-samples them.
+    #[test]
+    fn embed_sampler_is_frame_sampling_v2() {
+        let bump = "the embed sampler changed: bump eidetic_db::FRAME_SAMPLING \
+                    and update these pins";
+        assert_eq!(eidetic_db::FRAME_SAMPLING, 2, "{bump}");
+        let want_30: Vec<f64> = (1..=9).map(|k| 3.0 * k as f64).collect();
+        let pins: [(f64, &[f64], &[f64]); 4] = [
+            (4.0, &[], &[0.4, 3.6]),
+            (30.0, &[], &want_30),
+            (10.0, &[4.0, 7.0], &[2.0, 5.5, 8.5]),
+            (12.0, &[6.0], &[1.5, 4.5, 7.5, 10.5]),
+        ];
+        for (d, scenes, want) in pins {
+            let got = embed_sample_timestamps(Some(d), scenes);
+            assert_eq!(got.len(), want.len(), "{bump}: {d}s {scenes:?} -> {got:?}");
+            for (g, w) in got.iter().zip(want) {
+                assert!((g - w).abs() < 1e-9, "{bump}: {d}s {scenes:?} -> {got:?}");
+            }
+        }
+        let long = embed_sample_timestamps(Some(240.0), &[]);
+        assert_eq!(long.len(), 60, "{bump}");
+        assert!(
+            (long[0] - 24.0).abs() < 1e-9 && (long[59] - 216.0).abs() < 1e-9,
+            "{bump}"
+        );
     }
 
     /// Playback transcode paths: an unsafe codec re-encodes to H.264; a safe

@@ -5356,6 +5356,14 @@ fn recipe_library(dir: &Path, models: &Path) {
     }
     planned(dir, models, &["import".as_ref(), media.as_os_str()]);
     planned(dir, models, &["embed".as_ref()]);
+    // Everything was sampled at the current density, so a second run has
+    // nothing left to embed.
+    let again = planned(dir, models, &["embed".as_ref()]);
+    assert!(
+        String::from_utf8_lossy(&again.stdout).contains("Nothing to do."),
+        "{}",
+        String::from_utf8_lossy(&again.stdout)
+    );
 }
 
 /// The plan's `orientation:` notes in a CLI run's stderr.
