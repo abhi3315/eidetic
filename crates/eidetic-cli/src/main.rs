@@ -228,8 +228,9 @@ enum Command {
         variations: u32,
 
         /// Renderer: auto (hyperframes when the project has effects, else
-        /// ffmpeg; a new reel has none), ffmpeg, or hyperframes (the
-        /// optional effects engine; needs `eidetic engine install`).
+        /// ffmpeg), ffmpeg, or hyperframes (the optional effects engine;
+        /// needs `eidetic engine install`). A recipe's effects are placed
+        /// only under auto or hyperframes; ffmpeg plans it without them.
         #[arg(long, default_value = "auto", value_parser = reel::Engine::parse)]
         engine: reel::Engine,
 
@@ -2635,16 +2636,6 @@ async fn reel_edit(
     Ok(())
 }
 
-/// Render `proj` to `target` with `engine`, resolved against the project's
-/// effects (`auto` picks the effects engine for them). An effects-engine
-/// render stops
-/// on Ctrl-C: its processes lead their own groups, which the terminal's
-/// Ctrl-C misses, so they are killed here, and the render may not publish
-/// after it (any earlier file at the target stays). `Ok(true)` means Ctrl-C
-/// came only once the render had been published; a Ctrl-C that arrived
-/// since an earlier effects-engine render (between variations, say) stops
-/// this one before it starts. Other engines keep Ctrl-C's default until an
-/// effects-engine render has taken it over: it ends the process.
 /// A failed render of a project with effects, with the way out: the
 /// project is already saved, and an effect the render refused can be
 /// removed from it. A render the user stopped gets no hint.
@@ -2661,6 +2652,15 @@ fn with_effect_hint(e: anyhow::Error, proj: &project::ReelProject) -> anyhow::Er
     ))
 }
 
+/// Render `proj` to `target` with `engine`, resolved against the project's
+/// effects (`auto` picks the effects engine for them). An effects-engine
+/// render stops on Ctrl-C: its processes lead their own groups, which the
+/// terminal's Ctrl-C misses, so they are killed here, and the render may not
+/// publish after it (any earlier file at the target stays). `Ok(true)` means
+/// Ctrl-C came only once the render had been published; a Ctrl-C that
+/// arrived since an earlier effects-engine render (between variations, say)
+/// stops this one before it starts. Other engines keep Ctrl-C's default
+/// until an effects-engine render has taken it over: it ends the process.
 async fn render_stoppable(
     proj: &project::ReelProject,
     mut target: project::RenderTarget,

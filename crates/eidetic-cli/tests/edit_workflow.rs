@@ -3172,6 +3172,29 @@ fn validate_recipe_and_create_reel_take_recipes_over_mcp() {
     assert_eq!(out["valid"], json!(true), "{out}");
     assert_eq!(out["sections"].as_array().unwrap().len(), 4);
 
+    // A format 2 recipe reports each section's effect.
+    let path = repo_recipe("postcard.json");
+    let out = mcp
+        .call("validate_recipe", json!({"recipe": path}))
+        .unwrap();
+    assert_eq!(out["valid"], json!(true), "{out}");
+    let effects: Vec<&serde_json::Value> = out["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| &s["effect"])
+        .collect();
+    assert_eq!(
+        effects,
+        [
+            &json!("text-behind-subject"),
+            &json!(null),
+            &json!("shape-split"),
+            &json!(null)
+        ],
+        "{out}"
+    );
+
     let out = mcp
         .call(
             "validate_recipe",
@@ -5204,10 +5227,9 @@ fn plan_setup() -> Option<PathBuf> {
 }
 
 /// `eidetic reel --recipe recipes/postcard.json` without the effects
-/// engine: the project is saved before the render, the reel renders with
-/// ffmpeg, no effect is placed, both uses are noted naming `eidetic engine
-/// install`, and the cut list is the one the same recipe without its
-/// effects plans.
+/// engine: the reel renders with ffmpeg and its project is saved, no effect
+/// is placed, both uses are noted naming `eidetic engine install`, and the
+/// cut list is the one the same recipe without its effects plans.
 #[test]
 fn a_recipe_with_effects_renders_without_the_engine_and_says_why() {
     let Some(models) = plan_setup() else {

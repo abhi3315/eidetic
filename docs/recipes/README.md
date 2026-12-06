@@ -146,9 +146,10 @@ it cannot be fetched, that effect is skipped and the reel is still planned.
 Every effect asked for gets one plan note, on stderr as `note: …` (`eidetic
 reel`, dry runs included) and in each project's `notes` (MCP `create_reel`). The
 note says where the effect went (`drop: shape-split placed on slots 9-13
-(4.6 s)`) or why it did not: no engine, no slot in the section, too few short
-slots in a row, every run repeats a shot, no shot with a place name, each
-checked shot's refusal, or no matte model.
+(4.6 s)`) or why it did not: no engine, a joint the effects engine cannot draw,
+no slot in the section, too few short slots in a row, every run repeats a shot,
+no shot with a place name, each checked shot's refusal, no matte model, or no
+ffmpeg to check a shot with.
 
 A placed effect is one `add_effect` could have made, and the planned project
 passes the same checks. A placed text-behind-subject passed a 5-frame check,

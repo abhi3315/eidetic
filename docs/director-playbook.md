@@ -236,6 +236,11 @@ opening and a shape-split on the drop.
     install` and plan again, or add the effects by hand once it is in.
   - **The ffmpeg engine was asked for**: plan with engine auto (the CLI's
     default) to get effects.
+  - **A joint the effects engine cannot draw** (`the 2.00 s joint into
+    slot 5 outlasts its 1.50 s …`): no effect was placed anywhere in the
+    reel. Shorten that joint (`transition`) or `retime` the slot
+    longer, then `add_effect` by hand, or plan again with a shorter recipe
+    `transition`.
   - **Too few short slots in a row** or **every run repeats a shot**: the
     drop's beat cuts were too long, or the library repeated itself there.
     `retime` or `swap` slots of the drop, then `add_effect` the
@@ -251,6 +256,8 @@ opening and a shape-split on the drop.
     shorter `text` by hand.
   - **The person-matte model could not be loaded**: the download failed.
     Check the network; the next plan or `add_effect` fetches it again.
+  - **ffmpeg was not found**: no shot could be checked. Ask the human to
+    install ffmpeg (or set `EIDETIC_FFMPEG_PATH`), then plan again.
 - **A placed text can still fail the render.** The plan checks 5 frames;
   the render checks every frame. The project is saved before the render,
   so on a refusal `edit_reel` with `{"op": "remove_effect", "effect": N}`
