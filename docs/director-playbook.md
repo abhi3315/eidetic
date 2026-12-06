@@ -214,6 +214,49 @@ open sky, water or a plain wall, the moment the reel says where it is.
 - **It needs the effects engine** (`eidetic engine install`), like every
   effect.
 
+### Recipes that place effects
+
+A recipe section can ask for a shape-split or a text-behind-subject
+(`"effect"`, format 2: [docs/recipes](recipes/README.md#format-version-2-effects)).
+`create_reel` then places each one where the footage fits it. The starter
+`recipes/postcard.json` puts the shot's place name behind a person in the
+opening and a shape-split on the drop.
+
+- **When to pick postcard.** A portrait reel of a trip, with a person
+  against open sky early on, music that has a drop, and the effects engine
+  installed. Without music there is no drop, so only the text can land.
+  On a landscape reel auto framing pads, so the text lands only with
+  `frame: "cover"`.
+- **Read the notes.** Each project in `create_reel`'s result has `notes`
+  with one line per effect asked for, saying where it went (`drop:
+  shape-split placed on slots 9-13 (4.6 s)`) or why not. Tell the human
+  what landed and what did not. What to do about each:
+  - **No engine** (`… not installed …; run eidetic engine install`): the
+    reel was cut without effects. Ask the human to run `eidetic engine
+    install` and plan again, or add the effects by hand once it is in.
+  - **The ffmpeg engine was asked for**: plan with engine auto (the CLI's
+    default) to get effects.
+  - **Too few short slots in a row** or **every run repeats a shot**: the
+    drop's beat cuts were too long, or the library repeated itself there.
+    `retime` or `swap` slots of the drop, then `add_effect` the
+    shape-split by hand.
+  - **No shot in this section has a place name**: the opening's shots carry
+    no GPS. `add_effect` the text-behind-subject by hand with typed
+    `text`.
+  - **A checked shot's refusal** (`slot 2 (Rishikesh): …busy…`): the
+    measure and limit are the same as `add_effect`'s. `swap` that slot for a
+    cleaner shot of the person and `add_effect` again, or leave it.
+  - **Not tried** (too short, not cover-framed, a place name over 16
+    characters): `retime` the slot, plan with `frame: "cover"`, or type a
+    shorter `text` by hand.
+  - **The person-matte model could not be loaded**: the download failed.
+    Check the network; the next plan or `add_effect` fetches it again.
+- **A placed text can still fail the render.** The plan checks 5 frames;
+  the render checks every frame. The project is saved before the render,
+  so on a refusal `edit_reel` with `{"op": "remove_effect", "effect": N}`
+  (CLI: `eidetic reel edit <project> --remove-effect N`), or `swap` its
+  slot, and render again.
+
 ## Editing conventions
 
 - **One look for the whole reel.** Phone clips rarely match; `look` grades

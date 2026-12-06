@@ -1969,34 +1969,39 @@ pub(crate) fn slot_fit(slot: &Slot, fit: Fit) -> Fit {
 /// frame, which pad and blur framing shrink. Names the cause and the fix.
 pub(crate) fn require_cover(slots: &[Slot], fx: &[EffectUse], fit: Fit) -> Result<()> {
     for (k, i, _) in text_behind::uses(fx) {
-        let slot = &slots[i];
-        let n = i + 1;
-        if slot_fit(slot, fit) == Fit::Cover {
-            continue;
+        if let Some(why) = cover_refusal(&slots[i], i + 1, fit) {
+            bail!(
+                "{}: it needs a cover-framed slot, and {why}",
+                fx[k].name(k + 1)
+            );
         }
-        let why = match (slot.kind, fit) {
-            (SlotKind::PhotoScenic, _) => format!(
-                "slot {n} is a scenic photo, which is blur-filled under any --frame; swap in a \
-                 video or a portrait photo"
-            ),
-            (_, Fit::Auto) => format!(
-                "slot {n} is framed blur (frame auto and the clip has no face data); plan with \
-                 --frame cover, or swap in a shot with a face"
-            ),
-            (_, Fit::Blur) => {
-                format!("slot {n} is framed blur (--frame blur); plan with --frame cover")
-            }
-            _ => format!(
-                "slot {n} is framed pad (--frame pad, or auto on a landscape reel, which pads); \
-                 plan with --frame cover"
-            ),
-        };
-        bail!(
-            "{}: it needs a cover-framed slot, and {why}",
-            fx[k].name(k + 1)
-        );
     }
     Ok(())
+}
+
+/// Why slot number `n` is not cover-framed under `fit`, with the fix; None
+/// when it is.
+pub(crate) fn cover_refusal(slot: &Slot, n: usize, fit: Fit) -> Option<String> {
+    if slot_fit(slot, fit) == Fit::Cover {
+        return None;
+    }
+    Some(match (slot.kind, fit) {
+        (SlotKind::PhotoScenic, _) => format!(
+            "slot {n} is a scenic photo, which is blur-filled under any --frame; swap in a \
+             video or a portrait photo"
+        ),
+        (_, Fit::Auto) => format!(
+            "slot {n} is framed blur (frame auto and the clip has no face data); plan with \
+             --frame cover, or swap in a shot with a face"
+        ),
+        (_, Fit::Blur) => {
+            format!("slot {n} is framed blur (--frame blur); plan with --frame cover")
+        }
+        _ => format!(
+            "slot {n} is framed pad (--frame pad, or auto on a landscape reel, which pads); \
+             plan with --frame cover"
+        ),
+    })
 }
 
 /// How many frames the edit-time check samples.

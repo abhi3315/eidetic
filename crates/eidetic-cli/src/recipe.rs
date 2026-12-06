@@ -11,14 +11,23 @@
 //! parameters (`{place}`) supplied when planning. The format is versioned by
 //! its `recipe` field; see docs/recipes/README.md for what may change within
 //! a version.
+//!
+//! A section may also ask for an effect (format 2). The planner places it
+//! after the cut list is planned, only where the footage fits it; the rules
+//! are the pure functions under "Placing a section's effect" below, and
+//! every use gets one note saying where it went or why not.
 
+use crate::reel::{self, Slot, Transition};
 use anyhow::Result;
+use eidetic_render::effects::{Effect, EffectKind, EffectUse, ShapeSplitParams, TextBehindParams};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
-/// The one format version this build reads and writes.
-pub const FORMAT: u32 = 1;
+/// The newest format version this build reads: 1, or 2 for a recipe whose
+/// sections ask for effects. Every version from 1 up to it is read.
+pub const FORMAT: u32 = 2;
 /// A recipe file is a few kilobytes; anything larger is not one.
 pub const MAX_BYTES: u64 = 64 * 1024;
 const MAX_SECTIONS: usize = 4;
@@ -29,7 +38,7 @@ const MAX_PARAMS: usize = 8;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Recipe {
-    /// Format version: 1.
+    /// Format version: 1, or 2 when a section has an `effect`.
     pub recipe: u32,
     /// Short name, e.g. "Trip montage".
     pub name: String,
@@ -103,6 +112,90 @@ pub struct Section {
     /// `transition`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition: Option<String>,
+    /// An effect to place in this section where its footage fits it
+    /// (format 2): shape-split or text-behind-subject, with that effect's
+    /// params beside `use`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effect: Option<SectionEffect>,
+}
+
+/// The effect a section asks for: `use` names it and the other fields are
+/// its params, checked by the effect itself (see [`check`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SectionEffect {
+    #[serde(rename = "use")]
+    pub kind: String,
+    #[serde(flatten)]
+    pub params: Map<String, Value>,
+}
+
+/// The effects a recipe section may ask for.
+const PLACEABLE: [EffectKind; 2] = [EffectKind::ShapeSplit, EffectKind::TextBehindSubject];
+
+/// The fields of a text-behind-subject that are templates in a recipe.
+const TEXT_FIELDS: [&str; 2] = ["text", "kicker"];
+
+/// The placeholder a text template may use without declaring it: the place
+/// name of the shot the text lands on.
+const PLACE: &str = "place";
+
+impl JsonSchema for SectionEffect {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "SectionEffect".into()
+    }
+
+    /// One branch per effect: its params' own schema plus `use`, with the
+    /// text fields described as templates.
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let mut branches = Vec::new();
+        for kind in PLACEABLE {
+            let mut schema = match kind {
+                EffectKind::ShapeSplit => ShapeSplitParams::json_schema(generator),
+                _ => TextBehindParams::json_schema(generator),
+            };
+            let obj = schema
+                .as_object_mut()
+                .expect("an effect's params schema is an object");
+            obj.remove("title");
+            obj.insert(
+                "description".into(),
+                Value::String(format!("{kind}: {}", kind.summary())),
+            );
+            let props = obj
+                .entry("properties")
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+                .expect("properties is an object");
+            for field in TEXT_FIELDS {
+                if let Some(Value::Object(p)) = props.get_mut(field) {
+                    let filled = p
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    p.insert(
+                        "description".into(),
+                        Value::String(format!(
+                            "A template over the recipe's params plus {{{PLACE}}}, the chosen \
+                             shot's place name. Filled in: {filled}"
+                        )),
+                    );
+                }
+            }
+            props.insert(
+                "use".into(),
+                serde_json::json!({ "const": kind.id(), "description": "The effect." }),
+            );
+            obj.entry("required")
+                .or_insert_with(|| Value::Array(Vec::new()))
+                .as_array_mut()
+                .expect("required is an array")
+                .insert(0, Value::String("use".into()));
+            obj.insert("additionalProperties".into(), Value::Bool(false));
+            branches.push(schema.to_value());
+        }
+        schemars::json_schema!({ "oneOf": branches })
+    }
 }
 
 /// The part of a reel a section fills. Opening is about the first 15% of
@@ -143,6 +236,18 @@ fn is_default<T: Default + PartialEq>(v: &T) -> bool {
     *v == T::default()
 }
 
+impl Role {
+    /// The role as recipes and notes write it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Role::Opening => "opening",
+            Role::Calm => "calm",
+            Role::Drop => "drop",
+            Role::Closing => "closing",
+        }
+    }
+}
+
 /// A section with its parameters filled in, ready to search.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Planned {
@@ -152,7 +257,72 @@ pub struct Planned {
     pub faces: Lean,
     pub motion: Lean,
     pub person: Option<String>,
-    pub transition: crate::reel::Transition,
+    pub transition: Transition,
+    /// The effect the section asks for, its params checked.
+    pub effect: Option<EffectAsk>,
+}
+
+/// A section's effect, ready to place.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EffectAsk {
+    ShapeSplit(ShapeSplitParams),
+    TextBehind(TextAsk),
+}
+
+impl EffectAsk {
+    pub fn kind(&self) -> EffectKind {
+        match self {
+            EffectAsk::ShapeSplit(_) => EffectKind::ShapeSplit,
+            EffectAsk::TextBehind(_) => EffectKind::TextBehindSubject,
+        }
+    }
+}
+
+/// A text-behind-subject whose `text` and `kicker` are still templates:
+/// they are filled once the shot, and so its place name, is known.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextAsk {
+    params: Map<String, Value>,
+    /// The recipe's param values.
+    values: BTreeMap<String, String>,
+}
+
+impl TextAsk {
+    /// Whether the text or kicker shows the shot's place name.
+    pub fn needs_place(&self) -> bool {
+        TEXT_FIELDS.iter().any(|f| {
+            self.params
+                .get(*f)
+                .and_then(Value::as_str)
+                .and_then(|t| placeholders(t).ok())
+                .is_some_and(|names| names.iter().any(|n| n == PLACE))
+        })
+    }
+
+    /// The params with the templates filled from the recipe's values and
+    /// `place`, checked as add_effect checks them; or why they are refused
+    /// (a place name too long, say).
+    pub fn text_for(&self, place: Option<&str>) -> std::result::Result<TextBehindParams, String> {
+        let mut values = self.values.clone();
+        match place {
+            Some(p) => {
+                values.insert(PLACE.into(), p.to_string());
+            }
+            None if self.needs_place() => return Err("the shot has no place name".into()),
+            None => {}
+        }
+        let mut params = self.params.clone();
+        for f in TEXT_FIELDS {
+            if let Some(Value::String(t)) = params.get_mut(f) {
+                *t = fill(t, &values);
+            }
+        }
+        match Effect::new(EffectKind::TextBehindSubject, Value::Object(params)) {
+            Ok(Effect::TextBehindSubject(p)) => Ok(p),
+            Ok(_) => unreachable!("Effect::new returns the kind it is given"),
+            Err(e) => Err(e.to_string()),
+        }
+    }
 }
 
 /// Parse and check a recipe. Errors name where in the file they are and
@@ -168,16 +338,16 @@ pub fn parse(bytes: &[u8]) -> std::result::Result<Recipe, Vec<String>> {
     // than a field-by-field complaint about things it legitimately has.
     if let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) {
         match v.get("recipe") {
-            Some(serde_json::Value::Number(n)) if n.as_u64() == Some(FORMAT as u64) => {}
-            Some(other) => {
-                return Err(vec![format!(
-                    "recipe: format version {other} is not supported; this build reads version {FORMAT}"
-                )]);
-            }
+            Some(serde_json::Value::Number(n))
+                if n.as_u64()
+                    .is_some_and(|n| (1..=u64::from(FORMAT)).contains(&n)) => {}
+            Some(other) => return Err(vec![unsupported(other)]),
             None => {
-                return Err(vec![format!(
-                    "recipe: missing; a recipe starts with \"recipe\": {FORMAT} (the format version)"
-                )]);
+                return Err(vec![
+                    "recipe: missing; a recipe starts with \"recipe\": 1 (the format version; 2 \
+                     when a section has an effect)"
+                        .into(),
+                ]);
             }
         }
     }
@@ -190,6 +360,12 @@ pub fn parse(bytes: &[u8]) -> std::result::Result<Recipe, Vec<String>> {
     }
 }
 
+fn unsupported(version: impl std::fmt::Display) -> String {
+    format!(
+        "recipe: format version {version} is not supported; this build reads versions 1 to {FORMAT}"
+    )
+}
+
 /// Everything wrong with a structurally valid recipe.
 pub fn check(r: &Recipe) -> Vec<String> {
     let mut errors = Vec::new();
@@ -200,10 +376,13 @@ pub fn check(r: &Recipe) -> Vec<String> {
             errors.push(format!("{path}: longer than {MAX_TEXT} characters"));
         }
     };
-    if r.recipe != FORMAT {
+    if !(1..=FORMAT).contains(&r.recipe) {
+        errors.push(unsupported(r.recipe));
+    }
+    if r.sections.iter().any(|s| s.effect.is_some()) && r.params.contains_key(PLACE) {
         errors.push(format!(
-            "recipe: format version {} is not supported; this build reads version {FORMAT}",
-            r.recipe
+            "params.{PLACE}: \"{PLACE}\" is reserved in a recipe with effects ({{{PLACE}}} is \
+             the shot's place name)"
         ));
     }
     text("name".into(), &r.name, &mut errors);
@@ -295,6 +474,9 @@ pub fn check(r: &Recipe) -> Vec<String> {
         {
             errors.push(format!("{}: {e}", at("transition")));
         }
+        if let Some(e) = &s.effect {
+            check_effect(r, e, &at("effect"), &mut used, &mut errors);
+        }
     }
     for name in r.params.keys() {
         if !used.contains(name) {
@@ -302,6 +484,66 @@ pub fn check(r: &Recipe) -> Vec<String> {
         }
     }
     errors
+}
+
+/// Check one section's `effect` at `path`: allowed by the recipe's
+/// version, an effect a recipe can place, its templates over declared
+/// params (or `{place}`), and params the effect itself accepts once
+/// filled. Params the templates use are added to `used`.
+fn check_effect(
+    r: &Recipe,
+    e: &SectionEffect,
+    path: &str,
+    used: &mut std::collections::BTreeSet<String>,
+    errors: &mut Vec<String>,
+) {
+    if r.recipe < 2 {
+        errors.push(format!(
+            "{path}: effects need \"recipe\": 2 (this recipe says {})",
+            r.recipe
+        ));
+        return;
+    }
+    let Some(kind) = PLACEABLE.into_iter().find(|k| k.id() == e.kind) else {
+        errors.push(format!(
+            "{path}.use: unknown effect {:?}; a recipe places {}",
+            e.kind,
+            PLACEABLE.map(EffectKind::id).join(" or ")
+        ));
+        return;
+    };
+    let mut params = e.params.clone();
+    if kind == EffectKind::TextBehindSubject {
+        for field in TEXT_FIELDS {
+            let Some(Value::String(t)) = params.get_mut(field) else {
+                continue;
+            };
+            let names = match placeholders(t) {
+                Ok(names) => names,
+                Err(why) => {
+                    errors.push(format!("{path}.{field}: {why}"));
+                    return;
+                }
+            };
+            let mut values = BTreeMap::new();
+            for n in names {
+                if n != PLACE && !r.params.contains_key(&n) {
+                    errors.push(format!(
+                        "{path}.{field}: uses {{{n}}}, which is not declared under params \
+                         ({{{PLACE}}} is the shot's place name)"
+                    ));
+                    return;
+                }
+                // A stand-in: the filled text is checked again when placed.
+                values.insert(n.clone(), "X".to_string());
+                used.insert(n);
+            }
+            *t = fill(t, &values);
+        }
+    }
+    if let Err(why) = Effect::new(kind, Value::Object(params)) {
+        errors.push(format!("{path}: {why}"));
+    }
 }
 
 /// The `{name}` placeholders in a template, in order; `{{` and `}}` are
@@ -389,8 +631,8 @@ pub fn plan(r: &Recipe, given: &BTreeMap<String, String>) -> Result<Vec<Planned>
         values.insert(name.clone(), v.clone());
     }
     let default_joint = match &r.transition {
-        Some(t) => crate::reel::Transition::parse(t)?,
-        None => crate::reel::Transition::Cut,
+        Some(t) => Transition::parse(t)?,
+        None => Transition::Cut,
     };
     r.sections
         .iter()
@@ -407,12 +649,31 @@ pub fn plan(r: &Recipe, given: &BTreeMap<String, String>) -> Result<Vec<Planned>
                 }),
                 person: s.person.as_ref().map(|p| fill(p, &values)),
                 transition: match &s.transition {
-                    Some(t) => crate::reel::Transition::parse(t)?,
+                    Some(t) => Transition::parse(t)?,
                     None => default_joint,
                 },
+                effect: s
+                    .effect
+                    .as_ref()
+                    .map(|e| effect_ask(e, &values))
+                    .transpose()?,
             })
         })
         .collect()
+}
+
+/// The typed form of an effect [`check`] accepted.
+fn effect_ask(e: &SectionEffect, values: &BTreeMap<String, String>) -> Result<EffectAsk> {
+    if e.kind == EffectKind::TextBehindSubject.id() {
+        return Ok(EffectAsk::TextBehind(TextAsk {
+            params: e.params.clone(),
+            values: values.clone(),
+        }));
+    }
+    match Effect::new(EffectKind::parse(&e.kind)?, Value::Object(e.params.clone()))? {
+        Effect::ShapeSplit(p) => Ok(EffectAsk::ShapeSplit(p)),
+        other => anyhow::bail!("a recipe cannot place the effect {}", other.kind()),
+    }
 }
 
 fn param_list(r: &Recipe) -> String {
@@ -468,6 +729,364 @@ pub fn assign(sections: &[Planned], starts: &[f64], hot: &[bool], total: f64) ->
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// Placing a section's effect
+//
+// Pure rules over a planned cut list: `section_of[i]` is slot i's section
+// (it may run past the slots when the library had fewer shots than spans).
+// Each rule returns the use it placed, if any, and its one note.
+// ---------------------------------------------------------------------------
+
+/// The most shots one text-behind-subject is checked on while planning:
+/// each check samples and mattes frames.
+pub const MAX_TEXT_TRIES: usize = 3;
+
+/// Why the frame check refused a text-behind-subject.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Refusal {
+    /// This shot does not take the text; the next one may.
+    Shot(String),
+    /// No shot can be checked (no matte model, no ffmpeg): stop trying.
+    Unavailable(String),
+}
+
+/// Slot indices of section `k`, among the first `n`.
+fn slots_of(section_of: &[usize], n: usize, k: usize) -> impl Iterator<Item = usize> + '_ {
+    (0..n.min(section_of.len())).filter(move |&i| section_of[i] == k)
+}
+
+/// `a-b`, 1-based, for a range of slot indices.
+fn slot_range(first: usize, last: usize) -> String {
+    format!("{}-{}", first + 1, last + 1)
+}
+
+/// Whether slots `i` and `j` repeat each other (see `near_duplicates`).
+fn repeats(slots: &[Slot], i: usize, j: usize) -> bool {
+    let names =
+        |a: usize, b: usize| reel::similar_to(slots, a).is_some_and(|v| v.contains(&(b + 1)));
+    names(i, j) || names(j, i)
+}
+
+/// Put section `k`'s shape-split on the first run of consecutive slots in
+/// its first stretch that meets the effect's limits (every slot short
+/// enough, the run's total within bounds, exactly `shapes.len() + 1` slots
+/// when `shapes` is given) and in which no slot repeats another. The joints
+/// inside the run become cuts; the joint into it is left as planned.
+pub fn place_shape_split(
+    slots: &mut [Slot],
+    section_of: &[usize],
+    k: usize,
+    label: &str,
+    p: &ShapeSplitParams,
+) -> (Option<EffectUse>, String) {
+    let kind = EffectKind::ShapeSplit;
+    let not = |why: String| (None, format!("{label}: {kind} not placed: {why}"));
+    let n = slots.len().min(section_of.len());
+    let Some(start) = slots_of(section_of, n, k).next() else {
+        return not("no slot of the reel is in this section".into());
+    };
+    let end = (start..n).find(|&i| section_of[i] != k).unwrap_or(n);
+    let run = shape_split_run(slots, start..end, label, p);
+    let run = match run {
+        Ok(run) => run,
+        Err(why) => return not(why),
+    };
+    let (first, last) = (run[0], run[run.len() - 1]);
+    let mut changed = 0;
+    for &i in &run[1..] {
+        if slots[i].transition_in != Transition::Cut {
+            slots[i].transition_in = Transition::Cut;
+            changed += 1;
+        }
+    }
+    let total: f64 = run.iter().map(|&i| slots[i].duration).sum();
+    let joints = if changed > 0 {
+        format!("; {changed} joint(s) inside it became cuts")
+    } else {
+        String::new()
+    };
+    (
+        Some(EffectUse {
+            effect: Effect::ShapeSplit(p.clone()),
+            first: first + 1,
+            last: last + 1,
+            seed: 0,
+        }),
+        format!(
+            "{label}: {kind} placed on slots {} ({total:.1} s){joints}",
+            slot_range(first, last)
+        ),
+    )
+}
+
+/// The slots [`place_shape_split`] puts a shape-split on within the
+/// stretch `range`, or why there are none.
+fn shape_split_run(
+    slots: &[Slot],
+    range: std::ops::Range<usize>,
+    label: &str,
+    p: &ShapeSplitParams,
+) -> std::result::Result<Vec<usize>, String> {
+    let lim = EffectKind::ShapeSplit.limits();
+    let (start, end) = (range.start, range.end);
+    let stretch = format!("slots {}", slot_range(start, end - 1));
+    let (min, max) = match &p.shapes {
+        Some(s) => (s.len() + 1, s.len() + 1),
+        None => (*lim.slots.start(), *lim.slots.end()),
+    };
+    let need = match &p.shapes {
+        Some(s) => format!(
+            "{min} slots in a row (one more than its {} shapes)",
+            s.len()
+        ),
+        None => format!("{min} slots in a row"),
+    };
+    if end - start < min {
+        return Err(format!(
+            "the {label}'s first stretch ({stretch}) has only {} slot(s); it needs {need}",
+            end - start
+        ));
+    }
+    let secs = |i: usize| slots[i].duration;
+    let short = |i: usize| {
+        let s = secs(i);
+        s >= lim.slot_secs.start() - 1e-6 && s <= lim.slot_secs.end() + 1e-6
+    };
+    // The longest run from `from` within the limits, stopping before a
+    // slot that repeats one already in it when `distinct`.
+    let run_from = |from: usize, distinct: bool| -> Vec<usize> {
+        let mut run: Vec<usize> = Vec::new();
+        let mut total = 0.0;
+        for i in from..end {
+            if run.len() == max
+                || !short(i)
+                || total + secs(i) > lim.total_secs.end() + 1e-6
+                || (distinct && run.iter().any(|&j| repeats(slots, i, j)))
+            {
+                break;
+            }
+            run.push(i);
+            total += secs(i);
+        }
+        run
+    };
+    let fits = |run: &Vec<usize>| {
+        run.len() >= min
+            && run.iter().map(|&i| secs(i)).sum::<f64>() >= lim.total_secs.start() - 1e-6
+    };
+    if let Some(run) = (start..end).map(|s| run_from(s, true)).find(fits) {
+        return Ok(run);
+    }
+    if let Some(run) = (start..end).map(|s| run_from(s, false)).find(fits) {
+        let (i, j) = run
+            .iter()
+            .enumerate()
+            .find_map(|(m, &i)| {
+                run[..m]
+                    .iter()
+                    .find(|&&j| repeats(slots, i, j))
+                    .map(|&j| (i, j))
+            })
+            .expect("a run that fits only without the repeat rule holds a repeat");
+        return Err(format!(
+            "every run of {need} in the {label}'s first stretch ({stretch}) repeats a shot \
+             (slot {} repeats slot {})",
+            i + 1,
+            j + 1
+        ));
+    }
+    let (lo, hi) = (start..end)
+        .map(secs)
+        .fold((f64::MAX, 0.0f64), |(lo, hi), s| (lo.min(s), hi.max(s)));
+    Err(format!(
+        "the {label}'s first stretch ({stretch}) has no {need} of {}-{} s each within {} s in \
+         all (its slots run {lo:.1}-{hi:.1} s)",
+        lim.slot_secs.start(),
+        lim.slot_secs.end(),
+        lim.total_secs.end()
+    ))
+}
+
+/// Put section `k`'s text-behind-subject on the first of its slots, in
+/// order, that passes `check` (the frame check add_effect runs). When the
+/// text shows `{place}`, a slot is a candidate only if `places[i]` names
+/// its place; slots whose filled text the effect refuses, whose length is
+/// out of the effect's limits or that are not cover-framed under `fit` are
+/// skipped without a check. At most [`MAX_TEXT_TRIES`] slots are checked,
+/// and a [`Refusal::Unavailable`] stops at once.
+#[allow(clippy::too_many_arguments)]
+pub fn place_text_behind(
+    slots: &[Slot],
+    section_of: &[usize],
+    k: usize,
+    label: &str,
+    fit: reel::Fit,
+    places: &[Option<String>],
+    ask: &TextAsk,
+    mut check: impl FnMut(usize, &TextBehindParams) -> std::result::Result<(), Refusal>,
+) -> (Option<EffectUse>, String) {
+    let kind = EffectKind::TextBehindSubject;
+    let lim = kind.limits();
+    let not = |why: String| (None, format!("{label}: {kind} not placed: {why}"));
+    let mut any = false;
+    let mut placeless = 0;
+    let mut reasons: Vec<String> = Vec::new();
+    let mut tries = 0;
+    let mut capped = false;
+    for i in slots_of(section_of, slots.len(), k) {
+        any = true;
+        let n = i + 1;
+        let place = places
+            .get(i)
+            .and_then(|p| p.as_deref())
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+        if ask.needs_place() && place.is_none() {
+            placeless += 1;
+            continue;
+        }
+        let shot = match place {
+            Some(p) => format!("slot {n} ({p})"),
+            None => format!("slot {n}"),
+        };
+        let params = match ask.text_for(place) {
+            Ok(p) => p,
+            Err(why) => {
+                reasons.push(format!("{shot} not tried: {why}"));
+                continue;
+            }
+        };
+        let secs = slots[i].duration;
+        if !(secs >= lim.slot_secs.start() - 1e-6 && secs <= lim.slot_secs.end() + 1e-6) {
+            reasons.push(format!(
+                "{shot} not tried: it runs {secs:.2} s; a {kind}'s slot runs {} to {} s",
+                lim.slot_secs.start(),
+                lim.slot_secs.end()
+            ));
+            continue;
+        }
+        if let Some(why) = reel::cover_refusal(&slots[i], n, fit) {
+            reasons.push(format!("{shot} not tried: {why}"));
+            continue;
+        }
+        if tries == MAX_TEXT_TRIES {
+            capped = true;
+            break;
+        }
+        tries += 1;
+        match check(i, &params) {
+            Ok(()) => {
+                let text = format!("{:?}", params.text);
+                return (
+                    Some(EffectUse {
+                        effect: Effect::TextBehindSubject(params),
+                        first: n,
+                        last: n,
+                        seed: 0,
+                    }),
+                    format!("{label}: {kind} {text} placed on {shot}"),
+                );
+            }
+            Err(Refusal::Shot(why)) => reasons.push(format!("{shot}: {why}")),
+            Err(Refusal::Unavailable(why)) => return not(why),
+        }
+    }
+    if !any {
+        return not("no slot of the reel is in this section".into());
+    }
+    if reasons.is_empty() {
+        return not("no shot in this section has a place name (assets.place)".into());
+    }
+    if placeless > 0 {
+        reasons.push(format!(
+            "{placeless} slot(s) without a place name (assets.place) skipped"
+        ));
+    }
+    if capped {
+        reasons.push(format!(
+            "stopped after {MAX_TEXT_TRIES} checked shots, the most a plan checks"
+        ));
+    }
+    not(reasons.join("; "))
+}
+
+/// Why the effects engine could not draw `slots`' joints as planned: the
+/// first joint that outlasts the slot it enters, or None. A placed effect
+/// sends the reel to that engine, so a cut list it refuses gets none.
+pub fn undrawable_joint(slots: &[Slot]) -> Option<String> {
+    (1..slots.len()).find_map(|i| {
+        let (t, d) = (slots[i].transition_in.secs(), slots[i].duration);
+        eidetic_render::compose::check_joint(i + 1, t, d)
+            .is_err()
+            .then(|| {
+                format!(
+                    "the {t:.2} s joint into slot {} outlasts its {d:.2} s, which the effects \
+                     engine cannot draw",
+                    i + 1
+                )
+            })
+    })
+}
+
+/// Place every effect `sections` ask for over a planned cut list, shape-
+/// splits first, then text-behind-subjects (whose `check` sees the final
+/// joints). With `off` (why effects cannot be placed at all) or a joint the
+/// effects engine cannot draw, nothing is placed and nothing is touched.
+/// Returns the uses in slot order and one note per use asked for.
+pub fn place_effects(
+    slots: &mut [Slot],
+    section_of: &[usize],
+    sections: &[Planned],
+    places: &[Option<String>],
+    fit: reel::Fit,
+    off: Option<&str>,
+    mut check: impl FnMut(&[Slot], usize, &TextBehindParams) -> std::result::Result<(), Refusal>,
+) -> (Vec<EffectUse>, Vec<String>) {
+    let asks: Vec<(usize, &EffectAsk)> = sections
+        .iter()
+        .enumerate()
+        .filter_map(|(k, s)| Some((k, s.effect.as_ref()?)))
+        .collect();
+    let label = |k: usize| sections[k].role.name();
+    let off = off.map(str::to_string).or_else(|| {
+        if asks.is_empty() {
+            None
+        } else {
+            undrawable_joint(slots)
+        }
+    });
+    if let Some(why) = off {
+        let notes = asks
+            .iter()
+            .map(|(k, a)| format!("{}: {} not placed: {why}", label(*k), a.kind()))
+            .collect();
+        return (Vec::new(), notes);
+    }
+    let mut placed = Vec::new();
+    // In section order, whichever order the uses are placed in.
+    let mut notes = vec![String::new(); asks.len()];
+    for (m, &(k, ask)) in asks.iter().enumerate() {
+        if let EffectAsk::ShapeSplit(p) = ask {
+            let (u, note) = place_shape_split(slots, section_of, k, label(k), p);
+            placed.extend(u);
+            notes[m] = note;
+        }
+    }
+    for (m, &(k, ask)) in asks.iter().enumerate() {
+        if let EffectAsk::TextBehind(t) = ask {
+            let slots = &*slots;
+            let (u, note) =
+                place_text_behind(slots, section_of, k, label(k), fit, places, t, |i, p| {
+                    check(slots, i, p)
+                });
+            placed.extend(u);
+            notes[m] = note;
+        }
+    }
+    placed.sort_by_key(|u: &EffectUse| u.first);
+    (placed, notes)
+}
+
 /// The JSON Schema of the format, as checked into docs/recipes/.
 #[cfg(test)]
 pub fn schema() -> serde_json::Value {
@@ -506,8 +1125,8 @@ mod tests {
     #[test]
     fn versions_unknown_fields_and_logic_are_refused() {
         let mut v = minimal();
-        v["recipe"] = json!(2);
-        assert!(errors(v)[0].contains("version 2 is not supported"));
+        v["recipe"] = json!(3);
+        assert!(errors(v)[0].contains("version 3 is not supported"));
         let mut v = minimal();
         v.as_object_mut().unwrap().remove("recipe");
         assert!(errors(v)[0].contains("missing"));
@@ -673,5 +1292,651 @@ mod tests {
         assert_eq!(p["place"], "Rishikesh, Uttarakhand");
         assert!(parse_params(&["place".into()]).is_err());
         assert!(parse_params(&["a=1".into(), "a=2".into()]).is_err());
+    }
+
+    // ---- Effects in recipes ----
+
+    fn with_effects() -> serde_json::Value {
+        json!({
+            "recipe": 2,
+            "name": "Postcard",
+            "params": {"region": {"description": "the region", "default": "Uttarakhand"}},
+            "sections": [
+                {"role": "opening", "queries": ["a person under open sky"],
+                 "effect": {"use": "text-behind-subject", "text": "{place}", "kicker": "{region} trip"}},
+                {"role": "drop", "queries": ["people jumping"], "kind": "video",
+                 "effect": {"use": "shape-split", "stroke_colour": "#ffd166"}},
+                {"role": "closing", "queries": ["friends smiling"]}
+            ]
+        })
+    }
+
+    #[test]
+    fn a_version_2_recipe_with_effects_parses_round_trips_and_plans() {
+        let v = with_effects();
+        let r = parse(&serde_json::to_vec(&v).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(&r).unwrap(), v);
+        let p = plan(&r, &BTreeMap::new()).unwrap();
+        let Some(EffectAsk::TextBehind(t)) = &p[0].effect else {
+            panic!(
+                "the opening asks for a text-behind-subject: {:?}",
+                p[0].effect
+            )
+        };
+        assert!(t.needs_place());
+        match &p[1].effect {
+            Some(EffectAsk::ShapeSplit(s)) => assert_eq!(s.stroke_colour, "#ffd166"),
+            other => panic!("the drop asks for a shape-split: {other:?}"),
+        }
+        assert_eq!(p[2].effect, None);
+
+        // A version 2 recipe without an effect is read as well.
+        let mut v = minimal();
+        v["recipe"] = json!(2);
+        assert!(parse(&serde_json::to_vec(&v).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn effects_are_refused_naming_the_section_and_field() {
+        let refused = |edit: &dyn Fn(&mut serde_json::Value), want: &str| {
+            let mut v = with_effects();
+            edit(&mut v);
+            let e = errors(v).join("\n");
+            assert!(e.contains(want), "missing {want:?} in:\n{e}");
+        };
+        refused(
+            &|v| v["recipe"] = json!(1),
+            "sections[0].effect: effects need \"recipe\": 2 (this recipe says 1)",
+        );
+        refused(
+            &|v| v["sections"][1]["effect"]["use"] = json!("sparkle"),
+            "sections[1].effect.use: unknown effect \"sparkle\"; a recipe places shape-split or \
+             text-behind-subject",
+        );
+        refused(
+            &|v| v["sections"][1]["effect"]["use"] = json!("title"),
+            "sections[1].effect.use: unknown effect \"title\"",
+        );
+        refused(
+            &|v| v["sections"][1]["effect"]["shapes"] = json!(["wedge", "star"]),
+            "sections[1].effect: shape-split: params: shapes: unknown variant `star`",
+        );
+        refused(
+            &|v| v["sections"][1]["effect"]["stroke_colour"] = json!("white"),
+            "sections[1].effect: shape-split: stroke_colour \"white\" is not a #rrggbb colour",
+        );
+        refused(
+            &|v| v["sections"][0]["effect"]["size"] = json!(3),
+            "sections[0].effect: text-behind-subject: params: unknown field `size`",
+        );
+        refused(
+            &|v| v["sections"][0]["effect"]["text"] = json!("{mood}"),
+            "sections[0].effect.text: uses {mood}, which is not declared under params",
+        );
+        refused(
+            &|v| v["sections"][0]["effect"]["kicker"] = json!("{region"),
+            "sections[0].effect.kicker: an unclosed or empty {placeholder}",
+        );
+        refused(
+            &|v| v["sections"][0]["effect"]["text"] = json!("a far too long literal title"),
+            "sections[0].effect: text-behind-subject: text is",
+        );
+        refused(
+            &|v| {
+                v["sections"][0]["effect"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("text");
+            },
+            "sections[0].effect: text-behind-subject: params: missing field `text`",
+        );
+        refused(
+            &|v| {
+                v["params"]["place"] = json!({"description": "where", "default": "Goa"});
+                v["sections"][0]["queries"] = json!(["{place} from above"]);
+            },
+            "params.place: \"place\" is reserved in a recipe with effects",
+        );
+        // The kicker is the only template using {region}; dropping it leaves
+        // the param unused.
+        refused(
+            &|v| {
+                v["sections"][0]["effect"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("kicker");
+            },
+            "params.region: declared but no template uses it",
+        );
+    }
+
+    #[test]
+    fn text_templates_fill_from_the_shot_and_the_params() {
+        let r = parse(&serde_json::to_vec(&with_effects()).unwrap()).unwrap();
+        let given = BTreeMap::from([("region".to_string(), "Ladakh".to_string())]);
+        let Some(EffectAsk::TextBehind(t)) = plan(&r, &given).unwrap().remove(0).effect else {
+            panic!("the opening asks for a text-behind-subject")
+        };
+        let p = t.text_for(Some("Leh")).unwrap();
+        assert_eq!(p.text, "Leh");
+        assert_eq!(p.kicker.as_deref(), Some("Ladakh trip"));
+        assert!(t.text_for(None).unwrap_err().contains("no place name"));
+        let long = t.text_for(Some("Thiruvananthapuram")).unwrap_err();
+        assert!(long.contains("at most 16"), "{long}");
+    }
+
+    /// The same recipe without its effects plans the same sections.
+    #[test]
+    fn the_postcard_plans_as_itself_without_effects() {
+        let bytes = std::fs::read(repo_root().join("recipes/postcard.json")).unwrap();
+        let with = parse(&bytes).unwrap();
+        let mut v: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        v["recipe"] = json!(1);
+        for s in v["sections"].as_array_mut().unwrap() {
+            s.as_object_mut().unwrap().remove("effect");
+        }
+        let without = parse(&serde_json::to_vec(&v).unwrap()).unwrap();
+        let mut a = plan(&with, &BTreeMap::new()).unwrap();
+        let b = plan(&without, &BTreeMap::new()).unwrap();
+        let kinds: Vec<_> = a
+            .iter()
+            .filter_map(|s| s.effect.as_ref().map(EffectAsk::kind))
+            .collect();
+        assert_eq!(
+            kinds,
+            [EffectKind::TextBehindSubject, EffectKind::ShapeSplit]
+        );
+        for s in &mut a {
+            s.effect = None;
+        }
+        assert_eq!(a, b);
+    }
+
+    /// Every `$ref` in `v` names a key under the root's `$defs`.
+    fn refs_resolve(v: &serde_json::Value, defs: &serde_json::Map<String, Value>) {
+        match v {
+            Value::Object(m) => {
+                if let Some(Value::String(r)) = m.get("$ref") {
+                    let name = r.strip_prefix("#/$defs/").unwrap_or_else(|| panic!("{r}"));
+                    assert!(defs.contains_key(name), "{r} does not resolve");
+                }
+                m.values().for_each(|v| refs_resolve(v, defs));
+            }
+            Value::Array(a) => a.iter().for_each(|v| refs_resolve(v, defs)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn the_schema_describes_section_effects() {
+        let s = schema();
+        let defs = s["$defs"].as_object().unwrap();
+        refs_resolve(&s, defs);
+        let effect = &defs["Section"]["properties"]["effect"];
+        assert!(
+            effect.to_string().contains("#/$defs/SectionEffect"),
+            "{effect}"
+        );
+        let branches = defs["SectionEffect"]["oneOf"].as_array().unwrap();
+        let uses: Vec<&str> = branches
+            .iter()
+            .map(|b| b["properties"]["use"]["const"].as_str().unwrap())
+            .collect();
+        assert_eq!(uses, ["shape-split", "text-behind-subject"]);
+        for b in branches {
+            assert_eq!(b["additionalProperties"], json!(false));
+            assert_eq!(b["required"][0], json!("use"));
+        }
+        let text = branches[1]["properties"]["text"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(text.contains("{place}"), "{text}");
+    }
+
+    // ---- Placement ----
+
+    use crate::reel::{SlotKind, SlotRef};
+
+    /// Photo slots (cover-framed under any frame) of `secs`, each from its
+    /// own asset, joined by short crossfades; none repeats another.
+    fn slots(secs: &[f64]) -> Vec<Slot> {
+        secs.iter()
+            .map(|&d| Slot {
+                asset: eidetic_core::AssetId::new(),
+                source: "/lib/a.jpg".into(),
+                kind: SlotKind::Photo,
+                start: 0.0,
+                duration: d,
+                focus_x: None,
+                rotate: 0,
+                sideways: None,
+                score: 0.3,
+                pinned: false,
+                transition_in: Transition::Crossfade { secs: 0.2 },
+                motion: None,
+                geometry: None,
+                near_duplicates: Some(Vec::new()),
+            })
+            .collect()
+    }
+
+    /// Mark slot `i` as repeating slot `j`.
+    fn repeat(s: &mut [Slot], i: usize, j: usize) {
+        let r = SlotRef {
+            asset: s[j].asset,
+            start: s[j].start,
+        };
+        s[i].near_duplicates = Some(vec![r]);
+    }
+
+    fn split() -> ShapeSplitParams {
+        match Effect::new(EffectKind::ShapeSplit, json!({})).unwrap() {
+            Effect::ShapeSplit(p) => p,
+            _ => unreachable!(),
+        }
+    }
+
+    fn joints(s: &[Slot]) -> Vec<bool> {
+        s.iter()
+            .map(|s| s.transition_in == Transition::Cut)
+            .collect()
+    }
+
+    #[test]
+    fn a_shape_split_lands_on_the_first_run_that_fits_its_section() {
+        // Section 1 (the drop) is slots 3-7; slot 3 runs 4 s.
+        let section_of = [0, 0, 1, 1, 1, 1, 1, 2, 2];
+        let mut s = slots(&[2.0, 2.0, 4.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
+        let (u, note) = place_shape_split(&mut s, &section_of, 1, "drop", &split());
+        let u = u.unwrap_or_else(|| panic!("{note}"));
+        assert_eq!((u.first, u.last), (4, 7), "never into the next section");
+        assert_eq!(
+            note,
+            "drop: shape-split placed on slots 4-7 (4.0 s); 3 joint(s) inside it became cuts"
+        );
+        // The joint into the run is left as planned; those inside are cuts.
+        assert_eq!(
+            joints(&s),
+            [false, false, false, false, true, true, true, false, false]
+        );
+    }
+
+    #[test]
+    fn a_shape_split_skips_long_slots_and_stays_in_the_first_stretch() {
+        let mut s = slots(&[1.0, 1.0, 3.2, 1.0, 1.0, 1.0]);
+        let (u, _) = place_shape_split(&mut s, &[0; 6], 0, "drop", &split());
+        let u = u.unwrap();
+        assert_eq!((u.first, u.last), (4, 6), "the run after the 3.2 s slot");
+
+        // Only the first stretch counts, even when a later one would fit.
+        let mut s = slots(&[1.0; 7]);
+        let before = joints(&s);
+        let (u, note) = place_shape_split(&mut s, &[0, 0, 1, 0, 0, 0, 0], 0, "drop", &split());
+        assert!(u.is_none());
+        assert_eq!(
+            note,
+            "drop: shape-split not placed: the drop's first stretch (slots 1-2) has only 2 \
+             slot(s); it needs 3 slots in a row"
+        );
+        assert_eq!(joints(&s), before, "nothing changes when nothing is placed");
+
+        // At most 10 s in all: 1.2 s slots give a run of 8.
+        let mut s = slots(&[1.2; 12]);
+        let (u, _) = place_shape_split(&mut s, &[0; 12], 0, "drop", &split());
+        let u = u.unwrap();
+        assert_eq!((u.first, u.last), (1, 8));
+    }
+
+    #[test]
+    fn a_shape_split_run_never_repeats_a_shot() {
+        let mut s = slots(&[1.0; 6]);
+        repeat(&mut s, 1, 0);
+        let (u, _) = place_shape_split(&mut s, &[0; 6], 0, "drop", &split());
+        assert_eq!(u.map(|u| (u.first, u.last)), Some((2, 6)));
+
+        let mut s = slots(&[1.0; 4]);
+        repeat(&mut s, 1, 0);
+        repeat(&mut s, 3, 2);
+        let (u, note) = place_shape_split(&mut s, &[0; 4], 0, "drop", &split());
+        assert!(u.is_none());
+        assert_eq!(
+            note,
+            "drop: shape-split not placed: every run of 3 slots in a row in the drop's first \
+             stretch (slots 1-4) repeats a shot (slot 2 repeats slot 1)"
+        );
+    }
+
+    #[test]
+    fn a_shape_split_says_why_it_was_not_placed() {
+        let mut s = slots(&[4.0, 4.1, 4.0, 4.0]);
+        let (u, note) = place_shape_split(&mut s, &[0; 4], 0, "drop", &split());
+        assert!(u.is_none());
+        assert_eq!(
+            note,
+            "drop: shape-split not placed: the drop's first stretch (slots 1-4) has no 3 slots \
+             in a row of 0.25-3 s each within 10 s in all (its slots run 4.0-4.1 s)"
+        );
+        // section_of covers every span, the slots only the filled ones.
+        let mut s = slots(&[1.0; 2]);
+        let (u, note) = place_shape_split(&mut s, &[0, 0, 1, 1, 1], 1, "drop", &split());
+        assert!(u.is_none());
+        assert_eq!(
+            note,
+            "drop: shape-split not placed: no slot of the reel is in this section"
+        );
+    }
+
+    #[test]
+    fn a_shapes_list_fixes_the_run_length() {
+        let p = match Effect::new(EffectKind::ShapeSplit, json!({"shapes": ["wedge", "iris"]})) {
+            Ok(Effect::ShapeSplit(p)) => p,
+            other => panic!("{other:?}"),
+        };
+        let mut s = slots(&[1.0; 6]);
+        let (u, _) = place_shape_split(&mut s, &[0; 6], 0, "drop", &p);
+        let u = u.unwrap();
+        assert_eq!((u.first, u.last), (1, 3));
+        let mut s = slots(&[1.0; 2]);
+        let (_, note) = place_shape_split(&mut s, &[0; 2], 0, "drop", &p);
+        assert!(
+            note.contains("it needs 3 slots in a row (one more than its 2 shapes)"),
+            "{note}"
+        );
+    }
+
+    fn text_ask(effect: serde_json::Value) -> TextAsk {
+        let mut v = with_effects();
+        v["sections"][0]["effect"] = effect;
+        let r = parse(&serde_json::to_vec(&v).unwrap()).unwrap();
+        match plan(&r, &BTreeMap::new()).unwrap().remove(0).effect {
+            Some(EffectAsk::TextBehind(t)) => t,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn place_ask() -> TextAsk {
+        text_ask(
+            json!({"use": "text-behind-subject", "text": "{place}", "kicker": "{region} trip"}),
+        )
+    }
+
+    fn places(names: &[Option<&str>]) -> Vec<Option<String>> {
+        names.iter().map(|p| p.map(str::to_string)).collect()
+    }
+
+    #[test]
+    fn text_behind_lands_on_the_first_placed_shot_that_passes() {
+        let s = slots(&[2.0; 5]);
+        let at = places(&[None, Some("Rishikesh"), Some("Goa"), None, Some("Leh")]);
+        let mut tried = Vec::new();
+        let (u, note) = place_text_behind(
+            &s,
+            &[0; 5],
+            0,
+            "opening",
+            reel::Fit::Auto,
+            &at,
+            &place_ask(),
+            |i, p| {
+                tried.push((i, p.text.clone()));
+                if i == 1 {
+                    Err(Refusal::Shot("the background is busy".into()))
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        assert_eq!(
+            tried,
+            [(1, "Rishikesh".to_string()), (2, "Goa".to_string())],
+            "slot 1 has no place"
+        );
+        let u = u.unwrap();
+        assert_eq!((u.first, u.last), (3, 3));
+        match &u.effect {
+            Effect::TextBehindSubject(p) => {
+                assert_eq!(p.text, "Goa");
+                assert_eq!(p.kicker.as_deref(), Some("Uttarakhand trip"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            note,
+            "opening: text-behind-subject \"Goa\" placed on slot 3 (Goa)"
+        );
+    }
+
+    #[test]
+    fn text_behind_checks_at_most_three_shots_and_lists_every_refusal() {
+        let s = slots(&[2.0; 6]);
+        let at = places(&[Some("A"), Some("B"), None, Some("C"), Some("D"), Some("E")]);
+        let mut calls = 0;
+        let (u, note) = place_text_behind(
+            &s,
+            &[0; 6],
+            0,
+            "opening",
+            reel::Fit::Auto,
+            &at,
+            &place_ask(),
+            |i, _| {
+                calls += 1;
+                Err(Refusal::Shot(format!("no person in slot {}", i + 1)))
+            },
+        );
+        assert!(u.is_none());
+        assert_eq!(calls, MAX_TEXT_TRIES);
+        assert_eq!(
+            note,
+            "opening: text-behind-subject not placed: slot 1 (A): no person in slot 1; slot 2 \
+             (B): no person in slot 2; slot 4 (C): no person in slot 4; 1 slot(s) without a \
+             place name (assets.place) skipped; stopped after 3 checked shots, the most a plan \
+             checks"
+        );
+    }
+
+    #[test]
+    fn text_behind_skips_unfit_shots_without_a_check() {
+        let mut s = slots(&[2.0, 1.0, 2.0, 2.0, 2.0]);
+        s[2].kind = SlotKind::PhotoScenic;
+        let at = places(&[
+            Some("Thiruvananthapuram"),
+            Some("Goa"),
+            Some("Leh"),
+            Some("Ooty"),
+            None,
+        ]);
+        let mut tried = Vec::new();
+        let (u, note) = place_text_behind(
+            &s,
+            &[0; 5],
+            0,
+            "opening",
+            reel::Fit::Auto,
+            &at,
+            &place_ask(),
+            |i, _| {
+                tried.push(i);
+                Ok(())
+            },
+        );
+        assert_eq!(tried, [3], "only the slot that fits is checked");
+        assert_eq!(u.map(|u| u.first), Some(4));
+        assert!(note.ends_with("placed on slot 4 (Ooty)"), "{note}");
+
+        // None fits: each one's reason, and nothing was checked.
+        let at = places(&[
+            Some("Thiruvananthapuram"),
+            Some("Goa"),
+            Some("Leh"),
+            None,
+            None,
+        ]);
+        let (u, note) = place_text_behind(
+            &s,
+            &[0; 5],
+            0,
+            "opening",
+            reel::Fit::Auto,
+            &at,
+            &place_ask(),
+            |_, _| panic!("no shot fits, so none is checked"),
+        );
+        assert!(u.is_none());
+        for want in [
+            "slot 1 (Thiruvananthapuram) not tried: text-behind-subject: text is 18 characters; at most 16",
+            "slot 2 (Goa) not tried: it runs 1.00 s; a text-behind-subject's slot runs 1.5 to 6 s",
+            "slot 3 (Leh) not tried: slot 3 is a scenic photo",
+            "2 slot(s) without a place name (assets.place) skipped",
+        ] {
+            assert!(note.contains(want), "missing {want:?} in {note}");
+        }
+    }
+
+    #[test]
+    fn text_behind_without_places_or_a_matte_is_not_placed() {
+        let s = slots(&[2.0; 3]);
+        let (u, note) = place_text_behind(
+            &s,
+            &[0; 3],
+            0,
+            "opening",
+            reel::Fit::Auto,
+            &[],
+            &place_ask(),
+            |_, _| panic!("no candidate"),
+        );
+        assert!(u.is_none());
+        assert_eq!(
+            note,
+            "opening: text-behind-subject not placed: no shot in this section has a place name \
+             (assets.place)"
+        );
+
+        let at = places(&[Some("A"), Some("B"), Some("C")]);
+        let mut calls = 0;
+        let (u, note) = place_text_behind(
+            &s,
+            &[0; 3],
+            0,
+            "opening",
+            reel::Fit::Auto,
+            &at,
+            &place_ask(),
+            |_, _| {
+                calls += 1;
+                Err(Refusal::Unavailable(
+                    "the person-matte model could not be loaded: offline".into(),
+                ))
+            },
+        );
+        assert!(u.is_none());
+        assert_eq!(calls, 1, "a missing model stops at once");
+        assert_eq!(
+            note,
+            "opening: text-behind-subject not placed: the person-matte model could not be \
+             loaded: offline"
+        );
+
+        // A text that shows no place name takes shots without one.
+        let fixed =
+            text_ask(json!({"use": "text-behind-subject", "text": "Summer", "kicker": "{region}"}));
+        let (u, note) = place_text_behind(
+            &s,
+            &[0; 3],
+            0,
+            "opening",
+            reel::Fit::Auto,
+            &[],
+            &fixed,
+            |_, _| Ok(()),
+        );
+        assert_eq!(u.map(|u| u.first), Some(1));
+        assert_eq!(
+            note,
+            "opening: text-behind-subject \"Summer\" placed on slot 1"
+        );
+    }
+
+    fn sections_with_effects() -> Vec<Planned> {
+        let r = parse(&serde_json::to_vec(&with_effects()).unwrap()).unwrap();
+        plan(&r, &BTreeMap::new()).unwrap()
+    }
+
+    #[test]
+    fn effects_off_or_an_undrawable_joint_places_nothing() {
+        let sections = sections_with_effects();
+        let section_of = [0, 0, 1, 1, 1, 1, 2];
+        let fresh = slots(&[2.0, 2.0, 1.0, 1.0, 1.0, 1.0, 2.0]);
+        let at = places(&[Some("Goa"); 7]);
+        let mut s = fresh.clone();
+        let (placed, notes) = place_effects(
+            &mut s,
+            &section_of,
+            &sections,
+            &at,
+            reel::Fit::Auto,
+            Some("no engine"),
+            |_, _, _| panic!("nothing is checked when effects are off"),
+        );
+        assert!(placed.is_empty());
+        assert_eq!(
+            notes,
+            [
+                "opening: text-behind-subject not placed: no engine",
+                "drop: shape-split not placed: no engine"
+            ]
+        );
+        assert_eq!(joints(&s), joints(&fresh));
+
+        // A 0.7 s dip into a 0.6 s slot is a joint the effects engine refuses.
+        let mut s = fresh.clone();
+        s[6].duration = 0.6;
+        s[6].transition_in = Transition::DipToBlack { secs: 0.7 };
+        let (placed, notes) = place_effects(
+            &mut s,
+            &section_of,
+            &sections,
+            &at,
+            reel::Fit::Auto,
+            None,
+            |_, _, _| panic!("nothing is checked"),
+        );
+        assert!(placed.is_empty());
+        assert!(
+            notes[1].ends_with("the 0.70 s joint into slot 7 outlasts its 0.60 s, which the effects engine cannot draw"),
+            "{notes:?}"
+        );
+
+        // Both placed, in slot order, the text checked on the final joints.
+        let mut s = fresh.clone();
+        let (placed, notes) = place_effects(
+            &mut s,
+            &section_of,
+            &sections,
+            &at,
+            reel::Fit::Auto,
+            None,
+            |slots, i, _| {
+                assert!(
+                    slots[3].transition_in == Transition::Cut,
+                    "the split is placed first"
+                );
+                assert_eq!(i, 0);
+                Ok(())
+            },
+        );
+        let ranges: Vec<_> = placed
+            .iter()
+            .map(|u| (u.effect.kind(), u.first, u.last))
+            .collect();
+        assert_eq!(
+            ranges,
+            [
+                (EffectKind::TextBehindSubject, 1, 1),
+                (EffectKind::ShapeSplit, 3, 6)
+            ]
+        );
+        assert_eq!(notes.len(), 2);
     }
 }

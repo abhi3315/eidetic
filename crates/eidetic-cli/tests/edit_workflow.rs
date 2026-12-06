@@ -7,6 +7,9 @@
 //! hand, and no op here reaches the embedder — so no personal library is
 //! read and no model is downloaded. Render tests need ffmpeg (CI installs
 //! it) and skip without it; the media they cut is synthesised by ffmpeg.
+//! The exception is the recipe planning test, which imports and embeds a
+//! synthetic library: it reads SigLIP base from an existing models cache
+//! and skips without one (`EIDETIC_REQUIRE_PLAN=1` makes that a failure).
 
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
@@ -5161,4 +5164,161 @@ fn text_behind_subject_puts_the_person_over_the_text_identically_twice() {
             "frame {n} has {extra} text pixels outside the slot"
         );
     }
+}
+
+// -- planning from a recipe (needs ffmpeg and a cached SigLIP base) ----------
+
+/// The models cache holding SigLIP 2 base (`EIDETIC_MODEL=base`), or `None`
+/// after saying why. Under `EIDETIC_REQUIRE_PLAN=1` skipping fails instead.
+fn plan_setup() -> Option<PathBuf> {
+    let required = std::env::var("EIDETIC_REQUIRE_PLAN").is_ok_and(|v| v == "1");
+    let skip = |why: String| {
+        assert!(!required, "EIDETIC_REQUIRE_PLAN=1, but {why}");
+        eprintln!("skipping: {why}");
+        None
+    };
+    if eidetic_ingest::video::ffmpeg().is_none() {
+        return skip("ffmpeg is not installed".into());
+    }
+    let models = match eidetic_core::Config::from_env() {
+        Ok(c) => c.paths.models_cache,
+        Err(e) => return skip(format!("no models cache: {e}")),
+    };
+    let snapshot = models
+        .join("models--onnx-community--siglip2-base-patch16-256-ONNX/snapshots")
+        .join("d1114256522a37ffa257a0a58017348ab0058db2");
+    for file in [
+        "onnx/vision_model.onnx",
+        "onnx/text_model.onnx",
+        "tokenizer.json",
+    ] {
+        if !snapshot.join(file).is_file() {
+            return skip(format!(
+                "SigLIP 2 base is not cached in {} (EIDETIC_MODEL=base cargo run -p eidetic-cli \
+                 -- embed fetches it)",
+                models.display()
+            ));
+        }
+    }
+    Some(models)
+}
+
+/// `eidetic reel --recipe recipes/postcard.json` without the effects
+/// engine: the project is saved before the render, the reel renders with
+/// ffmpeg, no effect is placed, both uses are noted naming `eidetic engine
+/// install`, and the cut list is the one the same recipe without its
+/// effects plans.
+#[test]
+fn a_recipe_with_effects_renders_without_the_engine_and_says_why() {
+    let Some(models) = plan_setup() else {
+        return;
+    };
+    let home = scratch();
+    let dir = home.path();
+    // Empty GeoNames files: import geocodes nothing and downloads nothing.
+    let geonames = dir.join(".cache/eidetic/geonames");
+    std::fs::create_dir_all(&geonames).unwrap();
+    for f in ["cities500.txt", "admin1CodesASCII.txt", "countryInfo.txt"] {
+        std::fs::write(geonames.join(f), "").unwrap();
+    }
+    let media = dir.join("media");
+    std::fs::create_dir_all(&media).unwrap();
+    for (i, src) in [
+        "testsrc2=size=1280x720:rate=30",
+        "mandelbrot=size=1280x720:rate=30",
+        "life=size=1280x720:rate=30:mold=10",
+        "cellauto=size=1280x720:rate=30",
+    ]
+    .iter()
+    .enumerate()
+    {
+        ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            src,
+            "-t",
+            "6",
+            "-pix_fmt",
+            "yuv420p",
+            media.join(format!("clip{i}.mp4")).to_str().unwrap(),
+        ]);
+    }
+    for (i, colour) in ["red", "blue", "green", "orange"].iter().enumerate() {
+        ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("testsrc=size=1080x1350,hue=s=0,drawbox=c={colour}:t=200"),
+            "-frames:v",
+            "1",
+            media.join(format!("photo{i}.jpg")).to_str().unwrap(),
+        ]);
+    }
+    let run = |args: &[&std::ffi::OsStr]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_eidetic"));
+        cmd.args(args);
+        hermetic(&mut cmd, dir);
+        cmd.env("EIDETIC_MODELS_CACHE", &models);
+        let out = cmd.output().expect("run eidetic");
+        assert!(
+            out.status.success(),
+            "eidetic {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+    run(&["import".as_ref(), media.as_os_str()]);
+    run(&["embed".as_ref()]);
+
+    let recipe = repo_recipe("postcard.json");
+    let reel = dir.join("reel.mp4");
+    let out = run(&[
+        "reel".as_ref(),
+        "--recipe".as_ref(),
+        recipe.as_os_str(),
+        "--duration".as_ref(),
+        "12".as_ref(),
+        "--portrait".as_ref(),
+        "-o".as_ref(),
+        reel.as_os_str(),
+    ]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(reel.is_file(), "no reel was written: {stderr}");
+    let project = saved(&dir.join("reel.eidetic.json"));
+    assert!(project.get("effects").is_none(), "{project}");
+    for want in [
+        "note: opening: text-behind-subject not placed: ",
+        "note: drop: shape-split not placed: ",
+    ] {
+        let line = stderr
+            .lines()
+            .find(|l| l.starts_with(want))
+            .unwrap_or_else(|| panic!("no {want:?} in:\n{stderr}"));
+        assert!(line.contains("`eidetic engine install`"), "{line}");
+    }
+
+    // The same recipe without its effects plans the same cut.
+    let mut bare: Value = serde_json::from_slice(&std::fs::read(&recipe).unwrap()).unwrap();
+    bare["recipe"] = json!(1);
+    for s in bare["sections"].as_array_mut().unwrap() {
+        s.as_object_mut().unwrap().remove("effect");
+    }
+    let bare_path = dir.join("bare.json");
+    std::fs::write(&bare_path, serde_json::to_vec(&bare).unwrap()).unwrap();
+    let cut = |recipe: &Path| {
+        let out = run(&[
+            "reel".as_ref(),
+            "--recipe".as_ref(),
+            recipe.as_os_str(),
+            "--duration".as_ref(),
+            "12".as_ref(),
+            "--portrait".as_ref(),
+            "--dry-run".as_ref(),
+        ]);
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let with = cut(&recipe);
+    assert!(with.contains("Cut list for \"Postcard\""), "{with}");
+    assert_eq!(with, cut(&bare_path));
 }

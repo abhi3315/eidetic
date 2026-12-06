@@ -465,7 +465,7 @@ impl EideticMcp {
 
     #[tool(
         description = "Check a reel recipe without planning anything: no model loads and the library is not opened. \
-            A recipe is a JSON object describing a reel's intent, never its clips: {\"recipe\": 1, \"name\", \"description\", \"params\": {name: {\"description\", \"default\"}}, \"transition\", \"sections\": [{\"role\": opening|calm|drop|closing, \"queries\": [templates using {param}], \"kind\": any|photo|video, \"faces\": any|prefer|avoid, \"motion\": any|prefer|avoid, \"person\": a named person, \"transition\"}]}. \
+            A recipe is a JSON object describing a reel's intent, never its clips: {\"recipe\": 1, \"name\", \"description\", \"params\": {name: {\"description\", \"default\"}}, \"transition\", \"sections\": [{\"role\": opening|calm|drop|closing, \"queries\": [templates using {param}], \"kind\": any|photo|video, \"faces\": any|prefer|avoid, \"motion\": any|prefer|avoid, \"person\": a named person, \"transition\", \"effect\"}]}, \"recipe\" being 1, or 2 when a section has an effect: {\"use\": \"shape-split\"} (optionally with its params shapes, stroke, stroke_colour) or {\"use\": \"text-behind-subject\", \"text\": a template such as \"{place}\"} (optionally kicker, colour); text and kicker are templates over params plus {place}, the chosen shot's place name, so a recipe with effects cannot declare a param named place. \
             Opening is about the first 15% of the reel and closing the last 15%; drop is the music's high-energy sections; calm the rest (a missing role is filled by calm, else the first section). \
             Returns valid: true with the sections' queries filled in from params (or the defaults), or valid: false with every problem named by where it is (e.g. sections[1].queries[0]). \
             recipe is the object itself or the path of a recipe file (the repo ships recipes/*.json)."
@@ -500,6 +500,7 @@ impl EideticMcp {
                         "sections": sections.iter().map(|s| json!({
                             "role": s.role,
                             "queries": s.queries,
+                            "effect": s.effect.as_ref().map(|e| e.kind()),
                         })).collect::<Vec<_>>(),
                     }),
                     // The recipe is fine; planning it needs more values.
@@ -517,7 +518,8 @@ impl EideticMcp {
 
     #[tool(
         description = "Plan a reel from a prompt (or a recipe: see validate_recipe): search, quality-gate, beat-sync (with audio), assign shots (high-energy spans prefer measured motion; near-duplicate scenes are held back). Writes a project file per plan and returns the cut list(s) — nothing is rendered yet; each slot carries motion, similar_to and geometry fields explained in the cut list's signals note. Iterate with edit_reel, then call render. \
-            The output, its preview, its .otio and the project file must not exist yet, must not be reached through a symbolic link, and must lie outside the library directory; each project gets an id that its renders and exports carry, so later calls can replace those files and nothing else."
+            The output, its preview, its .otio and the project file must not exist yet, must not be reached through a symbolic link, and must lie outside the library directory; each project gets an id that its renders and exports carry, so later calls can replace those files and nothing else. \
+            A recipe's effects are placed only when the effects engine is installed (`eidetic engine install`): a shape-split on the first run of 3-10 short, distinct slots of its section (the joints inside it become cuts), a text-behind-subject on the first of its section's slots that passes the frame check (at most 3 shots are checked; the person-matte model, ~176 MB, is downloaded once for the first check). Each project's notes say where each effect went or why it was not placed: tell the human, and add one by hand with edit_reel's add_effect where it did not fit."
     )]
     async fn create_reel(
         &self,
@@ -633,7 +635,17 @@ impl EideticMcp {
                     &self.config.paths.models_cache,
                     engine,
                 )
-                .await?;
+                .await
+                .map_err(|e| {
+                    if proj.effects.is_empty() {
+                        return e;
+                    }
+                    e.context(
+                        "the render failed and the project is unchanged; if an effect was \
+                         refused, remove it with edit_reel {\"op\": \"remove_effect\", \
+                         \"effect\": N} (N as the error numbers it) and render again",
+                    )
+                })?;
                 let mut out = json!({
                     "output": target.path,
                     "size": format!("{}x{}", target.width, target.height),
@@ -918,6 +930,9 @@ impl EideticMcp {
             audio: p.audio.map(PathBuf::from),
             min_sharpness: reel::MIN_SHARPNESS,
             variations: p.variations.unwrap_or(1).clamp(1, 9),
+            // render's default: a recipe's effects are placed when the
+            // effects engine is installed.
+            engine: reel::Engine::Auto,
         };
         // Claimed before planning, so a refusal costs no model load, and
         // again before saving, in case a path was taken meanwhile.
@@ -930,16 +945,20 @@ impl EideticMcp {
         .await?;
         let projects = project::plan_projects(&spec, &self.config).await?;
         blocking(move || {
-            for proj in &projects {
+            for (proj, _) in &projects {
                 // Every other tool refuses a project out of range; never save one.
                 proj.validate()?;
                 claim_new(&proj.output, &lib)?;
             }
             let mut out = Vec::new();
-            for proj in &projects {
+            for (proj, notes) in &projects {
                 let path = ReelProject::path_for(&proj.output);
                 proj.save(&path)?;
-                out.push(cut_list_json(proj, &path));
+                let mut cut = cut_list_json(proj, &path);
+                if !notes.is_empty() {
+                    cut["notes"] = json!(notes);
+                }
+                out.push(cut);
             }
             Ok(json!({ "projects": out }))
         })

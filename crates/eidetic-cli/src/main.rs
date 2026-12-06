@@ -1641,6 +1641,7 @@ async fn main() -> anyhow::Result<()> {
                 audio,
                 min_sharpness,
                 variations,
+                engine,
             };
             let projects = project::plan_projects(&spec, &config).await?;
             // Previews trade pixels for speed and land beside the output
@@ -1648,7 +1649,7 @@ async fn main() -> anyhow::Result<()> {
             // geometry and output so the winner re-renders full-res.
             let preview = variations > 1;
             if !dry_run {
-                for p in projects.iter().filter(|p| p.output != spec.output) {
+                for (p, _) in projects.iter().filter(|(p, _)| p.output != spec.output) {
                     for path in [&p.output, &p.render_target(preview).path] {
                         if path.exists() {
                             anyhow::bail!(
@@ -1660,20 +1661,19 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
 
-            for proj in &projects {
+            for (proj, notes) in &projects {
                 proj.print_cut_list();
-                if dry_run {
-                    continue;
+                for note in notes {
+                    eprintln!("note: {note}");
                 }
-                let target = proj.render_target(preview);
-                println!("Rendering {}x{} @ 30fps…", target.width, target.height);
-                let written = target.path.clone();
-                let interrupted = render_stoppable(proj, target, &config.paths, engine).await?;
-                println!("Wrote {}", written.display());
-
-                // Every render persists its cut list (goals-v0.8.md phase
-                // 0): the project file is what `reel edit` and agents
-                // mutate.
+            }
+            if dry_run {
+                return Ok(());
+            }
+            // Every plan persists its cut list (goals-v0.8.md phase 0)
+            // before any render: the project file is what `reel edit` and
+            // agents mutate, and it is there to fix when a render fails.
+            for (proj, _) in &projects {
                 let proj_path = project::ReelProject::path_for(&proj.output);
                 proj.save(&proj_path)?;
                 println!("Project {}", proj_path.display());
@@ -1681,12 +1681,21 @@ async fn main() -> anyhow::Result<()> {
                     otio::export(proj, &otio_path)?;
                     println!("OTIO    {}", otio_path.display());
                 }
+            }
+            for (proj, _) in &projects {
+                let target = proj.render_target(preview);
+                println!("Rendering {}x{} @ 30fps…", target.width, target.height);
+                let written = target.path.clone();
+                let interrupted = render_stoppable(proj, target, &config.paths, engine)
+                    .await
+                    .map_err(|e| with_effect_hint(e, proj))?;
+                println!("Wrote {}", written.display());
                 if interrupted {
                     anyhow::bail!("interrupted (Ctrl-C); stopped after this reel");
                 }
             }
-            if preview && !dry_run {
-                let target = projects[0].render_target(true);
+            if preview {
+                let target = projects[0].0.render_target(true);
                 println!(
                     "Previews are {}x{}; re-render the winner full-res with \
                      `eidetic reel edit <winner>.eidetic.json`",
@@ -2433,7 +2442,11 @@ fn check_recipe(path: &std::path::Path, params: &[String]) -> anyhow::Result<()>
     match recipe::plan(&r, &given) {
         Ok(sections) => {
             for s in sections {
-                println!("  {:?}: {}", s.role, s.queries.join(" | "));
+                let effect = s
+                    .effect
+                    .map(|e| format!(" [effect {}]", e.kind()))
+                    .unwrap_or_default();
+                println!("  {:?}: {}{effect}", s.role, s.queries.join(" | "));
             }
         }
         Err(e) => println!("  (queries not filled in: {e})"),
@@ -2632,6 +2645,22 @@ async fn reel_edit(
 /// since an earlier effects-engine render (between variations, say) stops
 /// this one before it starts. Other engines keep Ctrl-C's default until an
 /// effects-engine render has taken it over: it ends the process.
+/// A failed render of a project with effects, with the way out: the
+/// project is already saved, and an effect the render refused can be
+/// removed from it. A render the user stopped gets no hint.
+fn with_effect_hint(e: anyhow::Error, proj: &project::ReelProject) -> anyhow::Error {
+    if proj.effects.is_empty() || CTRL_C.load(Ordering::SeqCst) {
+        return e;
+    }
+    let p = project::ReelProject::path_for(&proj.output);
+    e.context(format!(
+        "the render failed; the project is saved at {p}. If an effect was refused, drop it \
+         with `eidetic reel edit {p} --remove-effect N` (N as the error numbers it) and render \
+         again",
+        p = p.display()
+    ))
+}
+
 async fn render_stoppable(
     proj: &project::ReelProject,
     mut target: project::RenderTarget,

@@ -883,6 +883,9 @@ pub struct ReelSpec {
     pub audio: Option<PathBuf>,
     pub min_sharpness: f64,
     pub variations: u32,
+    /// The engine the reel will render with: a recipe's effects are placed
+    /// only when it can draw them.
+    pub engine: reel::Engine,
 }
 
 impl ReelSpec {
@@ -1000,8 +1003,12 @@ async fn analyze_track(
 /// Plan project(s) for a spec — search, gate, beat/voiceover analysis, shot
 /// assignment — without rendering anything. One project normally; several
 /// with variations (rotated shot pools, cycled joint styles), named
-/// `<output>.vN.mp4`.
-pub async fn plan_projects(spec: &ReelSpec, config: &Config) -> Result<Vec<ReelProject>> {
+/// `<output>.vN.mp4`. Each comes with its plan notes: where each effect a
+/// recipe asked for went, or why it was not placed.
+pub async fn plan_projects(
+    spec: &ReelSpec,
+    config: &Config,
+) -> Result<Vec<(ReelProject, Vec<String>)>> {
     let repo = AssetsRepo::new(
         eidetic_db::connect(config)
             .await
@@ -1217,7 +1224,7 @@ pub async fn plan_projects(spec: &ReelSpec, config: &Config) -> Result<Vec<ReelP
             );
             project.audio_start = audio_start;
             project.look = spec.look.unwrap_or_default();
-            projects.push(project);
+            projects.push((project, Vec::new()));
         }
         return Ok(projects);
     }
@@ -1270,7 +1277,86 @@ pub async fn plan_projects(spec: &ReelSpec, config: &Config) -> Result<Vec<ReelP
     );
     project.audio_start = audio_start;
     project.look = spec.look.unwrap_or_default();
-    Ok(vec![project])
+    Ok(vec![(project, Vec::new())])
+}
+
+/// Why a plan for `engine` places no effects, or None when it may: the
+/// ffmpeg engine draws none, and the others need the effects engine
+/// installed under `cache_dir` (a filesystem check, nothing loads).
+pub fn effects_off(engine: reel::Engine, cache_dir: &Path) -> Option<String> {
+    if engine == reel::Engine::Ffmpeg {
+        return Some(
+            "the ffmpeg engine was asked for, which draws no effects (use --engine auto or \
+             hyperframes)"
+                .into(),
+        );
+    }
+    reel::Engine::Hyperframes
+        .check_installed(cache_dir)
+        .err()
+        .map(|e| format!("{e:#}"))
+}
+
+/// The person-matte model as planning holds it across variations: not
+/// loaded yet, loaded, or why it could not be.
+type Matte = Option<std::result::Result<eidetic_ml::matte::PersonMatte, String>>;
+
+/// Place the effects `sections` ask for on `project`'s planned slots (see
+/// [`crate::recipe::place_effects`]) and return one note per use. A
+/// text-behind-subject candidate is checked with [`reel::check_text_behind`]
+/// at the project's size and look; the matte model is loaded (fetched,
+/// pinned and digest-checked, if missing) only for the first such check,
+/// and a failure to load it skips the use rather than the reel. The placed
+/// uses then pass the checks add_effect's would, so a planned project is
+/// one an edit could have made.
+fn place_recipe_effects(
+    project: &mut ReelProject,
+    section_of: &[usize],
+    sections: &[crate::recipe::Planned],
+    places: &[Option<String>],
+    off: Option<&str>,
+    matte: &mut Matte,
+    models_dir: &Path,
+) -> Result<Vec<String>> {
+    use crate::recipe::Refusal;
+    let fit = reel::Fit::parse(&project.frame, project.height > project.width)?;
+    let (size, look) = ((project.width, project.height), project.look);
+    let (placed, notes) = crate::recipe::place_effects(
+        &mut project.slots,
+        section_of,
+        sections,
+        places,
+        fit,
+        off,
+        |slots, i, p| {
+            let ffmpeg = eidetic_ingest::video::ffmpeg().ok_or_else(|| {
+                Refusal::Unavailable(
+                    "ffmpeg was not found (install it, or set EIDETIC_FFMPEG_PATH), so no shot \
+                     could be checked"
+                        .into(),
+                )
+            })?;
+            let loaded = matte.get_or_insert_with(|| {
+                eidetic_ml::matte::PersonMatte::load(models_dir, eidetic_ml::Fetch::Download)
+                    .map_err(|e| format!("{e:#}"))
+            });
+            let m = loaded.as_mut().map_err(|e| {
+                Refusal::Unavailable(format!("the person-matte model could not be loaded: {e}"))
+            })?;
+            reel::check_text_behind(ffmpeg, slots, i, fit, look, size, p, m)
+                .map(|_| ())
+                .map_err(|e| Refusal::Shot(format!("{e:#}")))
+        },
+    );
+    if placed.is_empty() {
+        return Ok(notes);
+    }
+    project.effects = placed;
+    project
+        .validate()
+        .and_then(|()| reel::require_cover(&project.slots, &project.effects, fit))
+        .context("the planner placed an effect add_effect would refuse")?;
+    Ok(notes)
 }
 
 /// Plan one project from a recipe (see [`crate::recipe`]): the reel's spans
@@ -1285,9 +1371,24 @@ async fn plan_recipe(
     use_: &RecipeUse,
     config: &Config,
     repo: AssetsRepo,
-) -> Result<Vec<ReelProject>> {
-    use crate::recipe::Kind;
+) -> Result<Vec<(ReelProject, Vec<String>)>> {
+    use crate::recipe::{EffectAsk, Kind};
     let sections = crate::recipe::plan(&use_.recipe, &use_.params)?;
+    // Whether effects can be placed at all, decided once for every variation.
+    let asks_effects = sections.iter().any(|s| s.effect.is_some());
+    let off = if asks_effects {
+        effects_off(spec.engine, &config.paths.cache_dir)
+    } else {
+        None
+    };
+    // The sections whose text shows the shot's place name.
+    let wants_place: Vec<bool> = sections
+        .iter()
+        .map(|s| matches!(&s.effect, Some(EffectAsk::TextBehind(t)) if t.needs_place()))
+        .collect();
+    let mut matte: Matte = None;
+    let mut place_of: std::collections::HashMap<eidetic_core::AssetId, Option<String>> =
+        std::collections::HashMap::new();
 
     let (grid, total, audio_start) = match &spec.audio {
         Some(track) => {
@@ -1543,7 +1644,53 @@ async fn plan_recipe(
         project.recipe = Some(serde_json::to_value(use_).context("record the recipe")?);
         project.audio_start = audio_start;
         project.look = spec.look.or(use_.recipe.look).unwrap_or_default();
-        projects.push(project);
+
+        let mut notes = Vec::new();
+        if asks_effects {
+            // Place names only for the slots whose text shows one, and only
+            // when effects can be placed.
+            let mut places = vec![None; project.slots.len()];
+            if off.is_none() {
+                for (i, slot) in project.slots.iter().enumerate() {
+                    if !wants_place[section_of[i]] {
+                        continue;
+                    }
+                    if let std::collections::hash_map::Entry::Vacant(e) = place_of.entry(slot.asset)
+                    {
+                        // An asset that has gone since planning has no place.
+                        e.insert(
+                            repo.fetch_by_id(slot.asset)
+                                .await
+                                .context("look up a shot's place name")?
+                                .and_then(|d| d.place),
+                        );
+                    }
+                    places[i] = place_of[&slot.asset].clone();
+                }
+            }
+            let (section_of, sections) = (section_of.clone(), sections.clone());
+            let (off, models_dir) = (off.clone(), config.paths.models_cache.clone());
+            let (back, held, placed) = tokio::task::spawn_blocking(move || {
+                let mut project = project;
+                let mut matte = matte;
+                let placed = place_recipe_effects(
+                    &mut project,
+                    &section_of,
+                    &sections,
+                    &places,
+                    off.as_deref(),
+                    &mut matte,
+                    &models_dir,
+                );
+                (project, matte, placed)
+            })
+            .await
+            .context("effect placement thread panicked")?;
+            project = back;
+            matte = held;
+            notes = placed?;
+        }
+        projects.push((project, notes));
     }
     Ok(projects)
 }
@@ -4598,6 +4745,98 @@ mod tests {
         assert_eq!(v["version"], 5);
         assert_eq!(v["effects"][0]["effect"], "text-behind-subject");
         assert_eq!(ReelProject::load(&path).unwrap().effects, p.effects);
+    }
+
+    /// The postcard starter's sections, as planning fills them.
+    fn postcard() -> Vec<crate::recipe::Planned> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/postcard.json");
+        let r = crate::recipe::parse(&std::fs::read(path).unwrap()).unwrap();
+        crate::recipe::plan(&r, &Default::default()).unwrap()
+    }
+
+    /// Without the effects engine (or with the ffmpeg engine asked for) a
+    /// recipe's effects are not placed: the cut list stays as planned, no
+    /// model is loaded, and each use's note says why.
+    #[test]
+    fn without_the_effects_engine_a_recipe_places_no_effects() {
+        let cache = tempfile::tempdir().unwrap();
+        let models = cache.path().join("models");
+        let sections = postcard();
+        // Opening, calm, a drop of short shots, closing, joined by
+        // crossfades: a shape-split would fit the drop.
+        let mut p = photos(9);
+        for (i, s) in p.slots.iter_mut().enumerate() {
+            s.duration = if (3..7).contains(&i) { 0.8 } else { 2.0 };
+            s.transition_in = Transition::Crossfade { secs: 0.3 };
+        }
+        p.width = 1080;
+        p.height = 1920;
+        let section_of = [0, 0, 1, 2, 2, 2, 2, 1, 3];
+        let places = vec![Some("Rishikesh".to_string()); 9];
+        let planned = serde_json::to_value(&p.slots).unwrap();
+        for (engine, why) in [
+            (reel::Engine::Auto, "`eidetic engine install`"),
+            (reel::Engine::Hyperframes, "`eidetic engine install`"),
+            (
+                reel::Engine::Ffmpeg,
+                "the ffmpeg engine was asked for, which draws no effects",
+            ),
+        ] {
+            let off = effects_off(engine, cache.path());
+            let off = off.unwrap_or_else(|| panic!("{engine:?}: effects are off"));
+            assert!(off.contains(why), "{engine:?}: {off}");
+            let mut matte: Matte = None;
+            let notes = place_recipe_effects(
+                &mut p,
+                &section_of,
+                &sections,
+                &places,
+                Some(&off),
+                &mut matte,
+                &models,
+            )
+            .unwrap();
+            assert_eq!(
+                notes,
+                [
+                    format!("opening: text-behind-subject not placed: {off}"),
+                    format!("drop: shape-split not placed: {off}"),
+                ]
+            );
+            assert!(p.effects.is_empty());
+            assert_eq!(
+                serde_json::to_value(&p.slots).unwrap(),
+                planned,
+                "{engine:?}"
+            );
+            assert!(matte.is_none(), "no model was loaded");
+            assert!(!models.exists(), "nothing was fetched");
+        }
+
+        // With effects on, the same plan places the split; the text needs
+        // the frame check, and a missing model (or ffmpeg) only skips it.
+        let notes = place_recipe_effects(
+            &mut p,
+            &section_of,
+            &sections,
+            &places,
+            None,
+            &mut Some(Err("offline".into())),
+            &models,
+        )
+        .unwrap();
+        let skipped = &notes[0];
+        assert!(
+            skipped.ends_with("the person-matte model could not be loaded: offline")
+                || skipped.contains("ffmpeg was not found"),
+            "{skipped}"
+        );
+        assert_eq!(
+            notes[1],
+            "drop: shape-split placed on slots 4-7 (3.2 s); 3 joint(s) inside it became cuts"
+        );
+        assert_eq!(effect_ranges(&p), [(4, 7)]);
+        p.validate().unwrap();
     }
 
     #[tokio::test]
