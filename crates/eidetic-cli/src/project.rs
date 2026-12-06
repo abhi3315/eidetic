@@ -877,8 +877,9 @@ pub struct ReelSpec {
     pub look: Option<reel::Look>,
     pub duration: f64,
     pub output: PathBuf,
-    pub width: u32,
-    pub height: u32,
+    /// The frame size the caller asked for; None = the recipe's
+    /// orientation, else 1920x1080 ([`crate::recipe::frame_size`]).
+    pub size: Option<(u32, u32)>,
     pub frame: String,
     pub audio: Option<PathBuf>,
     pub min_sharpness: f64,
@@ -1003,8 +1004,9 @@ async fn analyze_track(
 /// Plan project(s) for a spec — search, gate, beat/voiceover analysis, shot
 /// assignment — without rendering anything. One project normally; several
 /// with variations (rotated shot pools, cycled joint styles), named
-/// `<output>.vN.mp4`. Each comes with its plan notes: where each effect a
-/// recipe asked for went, or why it was not placed.
+/// `<output>.vN.mp4`. Each comes with its plan notes: that a size given
+/// overrode the recipe's orientation, and where each effect a recipe asked
+/// for went or why it was not placed.
 pub async fn plan_projects(
     spec: &ReelSpec,
     config: &Config,
@@ -1020,6 +1022,7 @@ pub async fn plan_projects(
     if let Some(recipe) = &spec.recipe {
         return plan_recipe(spec, recipe, config, repo).await;
     }
+    let (size, _) = crate::recipe::frame_size(None, spec.size);
     let models_dir = config.paths.models_cache.clone();
     let prompt = spec.prompt.clone();
     let (model_id, query_emb) =
@@ -1215,7 +1218,7 @@ pub async fn plan_projects(
             );
             let mut project = ReelProject::new(
                 spec.prompt.clone(),
-                (spec.width, spec.height),
+                size,
                 spec.frame.clone(),
                 spec.audio.clone(),
                 grid.clone(),
@@ -1268,7 +1271,7 @@ pub async fn plan_projects(
 
     let mut project = ReelProject::new(
         spec.prompt.clone(),
-        (spec.width, spec.height),
+        size,
         spec.frame.clone(),
         spec.audio.clone(),
         grid,
@@ -1374,6 +1377,7 @@ async fn plan_recipe(
 ) -> Result<Vec<(ReelProject, Vec<String>)>> {
     use crate::recipe::{EffectAsk, Kind};
     let sections = crate::recipe::plan(&use_.recipe, &use_.params)?;
+    let (size, size_note) = crate::recipe::frame_size(Some(&use_.recipe), spec.size);
     // Whether effects can be placed at all, decided once for every variation.
     let asks_effects = sections.iter().any(|s| s.effect.is_some());
     let off = if asks_effects {
@@ -1634,7 +1638,7 @@ async fn plan_recipe(
 
         let mut project = ReelProject::new(
             spec.prompt.clone(),
-            (spec.width, spec.height),
+            size,
             spec.frame.clone(),
             spec.audio.clone(),
             grid.clone(),
@@ -1645,7 +1649,8 @@ async fn plan_recipe(
         project.audio_start = audio_start;
         project.look = spec.look.or(use_.recipe.look).unwrap_or_default();
 
-        let mut notes = Vec::new();
+        // The orientation note first: it may explain an effect's note.
+        let mut notes: Vec<String> = size_note.iter().cloned().collect();
         if asks_effects {
             // Place names only for the slots whose text shows one, and only
             // when effects can be placed.
@@ -1688,7 +1693,7 @@ async fn plan_recipe(
             .context("effect placement thread panicked")?;
             project = back;
             matte = held;
-            notes = placed?;
+            notes.extend(placed?);
         }
         projects.push((project, notes));
     }

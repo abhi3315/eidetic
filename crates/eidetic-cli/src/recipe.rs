@@ -58,6 +58,16 @@ pub struct Recipe {
     /// film or mono (default natural). A look given when planning wins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look: Option<crate::reel::Look>,
+    /// Which way up the reel is: portrait (1080x1920) or landscape
+    /// (1920x1080). A size given when planning (--portrait or --size, MCP
+    /// portrait) wins, with a note. Absent: 1920x1080 unless the planner is
+    /// given a size. Any format version.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "de_orientation"
+    )]
+    pub orientation: Option<Orientation>,
     /// How shots are ordered once chosen: `score` (default) leaves them
     /// where the planner put them; `time` puts the reel in the order the
     /// shots were taken, a story from first to last, keeping the opening
@@ -74,6 +84,72 @@ pub enum Order {
     #[default]
     Score,
     Time,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Orientation {
+    Portrait,
+    Landscape,
+}
+
+impl Orientation {
+    /// The frame a reel of this orientation is planned at.
+    pub fn size(self) -> (u32, u32) {
+        match self {
+            Orientation::Portrait => (1080, 1920),
+            Orientation::Landscape => (1920, 1080),
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Orientation::Portrait => "portrait",
+            Orientation::Landscape => "landscape",
+        }
+    }
+
+    /// Whether a `w`x`h` frame is this way up; a square frame is neither.
+    fn fits(self, (w, h): (u32, u32)) -> bool {
+        match self {
+            Orientation::Portrait => h > w,
+            Orientation::Landscape => w > h,
+        }
+    }
+}
+
+/// serde names an unknown field itself, but not a field whose value is
+/// not one it allows.
+fn de_orientation<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Orientation>, D::Error> {
+    Option::<Orientation>::deserialize(d)
+        .map_err(|e| serde::de::Error::custom(format_args!("orientation: {e}")))
+}
+
+/// The frame a reel is planned at: the size the caller `given` (CLI
+/// --portrait/--size, MCP portrait), else the recipe's orientation, else
+/// 1920x1080; and, when `given` is not the recipe's orientation, the one
+/// note saying so.
+pub fn frame_size(r: Option<&Recipe>, given: Option<(u32, u32)>) -> ((u32, u32), Option<String>) {
+    let ours = r.and_then(|r| r.orientation.map(|o| (r, o)));
+    match (given, ours) {
+        (Some(size), Some((r, o))) if !o.fits(size) => {
+            let (w, h) = o.size();
+            let note = format!(
+                "orientation: the recipe {:?} is {} ({w}x{h}); the {}x{} asked for when planning \
+                 wins (leave out --portrait and --size, or MCP portrait, to follow the recipe)",
+                r.name,
+                o.name(),
+                size.0,
+                size.1
+            );
+            (size, Some(note))
+        }
+        (Some(size), _) => (size, None),
+        (None, Some((_, o))) => (o.size(), None),
+        (None, None) => (Orientation::Landscape.size(), None),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1274,6 +1350,13 @@ mod tests {
             let bytes = std::fs::read(&path).unwrap();
             let r = parse(&bytes).unwrap_or_else(|e| panic!("{}: {e:?}", path.display()));
             assert!(!r.description.is_empty(), "{}: describe it", path.display());
+            let portrait = path.file_name().is_some_and(|f| f == "postcard.json");
+            assert_eq!(
+                r.orientation,
+                portrait.then_some(Orientation::Portrait),
+                "{}: only the postcard says its orientation",
+                path.display()
+            );
             let planned = plan(&r, &BTreeMap::new()).unwrap();
             for q in planned.iter().flat_map(|s| &s.queries) {
                 assert!(
@@ -1284,6 +1367,99 @@ mod tests {
             }
         }
         assert!(n >= 8, "the starter pack has {n} recipes");
+    }
+
+    /// An optional field of any version: format 1 and 2 recipes take it.
+    #[test]
+    fn orientation_parses_names_the_field_and_needs_no_new_version() {
+        for base in [minimal(), with_effects()] {
+            for (name, want) in [
+                ("portrait", Orientation::Portrait),
+                ("landscape", Orientation::Landscape),
+            ] {
+                let mut v = base.clone();
+                v["orientation"] = json!(name);
+                let r = parse(&serde_json::to_vec(&v).unwrap())
+                    .unwrap_or_else(|e| panic!("version {}: {e:?}", v["recipe"]));
+                assert_eq!(r.orientation, Some(want));
+                assert_eq!(serde_json::to_value(&r).unwrap(), v);
+            }
+        }
+        for bad in [json!("square"), json!(3)] {
+            let mut v = minimal();
+            v["orientation"] = bad.clone();
+            let e = errors(v).join("\n");
+            assert!(e.contains("orientation: "), "{bad}: {e}");
+        }
+        let mut v = minimal();
+        v["orientation"] = json!("square");
+        let e = errors(v).join("\n");
+        assert!(e.contains("`portrait`") && e.contains("`landscape`"), "{e}");
+    }
+
+    #[test]
+    fn frame_size_follows_the_caller_then_the_recipe_then_the_default() {
+        let recipe = |o: Option<&str>| {
+            let mut v = minimal();
+            v["name"] = json!("Postcard");
+            if let Some(o) = o {
+                v["orientation"] = json!(o);
+            }
+            parse(&serde_json::to_vec(&v).unwrap()).unwrap()
+        };
+        let (portrait, landscape, none) = (
+            recipe(Some("portrait")),
+            recipe(Some("landscape")),
+            recipe(None),
+        );
+        let auto = |(w, h): (u32, u32)| reel::Fit::parse("auto", h > w).unwrap();
+
+        let (size, note) = frame_size(Some(&portrait), None);
+        assert_eq!((size, note), ((1080, 1920), None));
+        assert!(
+            matches!(auto(size), reel::Fit::Auto),
+            "auto follows faces as --portrait does"
+        );
+
+        let (size, note) = frame_size(Some(&portrait), Some((1920, 1080)));
+        assert_eq!(size, (1920, 1080));
+        let note = note.expect("the caller's size overrode the recipe's orientation");
+        for want in ["orientation:", "\"Postcard\"", "portrait", "1920x1080"] {
+            assert!(note.contains(want), "{want:?} in {note}");
+        }
+        for given in [(1080, 1920), (1080, 1350)] {
+            assert_eq!(frame_size(Some(&portrait), Some(given)), (given, None));
+        }
+
+        assert_eq!(frame_size(Some(&landscape), None), ((1920, 1080), None));
+        assert_eq!(
+            frame_size(Some(&landscape), Some((1280, 720))),
+            ((1280, 720), None)
+        );
+        let (size, note) = frame_size(Some(&landscape), Some((1080, 1080)));
+        assert_eq!(size, (1080, 1080));
+        assert!(note.is_some_and(|n| n.contains("landscape")));
+
+        for r in [Some(&none), None] {
+            let (size, note) = frame_size(r, None);
+            assert_eq!((size, note), ((1920, 1080), None));
+            assert!(matches!(auto(size), reel::Fit::Pad));
+            for given in [(1080, 1920), (1280, 720)] {
+                assert_eq!(frame_size(r, Some(given)), (given, None));
+            }
+        }
+    }
+
+    #[test]
+    fn the_schema_describes_orientation() {
+        let s = schema();
+        let field = &s["properties"]["orientation"];
+        assert!(field.to_string().contains("#/$defs/Orientation"), "{field}");
+        let def = s["$defs"]["Orientation"].to_string();
+        assert!(
+            def.contains("\"portrait\"") && def.contains("\"landscape\""),
+            "{def}"
+        );
     }
 
     #[test]

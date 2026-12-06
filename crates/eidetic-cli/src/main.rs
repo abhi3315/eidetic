@@ -178,9 +178,11 @@ enum Command {
         #[arg(long, short, default_value = "reel.mp4")]
         output: PathBuf,
 
-        /// Output frame size, WIDTHxHEIGHT.
-        #[arg(long, default_value = "1920x1080")]
-        size: String,
+        /// Output frame size, WIDTHxHEIGHT. Overrides a recipe's orientation
+        /// (with a note); without it the recipe's orientation decides
+        /// [default: 1920x1080]
+        #[arg(long, value_name = "WIDTHxHEIGHT")]
+        size: Option<String>,
 
         /// Music track to cut to: beats are detected and cuts land on them;
         /// the audio is laid under the reel with a fade-out.
@@ -195,7 +197,8 @@ enum Command {
         audio_start: Option<AudioStart>,
 
         /// Vertical 1080x1920 — the Instagram/Shorts format. Overrides
-        /// --size. Framing defaults to auto: see --frame.
+        /// --size and a recipe's orientation. Framing defaults to auto: see
+        /// --frame.
         #[arg(long)]
         portrait: bool,
 
@@ -1607,13 +1610,23 @@ async fn main() -> anyhow::Result<()> {
                 (None, Some(p)) => p,
                 (None, None) => unreachable!("clap requires a prompt or a recipe"),
             };
-            let (w, h) = size
-                .split_once('x')
-                .and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)))
-                .filter(|(w, h)| *w > 0 && *h > 0)
-                .with_context(|| format!("invalid --size {size:?}, expected e.g. 1920x1080"))?;
-            let (w, h) = if portrait { (1080, 1920) } else { (w, h) };
-            // Validate the frame style before doing any expensive work.
+            let size = size
+                .as_deref()
+                .map(|s| {
+                    s.split_once('x')
+                        .and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?)))
+                        .filter(|(w, h)| *w > 0 && *h > 0)
+                        .with_context(|| format!("invalid --size {s:?}, expected e.g. 1920x1080"))
+                })
+                .transpose()?;
+            let size = if portrait {
+                Some(recipe::Orientation::Portrait.size())
+            } else {
+                size
+            };
+            // Validate the frame style's name before doing any expensive
+            // work; what auto means follows the size the plan settles on
+            // (a recipe's orientation, when no size is given).
             reel::Fit::parse(&frame, portrait)?;
             // With variations only the reel.vN.mp4 paths are written; they
             // get their own overwrite checks once planned.
@@ -1636,8 +1649,7 @@ async fn main() -> anyhow::Result<()> {
                 look,
                 duration,
                 output,
-                width: w,
-                height: h,
+                size,
                 frame,
                 audio,
                 min_sharpness,
@@ -2425,8 +2437,12 @@ fn load_recipe(path: &std::path::Path) -> anyhow::Result<recipe::Recipe> {
 fn check_recipe(path: &std::path::Path, params: &[String]) -> anyhow::Result<()> {
     let r = load_recipe(path)?;
     let given = recipe::parse_params(params)?;
+    let orientation = r
+        .orientation
+        .map(|o| format!(", {}", o.name()))
+        .unwrap_or_default();
     println!(
-        "{}: valid recipe {:?} (format {})",
+        "{}: valid recipe {:?} (format {}{orientation})",
         path.display(),
         r.name,
         r.recipe

@@ -1,9 +1,10 @@
 {
   "recipe": 2,
   "name": "Postcard",
-  "description": "A travel postcard with effects: the place's name set behind a person against open sky in the opening, the drop's fast cuts opening as shapes, the calm parts wandering, the people at the end. Best in portrait, with music that has a drop, and with the effects engine installed (eidetic engine install); without it the same reel is cut with no effects, and the notes say why.",
+  "description": "A travel postcard with effects: the place's name set behind a person against open sky in the opening, the drop's fast cuts opening as shapes, the calm parts wandering, the people at the end. Plans in portrait unless a size is given; best with music that has a drop, and with the effects engine installed (eidetic engine install); without it the same reel is cut with no effects, and the notes say why.",
   "transition": "cut",
   "look": "vivid",
+  "orientation": "portrait",
   "sections": [
     {
       "role": "opening",

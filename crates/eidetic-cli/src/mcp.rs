@@ -170,7 +170,10 @@ struct CreateReelParams {
     /// look): natural, vivid, warm, cool, film, mono. Change it later with
     /// the look op of edit_reel.
     look: Option<reel::Look>,
-    /// Vertical 1080x1920 (Instagram/Shorts). Default false = 1920x1080.
+    /// true = vertical 1080x1920 (Instagram/Shorts), false = 1920x1080.
+    /// Leave it out to follow the recipe's orientation (1920x1080 without
+    /// one); a value that differs from the recipe's orientation wins, and
+    /// the notes say so.
     portrait: Option<bool>,
     /// Framing: auto (faces followed with a cover-crop, scenic shots over
     /// a blurred backdrop), cover, blur, pad. Default auto.
@@ -496,6 +499,7 @@ impl EideticMcp {
                     Ok(sections) => json!({
                         "valid": true,
                         "name": r.name,
+                        "orientation": r.orientation,
                         "params": params,
                         "sections": sections.iter().map(|s| json!({
                             "role": s.role,
@@ -507,6 +511,7 @@ impl EideticMcp {
                     Err(e) => json!({
                         "valid": true,
                         "name": r.name,
+                        "orientation": r.orientation,
                         "params": params,
                         "needs": e.to_string(),
                     }),
@@ -869,10 +874,18 @@ impl EideticMcp {
     }
 
     async fn create_impl(&self, p: CreateReelParams) -> anyhow::Result<Value> {
-        let portrait = p.portrait.unwrap_or(false);
-        let (w, h) = if portrait { (1080, 1920) } else { (1920, 1080) };
+        use crate::recipe::Orientation;
+        let size = p.portrait.map(|on| {
+            if on {
+                Orientation::Portrait.size()
+            } else {
+                Orientation::Landscape.size()
+            }
+        });
         let frame = p.frame.unwrap_or_else(|| "auto".to_string());
-        reel::Fit::parse(&frame, portrait)?;
+        // Only the name is checked here; what auto means follows the size
+        // the plan settles on (a recipe's orientation, when none is given).
+        reel::Fit::parse(&frame, p.portrait.unwrap_or(false))?;
         let output = match p.output {
             Some(o) => PathBuf::from(o),
             None => PathBuf::from(format!(
@@ -924,8 +937,7 @@ impl EideticMcp {
             look: p.look,
             duration: p.duration.unwrap_or(30.0).clamp(3.0, 600.0),
             output,
-            width: w,
-            height: h,
+            size,
             frame,
             audio: p.audio.map(PathBuf::from),
             min_sharpness: reel::MIN_SHARPNESS,

@@ -30,7 +30,10 @@ not invented.
    faces), plan from a recipe instead of one prompt: pick one from
    `recipes/` or write one, check it with `validate_recipe`, and pass it
    as `recipe` (with `params`). Each part of the music then searches its
-   own queries; audit and edit the cut exactly as below.
+   own queries; audit and edit the cut exactly as below. A recipe may say
+   its `orientation` (portrait or landscape; `validate_recipe` reports
+   it): leave `portrait` out and the reel follows it. A `portrait` that
+   differs from it wins, and the notes say so.
    Iteration on the cut list is free; renders are not. Don't render yet.
 3. **Audit every slot** in the returned cut list:
    - A slot scoring far below its neighbours is filler the planner
@@ -225,8 +228,11 @@ opening and a shape-split on the drop.
 - **When to pick postcard.** A portrait reel of a trip, with a person
   against open sky early on, music that has a drop, and the effects engine
   installed. Without music there is no drop, so only the text can land.
-  On a landscape reel auto framing pads, so the text lands only with
-  `frame: "cover"`.
+  Postcard is a portrait recipe, so `create_reel` plans it at 1080x1920
+  without `portrait`. Portrait recipes are where text-behind-subject fits:
+  auto framing gives faces a cover crop there. On a landscape reel
+  (`portrait: false`, noted as overriding the recipe) auto pads, so the
+  text lands only with `frame: "cover"`.
 - **Read the notes.** Each project in `create_reel`'s result has `notes`
   with one line per effect asked for, saying where it went (`drop:
   shape-split placed on slots 9-13 (4.6 s)`) or why not. Tell the human
@@ -252,8 +258,8 @@ opening and a shape-split on the drop.
     measure and limit are the same as `add_effect`'s. `swap` that slot for a
     cleaner shot of the person and `add_effect` again, or leave it.
   - **Not tried** (too short, not cover-framed, a place name over 16
-    characters): `retime` the slot, plan with `frame: "cover"`, or type a
-    shorter `text` by hand.
+    characters): `retime` the slot, plan without `portrait: false` or
+    with `frame: "cover"`, or type a shorter `text` by hand.
   - **The person-matte model could not be loaded**: the download failed.
     Check the network; the next plan or `add_effect` fetches it again.
   - **ffmpeg was not found**: no shot could be checked. Ask the human to

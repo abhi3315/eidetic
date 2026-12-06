@@ -58,6 +58,13 @@
       ],
       "type": "string"
     },
+    "Orientation": {
+      "enum": [
+        "portrait",
+        "landscape"
+      ],
+      "type": "string"
+    },
     "Param": {
       "additionalProperties": false,
       "properties": {
@@ -273,6 +280,17 @@
     "order": {
       "$ref": "#/$defs/Order",
       "description": "How shots are ordered once chosen: `score` (default) leaves them\nwhere the planner put them; `time` puts the reel in the order the\nshots were taken, a story from first to last, keeping the opening\nshot, each drop's hero and the last shot in place."
+    },
+    "orientation": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Orientation"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Which way up the reel is: portrait (1080x1920) or landscape\n(1920x1080). A size given when planning (--portrait or --size, MCP\nportrait) wins, with a note. Absent: 1920x1080 unless the planner is\ngiven a size. Any format version."
     },
     "params": {
       "additionalProperties": {
