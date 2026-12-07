@@ -492,9 +492,44 @@ impl std::fmt::Display for Refusal {
     }
 }
 
+/// The per-frame part of [`check_shot`] for the frame at `at` seconds: a
+/// person, and room below the safe top for its head top, which it returns
+/// in target px. The first frame refused here is the one `check_shot`
+/// refuses, whatever the frames after it hold.
+pub fn frame_head_top(
+    at: f64,
+    band: &FrameBand,
+    p: &TextBehindParams,
+    size: (u32, u32),
+) -> Result<f64, Refusal> {
+    let (w, h) = size;
+    let [x0, safe_top, x1, _] = safe_zone(w, h);
+    let (_, rows) = analysis_size(w, h);
+    assert_eq!(
+        band.rows.len(),
+        rows as usize,
+        "bands are on the analysis grid"
+    );
+    let Some(top) = band.head_top else {
+        return Err(Refusal::NoPerson { at, x0, x1 });
+    };
+    let head_top = f64::from(top) * f64::from(h) / f64::from(rows);
+    let need = need(p, size);
+    if head_top - safe_top < need {
+        return Err(Refusal::TooClose {
+            at,
+            head_top,
+            safe_top,
+            need,
+        });
+    }
+    Ok(head_top)
+}
+
 /// Decide whether a shot can take `p` in a `size` frame from its frames'
 /// measures (`(seconds into the slot, band)`, on the grid for `size`). Per
-/// frame: a person, and room below the safe top for its head top. The text
+/// frame ([`frame_head_top`]): a person, and room below the safe top for
+/// its head top. The text
 /// is placed once, at the highest head top, so it stays put for the whole
 /// shot; then, per frame, the band where those letters sit (from the
 /// kicker's top, or the text's, to the baseline) must be plain, and the
@@ -509,28 +544,10 @@ pub fn check_shot(
     let (cols, rows) = analysis_size(w, h);
     let to_px = f64::from(h) / f64::from(rows);
     let need = need(p, size);
-    let mut tops = Vec::with_capacity(frames.len());
-    for (at, band) in frames {
-        let at = *at;
-        assert_eq!(
-            band.rows.len(),
-            rows as usize,
-            "bands are on the analysis grid"
-        );
-        let Some(top) = band.head_top else {
-            return Err(Refusal::NoPerson { at, x0, x1 });
-        };
-        let head_top = f64::from(top) * to_px;
-        if head_top - safe_top < need {
-            return Err(Refusal::TooClose {
-                at,
-                head_top,
-                safe_top,
-                need,
-            });
-        }
-        tops.push(head_top);
-    }
+    let tops = frames
+        .iter()
+        .map(|(at, band)| frame_head_top(*at, band, p, size))
+        .collect::<Result<Vec<f64>, Refusal>>()?;
     let high = tops.iter().copied().fold(f64::INFINITY, f64::min);
     let low = tops.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let placement = layout(p, high, size).ok_or(Refusal::TooClose {
