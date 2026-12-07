@@ -1006,9 +1006,11 @@ async fn stats_pending_follow_the_backlog_after_the_model_id_backfill() {
     assert_eq!((pinned.pending_images, pinned.pending_videos), (1, 1));
     assert_eq!(pinned.ready(), 0, "nothing ranks under the pinned id");
 
+    // The legacy video's frame predates frame-sampling versions, so even
+    // under its own model it waits to be re-sampled.
     let legacy = assert_stats_match_backlog(&repo, LEGACY).await;
-    assert_eq!((legacy.pending_images, legacy.pending_videos), (0, 0));
-    assert_eq!(legacy.ready(), 2);
+    assert_eq!((legacy.pending_images, legacy.pending_videos), (0, 1));
+    assert_eq!(legacy.ready(), 1);
 }
 
 #[tokio::test]
@@ -1063,10 +1065,12 @@ async fn stats_pending_follow_the_backlog_on_a_mixed_model_library() {
     assert_eq!((pinned.pending_images, pinned.pending_videos), (2, 0));
     assert_eq!(pinned.ready(), 3);
 
+    // v2's legacy frame was written without a sampling version, so v2 is
+    // pending under LEGACY too, beside v1 which has no legacy frame at all.
     let legacy = assert_stats_match_backlog(&repo, LEGACY).await;
     assert_eq!(legacy.embedded, 4);
-    assert_eq!((legacy.pending_images, legacy.pending_videos), (2, 1));
-    assert_eq!(legacy.ready(), 2);
+    assert_eq!((legacy.pending_images, legacy.pending_videos), (2, 2));
+    assert_eq!(legacy.ready(), 1);
 }
 
 #[tokio::test]
@@ -1134,4 +1138,396 @@ async fn embedding_without_a_model_id_is_pending_for_every_model() {
         let s = assert_stats_match_backlog(&repo, model).await;
         assert_eq!((s.embedded, s.pending_images, s.ready()), (1, 1, 0));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Frame sampling: videos sampled at the old density catch up once.
+// ---------------------------------------------------------------------------
+
+/// A frame as the embed pass stores it, motion and orientation measured.
+fn measured_frame(ts_secs: f64) -> eidetic_db::NewFrame {
+    eidetic_db::NewFrame {
+        motion: Some(0.25),
+        sideways: Some([0.1, 0.2, 0.3, 0.4]),
+        ..frame(ts_secs)
+    }
+}
+
+/// A library whose 240 s video was embedded by the previous release: its
+/// frames are the old sampler's 5, written before migration 015.
+async fn library_with_an_old_density_video() -> (
+    tempfile::TempDir,
+    sqlx::SqlitePool,
+    AssetsRepo,
+    eidetic_core::AssetId,
+) {
+    use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+
+    let (tmp, config) = temp_db();
+    let pool = SqlitePoolOptions::new()
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(&config.database_path)
+                .create_if_missing(true)
+                .foreign_keys(true),
+        )
+        .await
+        .expect("open");
+    let mut before = sqlx::migrate!("../../migrations");
+    before.migrations = std::borrow::Cow::Owned(
+        before
+            .migrations
+            .iter()
+            .filter(|m| m.version <= 14)
+            .cloned()
+            .collect(),
+    );
+    before.run(&pool).await.expect("migrations 001-014");
+    let id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO assets (id, hash, original_filename, storage_path, file_size, mime_type, \
+         duration_secs) VALUES (?, ?, 'long.mp4', '/lib/long.mp4', 1, 'video/mp4', 240.0)",
+    )
+    .bind(id.to_string())
+    .bind("a".repeat(64))
+    .execute(&pool)
+    .await
+    .expect("video");
+    let old = eidetic_ingest::video::face_sample_timestamps(Some(240.0), &[]);
+    assert_eq!(old.len(), 5, "the previous release's sampling");
+    for ts in old {
+        sqlx::query(
+            "INSERT INTO frame_embeddings (asset_id, ts_secs, dim, vector, model_id, motion, \
+             sideways_as_is, sideways_cw, sideways_ccw, upside_down) \
+             VALUES (?, ?, 768, ?, ?, 0.5, 0.1, 0.2, 0.3, 0.4)",
+        )
+        .bind(id.to_string())
+        .bind(ts)
+        .bind(blob())
+        .bind(PINNED)
+        .execute(&pool)
+        .await
+        .expect("old frame");
+    }
+    pool.close().await;
+    let pool = eidetic_db::connect(&config).await.expect("migrate");
+    (
+        tmp,
+        pool.clone(),
+        AssetsRepo::new(pool),
+        eidetic_core::AssetId::from(id),
+    )
+}
+
+#[tokio::test]
+async fn an_old_density_video_is_pending_until_it_is_re_sampled_once() {
+    let (_tmp, pool, repo, video) = library_with_an_old_density_video().await;
+
+    let s = assert_stats_match_backlog(&repo, PINNED).await;
+    assert_eq!((s.videos, s.pending_videos, s.ready()), (1, 1, 0));
+    let backlog = repo.fetch_videos_unembedded(PINNED).await.expect("backlog");
+    assert_eq!(backlog.len(), 1);
+    assert_eq!((backlog[0].0, backlog[0].2), (video, Some(240.0)));
+
+    // Until it is re-sampled it still ranks, by its old frames.
+    let hits = repo
+        .search_similar(&unit_vector(), PINNED, 10, None)
+        .await
+        .expect("search");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, video);
+
+    // `eidetic embed` re-samples it at the current density, measuring
+    // motion and orientation on every new frame.
+    let ts = eidetic_ingest::video::embed_sample_timestamps(Some(240.0), &[]);
+    assert_eq!(ts.len(), 60);
+    let frames: Vec<_> = ts.iter().map(|t| measured_frame(*t)).collect();
+    repo.store_frame_embeddings(video, &frames, PINNED)
+        .await
+        .expect("re-embed");
+
+    let s = assert_stats_match_backlog(&repo, PINNED).await;
+    assert_eq!((s.pending_videos, s.ready()), (0, 1));
+    for run in ["first", "second"] {
+        let backlog = repo.fetch_videos_unembedded(PINNED).await.expect("backlog");
+        assert!(
+            backlog.is_empty(),
+            "{run} run after catching up: {backlog:?}"
+        );
+    }
+
+    let (rows, measured): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE motion IS NOT NULL \
+           AND sideways_as_is IS NOT NULL AND sideways_cw IS NOT NULL \
+           AND sideways_ccw IS NOT NULL AND upside_down IS NOT NULL AND sampling = ?) \
+         FROM frame_embeddings WHERE asset_id = ?",
+    )
+    .bind(eidetic_db::FRAME_SAMPLING)
+    .bind(video.as_uuid().to_string())
+    .fetch_one(&pool)
+    .await
+    .expect("count");
+    assert_eq!(rows, 60, "the old 5 frames were replaced");
+    assert_eq!(
+        measured, 60,
+        "motion, orientation and sampling on every frame"
+    );
+    let unscored = repo.fetch_sideways_backlog(PINNED).await.expect("sideways");
+    assert!(
+        unscored.is_empty(),
+        "nothing left for the sideways backfill"
+    );
+    assert!(
+        repo.fetch_motion_backlog()
+            .await
+            .expect("motion")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn a_video_sampled_at_the_current_density_is_never_pending() {
+    let (_tmp, config) = temp_db();
+    let repo = AssetsRepo::new(eidetic_db::connect(&config).await.expect("connect"));
+    let short = insert(&repo, media('a', "short.mp4", "video/mp4")).await;
+    let long = insert(
+        &repo,
+        NewAsset {
+            duration_secs: Some(240.0),
+            ..media('b', "long.mp4", "video/mp4")
+        },
+    )
+    .await;
+    for (id, d) in [(short, 4.0), (long, 240.0)] {
+        let frames: Vec<_> = eidetic_ingest::video::embed_sample_timestamps(Some(d), &[])
+            .into_iter()
+            .map(measured_frame)
+            .collect();
+        repo.store_frame_embeddings(id, &frames, PINNED)
+            .await
+            .expect("embed");
+    }
+    let s = assert_stats_match_backlog(&repo, PINNED).await;
+    assert_eq!((s.pending_videos, s.ready()), (0, 2));
+}
+
+/// A re-sample with no frame to store (every frame failed to decode) is
+/// refused and leaves the old frames in place: the video stays pending and
+/// searchable.
+#[tokio::test]
+async fn a_failed_re_sample_keeps_the_old_frames() {
+    let (_tmp, pool, repo, video) = library_with_an_old_density_video().await;
+    let err = repo
+        .store_frame_embeddings(video, &[], PINNED)
+        .await
+        .expect_err("an empty frame list is refused");
+    assert!(matches!(err, eidetic_db::Error::NoFrames { .. }), "{err}");
+    let (old,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM frame_embeddings WHERE sampling IS NULL")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    assert_eq!(old, 5, "the old frames survive");
+    for _ in 0..2 {
+        let backlog = repo.fetch_videos_unembedded(PINNED).await.expect("backlog");
+        assert_eq!(backlog.iter().map(|v| v.0).collect::<Vec<_>>(), vec![video]);
+    }
+    let hits = repo
+        .search_similar(&unit_vector(), PINNED, 10, None)
+        .await
+        .expect("search");
+    assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![video]);
+}
+
+// ---------------------------------------------------------------------------
+// Search over dense frames: an asset scores its best row, fairly and fully.
+// ---------------------------------------------------------------------------
+
+/// A unit vector scoring `s` against [`QUERY`].
+fn scoring(s: f32) -> Vec<f32> {
+    vec![s, (1.0 - s * s).sqrt()]
+}
+
+const QUERY: [f32; 2] = [1.0, 0.0];
+
+fn scored_frame(ts_secs: f64, s: f32) -> eidetic_db::NewFrame {
+    eidetic_db::NewFrame {
+        vector: scoring(s),
+        ..frame(ts_secs)
+    }
+}
+
+/// Frames at `ts` scoring a little under `ceiling`, except the one at index
+/// `best`, which scores `ceiling`.
+fn frames_under(ts: &[f64], ceiling: f32, best: usize) -> Vec<eidetic_db::NewFrame> {
+    ts.iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let s = if i == best {
+                ceiling
+            } else {
+                ceiling - 0.01 - 0.002 * (i % 7) as f32
+            };
+            scored_frame(*t, s)
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_better_matching_photo_outranks_a_dense_video() {
+    let (_tmp, config) = temp_db();
+    let repo = AssetsRepo::new(eidetic_db::connect(&config).await.expect("connect"));
+    let good = insert(&repo, media('a', "good.jpg", "image/jpeg")).await;
+    let weak = insert(&repo, media('b', "weak.jpg", "image/jpeg")).await;
+    let video = insert(
+        &repo,
+        NewAsset {
+            duration_secs: Some(240.0),
+            ..media('c', "long.mp4", "video/mp4")
+        },
+    )
+    .await;
+    repo.store_embedding(good, &scoring(0.30), PINNED)
+        .await
+        .expect("good");
+    repo.store_embedding(weak, &scoring(0.10), PINNED)
+        .await
+        .expect("weak");
+
+    let dense = eidetic_ingest::video::embed_sample_timestamps(Some(240.0), &[]);
+    let old = eidetic_ingest::video::face_sample_timestamps(Some(240.0), &[]);
+    for (ts, best) in [(&dense, 37), (&old, 3)] {
+        repo.store_frame_embeddings(video, &frames_under(ts, 0.28, best), PINNED)
+            .await
+            .expect("frames");
+        let hits = repo
+            .search_similar(&QUERY, PINNED, 10, None)
+            .await
+            .expect("search");
+        assert_eq!(
+            hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+            vec![good, video, weak],
+            "{} frames",
+            ts.len()
+        );
+        assert_eq!(hits[1].frame_ts, Some(ts[best]), "the best frame's moment");
+        assert!((hits[1].score - 0.28).abs() < 1e-5);
+        assert_eq!(hits[0].frame_ts, None);
+    }
+}
+
+#[tokio::test]
+async fn dense_videos_filling_the_top_still_yield_distinct_assets() {
+    let (_tmp, config) = temp_db();
+    let repo = AssetsRepo::new(eidetic_db::connect(&config).await.expect("connect"));
+    let ts = eidetic_ingest::video::embed_sample_timestamps(Some(240.0), &[]);
+    let mut videos = Vec::new();
+    for v in 0..20u8 {
+        let id = insert(
+            &repo,
+            NewAsset {
+                hash: format!("{:064x}", 0x1000 + v as u32),
+                ..media('a', &format!("v{v}.mp4"), "video/mp4")
+            },
+        )
+        .await;
+        // Every frame of every video beats every photo.
+        let top = 0.9 - 0.004 * v as f32;
+        repo.store_frame_embeddings(id, &frames_under(&ts, top, v as usize), PINNED)
+            .await
+            .expect("frames");
+        videos.push(id);
+    }
+    let mut photos = Vec::new();
+    for p in 0..5u8 {
+        let id = insert(
+            &repo,
+            NewAsset {
+                hash: format!("{:064x}", 0x2000 + p as u32),
+                ..media('a', &format!("p{p}.jpg"), "image/jpeg")
+            },
+        )
+        .await;
+        repo.store_embedding(id, &scoring(0.5 - 0.05 * p as f32), PINNED)
+            .await
+            .expect("photo");
+        photos.push(id);
+    }
+
+    let hits = repo
+        .search_similar(&QUERY, PINNED, 10, None)
+        .await
+        .expect("search");
+    assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), videos[..10]);
+    assert!(hits.windows(2).all(|w| w[0].score >= w[1].score));
+
+    let all = repo
+        .search_similar(&QUERY, PINNED, 100, None)
+        .await
+        .expect("search");
+    let want: Vec<_> = videos.iter().chain(&photos).copied().collect();
+    assert_eq!(all.iter().map(|h| h.id).collect::<Vec<_>>(), want);
+
+    // A photos-only filter still finds the photos under all those frames.
+    let allowed: std::collections::HashSet<_> = photos.iter().copied().collect();
+    let only = repo
+        .search_similar(&QUERY, PINNED, 3, Some(&allowed))
+        .await
+        .expect("search");
+    assert_eq!(only.iter().map(|h| h.id).collect::<Vec<_>>(), photos[..3]);
+}
+
+#[tokio::test]
+async fn search_skips_other_widths_and_fails_on_a_corrupt_vector_it_would_rank() {
+    let (_tmp, config) = temp_db();
+    let pool = eidetic_db::connect(&config).await.expect("connect");
+    let repo = AssetsRepo::new(pool.clone());
+    let photo = insert(&repo, media('a', "a.jpg", "image/jpeg")).await;
+    let wide = insert(&repo, media('b', "b.jpg", "image/jpeg")).await;
+    let video = insert(&repo, media('c', "c.mp4", "video/mp4")).await;
+    repo.store_embedding(photo, &scoring(0.5), PINNED)
+        .await
+        .expect("photo");
+    repo.store_embedding(wide, &[1.0, 0.0, 0.0], PINNED)
+        .await
+        .expect("wide");
+    repo.store_frame_embeddings(
+        video,
+        &[scored_frame(1.0, 0.4), scored_frame(2.0, 0.6)],
+        PINNED,
+    )
+    .await
+    .expect("video");
+
+    let hits = repo
+        .search_similar(&QUERY, PINNED, 10, None)
+        .await
+        .expect("search");
+    assert_eq!(
+        hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+        vec![video, photo],
+        "the 3-wide row is skipped, not ranked"
+    );
+
+    sqlx::query("UPDATE frame_embeddings SET vector = x'000102' WHERE ts_secs = 1.0")
+        .execute(&pool)
+        .await
+        .expect("corrupt");
+    let err = repo.search_similar(&QUERY, PINNED, 10, None).await;
+    assert!(
+        matches!(
+            err,
+            Err(eidetic_db::Error::CorruptRow {
+                table: "frame_embeddings",
+                ..
+            })
+        ),
+        "a corrupt frame fails the search"
+    );
+    let photos_only: std::collections::HashSet<_> = [photo].into_iter().collect();
+    let hits = repo
+        .search_similar(&QUERY, PINNED, 10, Some(&photos_only))
+        .await
+        .expect("a filtered-out corrupt row is never decoded");
+    assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![photo]);
 }

@@ -67,7 +67,9 @@ pub struct LibraryStats {
     /// [`AssetsRepo::fetch_unembedded`]'s backlog.
     pub pending_images: i64,
     /// Videos `eidetic embed` would process for the model: exactly
-    /// [`AssetsRepo::fetch_videos_unembedded`]'s backlog.
+    /// [`AssetsRepo::fetch_videos_unembedded`]'s backlog. That includes
+    /// videos whose frames were sampled by an older sampler
+    /// ([`FRAME_SAMPLING`]); search still ranks those by their old frames.
     pub pending_videos: i64,
     pub thumbnails_pending: i64,
     pub total_bytes: i64,
@@ -76,7 +78,9 @@ pub struct LibraryStats {
 }
 
 impl LibraryStats {
-    /// Assets search can rank under the model the stats were fetched for.
+    /// Assets with nothing left for `eidetic embed` to do under the model the
+    /// stats were fetched for. Search can rank these, and also the pending
+    /// videos that are only waiting to be re-sampled.
     pub fn ready(&self) -> i64 {
         (self.images - self.pending_images) + (self.videos - self.pending_videos)
     }
@@ -92,11 +96,60 @@ const PENDING_IMAGES: &str = "FROM assets a \
      LEFT JOIN embeddings e ON e.asset_id = a.id \
      WHERE (e.asset_id IS NULL OR e.model_id IS NOT ?) AND a.mime_type LIKE 'image/%'";
 
-/// The embed backlog for videos: no sampled frame from the model. Read by
-/// `fetch_videos_unembedded` and `fetch_stats`, like [`PENDING_IMAGES`].
-/// Exactly one placeholder: the model id.
+/// The version of the embed pass's frame sampler
+/// (`eidetic_ingest::video::embed_sample_timestamps`) that
+/// [`AssetsRepo::store_frame_embeddings`] records on every frame. A video
+/// whose frames carry an older version (NULL: written before migration 015,
+/// version 1) is back in the embed backlog until it is re-sampled. Bump it
+/// with any change to that sampler's output.
+pub const FRAME_SAMPLING: i64 = 2;
+
+/// Vector rows [`AssetsRepo::search_similar`] reads and scores at a time.
+const SEARCH_PAGE_ROWS: usize = 4096;
+
+/// A bound on one video's stored frames (the embed sampler keeps at most
+/// 60), so a filtered search that looks up `page_rows / VIDEO_FRAMES_BOUND`
+/// assets at a time reads at most a page of rows.
+const VIDEO_FRAMES_BOUND: usize = 64;
+
+/// One page of a model's photo rows after a rowid, in storage order.
+/// `+model_id` keeps SQLite off the model index, which would have to sort
+/// every page. Placeholders: model id, last rowid read, page size.
+const PHOTO_PAGE: &str = "SELECT rowid, asset_id, vector FROM embeddings \
+     WHERE +model_id = ? AND rowid > ? ORDER BY rowid LIMIT ?";
+
+/// One page of a model's frame rows after an `(asset_id, ts_secs)` key, in
+/// primary-key order; `+model_id` as in [`PHOTO_PAGE`]. Placeholders: model
+/// id, last asset id and timestamp read, page size.
+const FRAME_PAGE: &str = "SELECT asset_id, ts_secs, vector FROM frame_embeddings \
+     WHERE +model_id = ? AND (asset_id, ts_secs) > (?, ?) \
+     ORDER BY asset_id, ts_secs LIMIT ?";
+
+/// The photo and frame rows of `n` given assets from one model, looked up by
+/// primary key (`+model_id` keeps SQLite off the model indexes). A photo row
+/// has a NULL timestamp. Placeholders: model id, the `n` ids, then both again.
+fn allowed_rows_sql(n: usize) -> String {
+    let marks = std::iter::repeat_n("?", n).collect::<Vec<_>>().join(", ");
+    format!(
+        "SELECT asset_id, NULL, vector FROM embeddings \
+         WHERE +model_id = ? AND asset_id IN ({marks}) \
+         UNION ALL \
+         SELECT asset_id, ts_secs, vector FROM frame_embeddings \
+         WHERE +model_id = ? AND asset_id IN ({marks})"
+    )
+}
+
+/// The embed backlog for videos: no frame from the model sampled by the
+/// current [`FRAME_SAMPLING`]. Read by `fetch_videos_unembedded` and
+/// `fetch_stats`, like [`PENDING_IMAGES`]. Two placeholders: the model id,
+/// then [`FRAME_SAMPLING`].
+///
+/// A version rather than a stored-count check: the count the sampler wants
+/// depends on scene detection, and a video whose tail does not decode keeps
+/// fewer frames than wanted, so a count rule would re-embed it every run.
 const PENDING_VIDEOS: &str = "FROM assets a \
-     LEFT JOIN (SELECT DISTINCT asset_id FROM frame_embeddings WHERE model_id = ?) fe \
+     LEFT JOIN (SELECT DISTINCT asset_id FROM frame_embeddings \
+                WHERE model_id = ? AND sampling >= ?) fe \
             ON fe.asset_id = a.id \
      WHERE fe.asset_id IS NULL AND a.mime_type LIKE 'video/%'";
 
@@ -357,7 +410,9 @@ impl AssetsRepo {
         }
     }
 
-    /// Override the ranking strategy — the seam for an approximate index.
+    /// Override how search scores each batch of rows it reads. An
+    /// approximate index needs more than this: search reads every candidate
+    /// row and keeps the best per asset itself (ADR-0005).
     pub fn with_index(pool: SqlitePool, index: Box<dyn VectorIndex>) -> Self {
         Self { pool, index }
     }
@@ -449,6 +504,7 @@ impl AssetsRepo {
             "SELECT COUNT(*) {PENDING_VIDEOS}"
         )))
         .bind(model_id)
+        .bind(FRAME_SAMPLING)
         .fetch_one(&mut *tx)
         .await
         .map_err(crate::Error::Query)?;
@@ -487,7 +543,8 @@ impl AssetsRepo {
             .collect())
     }
 
-    /// Videos the *active model* has no sampled-frame embeddings for
+    /// Videos the *active model* has no sampled-frame embeddings for, or
+    /// only frames chosen by an older sampler than [`FRAME_SAMPLING`]
     /// (ADR-0011). Duration rides along so the caller can pick sample
     /// timestamps without re-probing; None means the import ran without
     /// ffprobe.
@@ -502,6 +559,7 @@ impl AssetsRepo {
             format!("SELECT a.id, a.storage_path, a.duration_secs {PENDING_VIDEOS} ORDER BY a.id");
         let rows: Vec<(String, String, Option<f64>)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
             .bind(model_id)
+            .bind(FRAME_SAMPLING)
             .fetch_all(&self.pool)
             .await
             .map_err(crate::Error::Query)?;
@@ -664,13 +722,19 @@ impl AssetsRepo {
     /// (delete + insert), so re-embedding is idempotent like
     /// [`Self::store_embedding`]. Each frame's motion is stored as given:
     /// `None` stays NULL ("not measured"), and a non-finite or out-of-range
-    /// value is refused before anything is written.
+    /// value is refused before anything is written, and so is an empty
+    /// `frames` ([`crate::Error::NoFrames`]), which would erase the video's
+    /// old frames. The frames are recorded as chosen by the current sampler,
+    /// [`FRAME_SAMPLING`].
     pub async fn store_frame_embeddings(
         &self,
         id: AssetId,
         frames: &[NewFrame],
         model_id: &str,
     ) -> crate::Result<()> {
+        if frames.is_empty() {
+            return Err(crate::Error::NoFrames { asset: id_text(id) });
+        }
         for f in frames {
             check_motion(id, f.motion)?;
             check_sideways(id, f.sideways)?;
@@ -684,8 +748,8 @@ impl AssetsRepo {
         for f in frames {
             sqlx::query(
                 "INSERT INTO frame_embeddings (asset_id, ts_secs, dim, vector, model_id, motion, \
-                 sideways_as_is, sideways_cw, sideways_ccw, upside_down) \
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 sideways_as_is, sideways_cw, sideways_ccw, upside_down, sampling) \
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(id_text(id))
             .bind(f.ts_secs)
@@ -697,6 +761,7 @@ impl AssetsRepo {
             .bind(f.sideways.map(|s| s[1]))
             .bind(f.sideways.map(|s| s[2]))
             .bind(f.sideways.map(|s| s[3]))
+            .bind(FRAME_SAMPLING)
             .execute(&mut *tx)
             .await
             .map_err(crate::Error::Query)?;
@@ -1598,13 +1663,18 @@ impl AssetsRepo {
 
     /// Rank every stored embedding against `query_vec` and hydrate the top hits.
     ///
-    /// Two round trips: load the vectors, then fetch metadata for the winners.
-    /// Ranking itself is exact and happens in-process (ADR-0005).
+    /// An asset scores its best row: a photo its one embedding, a video its
+    /// best-matching sampled frame, whose timestamp rides along. Ranking is
+    /// exact and happens in-process (ADR-0005), one page of rows at a time,
+    /// so memory holds a page plus one entry per asset rather than the
+    /// library's vectors.
     ///
     /// Only rows produced by `model_id`, the model that embedded
     /// `query_vec`, take part. Width alone cannot say that: two exports of
     /// the same variant share a width, and so do rows written before model
-    /// ids named a pinned revision.
+    /// ids named a pinned revision. With `allowed` set, only those assets'
+    /// rows are read, so a filtered search costs what its candidates hold
+    /// and a corrupt vector only fails a search it could have ranked in.
     pub async fn search_similar(
         &self,
         query_vec: &[f32],
@@ -1612,78 +1682,27 @@ impl AssetsRepo {
         limit: u32,
         allowed: Option<&std::collections::HashSet<AssetId>>,
     ) -> crate::Result<Vec<SearchResult>> {
-        // Image embeddings and video frame embeddings rank in one pool; a
-        // frame row carries its timestamp so the winning moment survives.
-        let rows: Vec<(String, Vec<u8>)> =
-            sqlx::query_as("SELECT asset_id, vector FROM embeddings WHERE model_id = ?")
-                .bind(model_id)
-                .fetch_all(&self.pool)
-                .await
-                .map_err(crate::Error::Query)?;
-        let frame_rows: Vec<(String, f64, Vec<u8>)> = sqlx::query_as(
-            "SELECT asset_id, ts_secs, vector FROM frame_embeddings WHERE model_id = ?",
-        )
-        .bind(model_id)
-        .fetch_all(&self.pool)
-        .await
-        .map_err(crate::Error::Query)?;
-
-        if rows.is_empty() && frame_rows.is_empty() {
+        // One read snapshot across pages, so a video being re-embedded
+        // meanwhile is scored on either its old frames or its new ones.
+        let mut tx = self.pool.begin().await.map_err(crate::Error::Query)?;
+        let (read, best) = self
+            .best_per_asset(&mut tx, query_vec, model_id, allowed, SEARCH_PAGE_ROWS)
+            .await?;
+        tx.commit().await.map_err(crate::Error::Query)?;
+        if read == 0 {
             self.check_model(model_id).await?;
             return Ok(Vec::new());
         }
 
-        let mut keys: Vec<(AssetId, Option<f64>)> =
-            Vec::with_capacity(rows.len() + frame_rows.len());
-        let mut vectors: Vec<Vec<f32>> = Vec::with_capacity(keys.capacity());
-        let corrupt = |table: &'static str, id: &str, blob: &[u8]| crate::Error::CorruptRow {
-            table,
-            column: "vector",
-            detail: format!("asset {id}: blob of {} bytes is not whole f32s", blob.len()),
-        };
-        for (id, blob) in rows {
-            let decoded = vector::decode(&blob).ok_or_else(|| corrupt("embeddings", &id, &blob))?;
-            keys.push((parse_id(&id), None));
-            vectors.push(decoded);
-        }
-        for (id, ts, blob) in frame_rows {
-            let decoded =
-                vector::decode(&blob).ok_or_else(|| corrupt("frame_embeddings", &id, &blob))?;
-            keys.push((parse_id(&id), Some(ts)));
-            vectors.push(decoded);
-        }
-
-        // A video contributes several frame rows, so over-fetch and collapse
-        // to the best row per asset. The start guess assumes few frames per
-        // asset; if heavy per-asset duplication starves the result, escalate
-        // by doubling rather than hard-coding the sampler's frame cap here.
-        let mut over_fetch = (limit as usize).saturating_mul(6);
-        let mut ranked: Vec<(AssetId, f32, Option<f64>)>;
-        loop {
-            let ranked_rows = self.index.top_k(query_vec, &vectors, over_fetch);
-            let exhausted = ranked_rows.len() < over_fetch;
-
-            let mut seen = std::collections::HashSet::new();
-            ranked = Vec::new();
-            for (row_idx, score) in ranked_rows {
-                let (asset_id, ts) = keys[row_idx];
-                if let Some(allowed) = allowed
-                    && !allowed.contains(&asset_id)
-                {
-                    continue;
-                }
-                if seen.insert(asset_id) {
-                    ranked.push((asset_id, score, ts));
-                    if ranked.len() == limit as usize {
-                        break;
-                    }
-                }
-            }
-            if ranked.len() == limit as usize || exhausted {
-                break;
-            }
-            over_fetch = over_fetch.saturating_mul(2);
-        }
+        let mut ranked: Vec<(AssetId, f32, Option<f64>)> = best
+            .into_iter()
+            .map(|(id, (score, ts))| (id, score, ts))
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.1.total_cmp(&a.1)
+                .then_with(|| a.0.as_uuid().cmp(&b.0.as_uuid()))
+        });
+        ranked.truncate(limit as usize);
         if ranked.is_empty() {
             return Ok(Vec::new());
         }
@@ -1746,6 +1765,131 @@ impl AssetsRepo {
                 })
             })
             .collect())
+    }
+
+    /// Score `model_id`'s photo and frame rows against `query`, keeping each
+    /// asset's best score (and, for a video, the timestamp it came from).
+    /// Returns how many rows were read, with the best scores.
+    ///
+    /// Without `allowed`, both tables are read `page_rows` at a time by
+    /// keyset seeks in storage order ([`PHOTO_PAGE`], [`FRAME_PAGE`]). With
+    /// it, only the allowed assets' rows are looked up by key
+    /// ([`allowed_rows_sql`]), so a photos-only or person filter never reads
+    /// frames it could not rank.
+    ///
+    /// Ranking and the collapse to one row per asset happen here, and
+    /// [`VectorIndex::top_k`] only scores one batch of rows at a time.
+    async fn best_per_asset(
+        &self,
+        conn: &mut sqlx::SqliteConnection,
+        query: &[f32],
+        model_id: &str,
+        allowed: Option<&std::collections::HashSet<AssetId>>,
+        page_rows: usize,
+    ) -> crate::Result<(
+        usize,
+        std::collections::HashMap<AssetId, (f32, Option<f64>)>,
+    )> {
+        let mut best: std::collections::HashMap<AssetId, (f32, Option<f64>)> =
+            std::collections::HashMap::new();
+        let mut read = 0usize;
+        // A photo row carries no timestamp, a frame row always does.
+        let mut score_page = |rows: Vec<(String, Option<f64>, Vec<u8>)>| -> crate::Result<()> {
+            read += rows.len();
+            let mut keys = Vec::with_capacity(rows.len());
+            let mut vectors = Vec::with_capacity(rows.len());
+            for (id, ts, blob) in rows {
+                let v = vector::decode(&blob).ok_or_else(|| crate::Error::CorruptRow {
+                    table: if ts.is_some() {
+                        "frame_embeddings"
+                    } else {
+                        "embeddings"
+                    },
+                    column: "vector",
+                    detail: format!("asset {id}: blob of {} bytes is not whole f32s", blob.len()),
+                })?;
+                keys.push((parse_id(&id), ts));
+                vectors.push(v);
+            }
+            for (i, score) in self.index.top_k(query, &vectors, vectors.len()) {
+                let (asset, ts) = keys[i];
+                let entry = best.entry(asset).or_insert((score, ts));
+                if score > entry.0 {
+                    *entry = (score, ts);
+                }
+            }
+            Ok(())
+        };
+
+        if let Some(allowed) = allowed {
+            let ids: Vec<String> = allowed.iter().map(|id| id_text(*id)).collect();
+            for chunk in ids.chunks((page_rows / VIDEO_FRAMES_BOUND).max(1)) {
+                // Safe: constant text plus `?` placeholders; every value goes
+                // through `.bind`.
+                let mut q = sqlx::query_as::<_, (String, Option<f64>, Vec<u8>)>(
+                    sqlx::AssertSqlSafe(allowed_rows_sql(chunk.len())),
+                )
+                .bind(model_id);
+                for id in chunk {
+                    q = q.bind(id.as_str());
+                }
+                q = q.bind(model_id);
+                for id in chunk {
+                    q = q.bind(id.as_str());
+                }
+                score_page(q.fetch_all(&mut *conn).await.map_err(crate::Error::Query)?)?;
+            }
+        } else {
+            let mut after_rowid = 0i64;
+            loop {
+                let rows: Vec<(i64, String, Vec<u8>)> = sqlx::query_as(PHOTO_PAGE)
+                    .bind(model_id)
+                    .bind(after_rowid)
+                    .bind(page_rows as i64)
+                    .fetch_all(&mut *conn)
+                    .await
+                    .map_err(crate::Error::Query)?;
+                let Some(last) = rows.last().map(|r| r.0) else {
+                    break;
+                };
+                after_rowid = last;
+                let last_page = rows.len() < page_rows;
+                score_page(
+                    rows.into_iter()
+                        .map(|(_, id, blob)| (id, None, blob))
+                        .collect(),
+                )?;
+                if last_page {
+                    break;
+                }
+            }
+
+            let mut after: (String, f64) = (String::new(), 0.0);
+            loop {
+                let rows: Vec<(String, f64, Vec<u8>)> = sqlx::query_as(FRAME_PAGE)
+                    .bind(model_id)
+                    .bind(&after.0)
+                    .bind(after.1)
+                    .bind(page_rows as i64)
+                    .fetch_all(&mut *conn)
+                    .await
+                    .map_err(crate::Error::Query)?;
+                let Some((id, ts, _)) = rows.last() else {
+                    break;
+                };
+                after = (id.clone(), *ts);
+                let last_page = rows.len() < page_rows;
+                score_page(
+                    rows.into_iter()
+                        .map(|(id, ts, blob)| (id, Some(ts), blob))
+                        .collect(),
+                )?;
+                if last_page {
+                    break;
+                }
+            }
+        }
+        Ok((read, best))
     }
 
     pub async fn find_by_hash(&self, hash: &str) -> crate::Result<Option<AssetId>> {
@@ -1916,6 +2060,185 @@ impl DetailRow {
             pixel_width: self.pixel_width,
             pixel_height: self.pixel_height,
             playback_path: self.playback_path.map(PathBuf::from),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn repo() -> (tempfile::TempDir, AssetsRepo) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = eidetic_core::Config {
+            database_path: dir.path().join("eidetic.db"),
+            paths: eidetic_core::Paths {
+                library_dir: dir.path().join("library"),
+                models_cache: dir.path().join("models"),
+                cache_dir: dir.path().join("cache"),
+            },
+        };
+        let pool = crate::connect(&config).await.expect("connect");
+        (dir, AssetsRepo::new(pool))
+    }
+
+    async fn asset(repo: &AssetsRepo, n: usize, mime: &str) -> AssetId {
+        let id = AssetId::new();
+        sqlx::query(
+            "INSERT INTO assets (id, hash, original_filename, storage_path, file_size, mime_type) \
+             VALUES (?, ?, 'f', '/lib/f', 1, ?)",
+        )
+        .bind(id_text(id))
+        .bind(format!("{n:064x}"))
+        .bind(mime)
+        .execute(&repo.pool)
+        .await
+        .expect("asset");
+        id
+    }
+
+    fn unit(score: f32) -> Vec<f32> {
+        vec![score, (1.0 - score * score).sqrt()]
+    }
+
+    /// Small pages give the same per-asset best as one big page, with a
+    /// video's frames split across page boundaries.
+    #[tokio::test]
+    async fn paging_keeps_each_assets_best_row_across_page_boundaries() {
+        let (_dir, repo) = repo().await;
+        let model = "m";
+        let photos = [0.2f32, 0.7, 0.4, 0.1];
+        let mut want = std::collections::HashMap::new();
+        for (n, s) in photos.iter().enumerate() {
+            let id = asset(&repo, n, "image/jpeg").await;
+            repo.store_embedding(id, &unit(*s), model)
+                .await
+                .expect("photo");
+            want.insert(id, (*s, None));
+        }
+        for v in 0..3usize {
+            let id = asset(&repo, 100 + v, "video/mp4").await;
+            // Seven frames each; the best sits at a different index per video.
+            let best = 0.5 + v as f32 * 0.1;
+            let frames: Vec<NewFrame> = (0..7)
+                .map(|k| NewFrame {
+                    ts_secs: k as f64,
+                    vector: unit(if k == 2 * v + 1 { best } else { 0.05 }),
+                    motion: None,
+                    sideways: None,
+                })
+                .collect();
+            repo.store_frame_embeddings(id, &frames, model)
+                .await
+                .expect("frames");
+            want.insert(id, (best, Some((2 * v + 1) as f64)));
+        }
+        // Another model's rows are neither scored nor counted.
+        let other = asset(&repo, 200, "image/jpeg").await;
+        repo.store_embedding(other, &unit(0.99), "other")
+            .await
+            .expect("other");
+
+        let query = [1.0f32, 0.0];
+        let mut photo_and_video: Vec<AssetId> = want.keys().copied().collect();
+        photo_and_video.sort_by_key(|id| want[id].1.is_some());
+        let some: std::collections::HashSet<AssetId> =
+            [photo_and_video[0], photo_and_video[6]].into();
+        let everything: std::collections::HashSet<AssetId> = want.keys().copied().collect();
+        // Page sizes under one video's frame bound look up one asset at a
+        // time; 4096 looks them all up at once.
+        for page in [1, 3, 4096] {
+            let mut conn = repo.pool.acquire().await.expect("conn");
+            let (read, best) = repo
+                .best_per_asset(&mut conn, &query, model, None, page)
+                .await
+                .expect("score");
+            assert_eq!(read, 4 + 21, "page {page}");
+            assert_eq!(best.len(), want.len(), "page {page}");
+            for (id, (score, ts)) in &want {
+                let (got, got_ts) = best[id];
+                assert!((got - score).abs() < 1e-6, "page {page}: {got} vs {score}");
+                assert_eq!(got_ts, *ts, "page {page}");
+            }
+
+            for (allowed, rows) in [(&everything, 4 + 21), (&some, 1 + 7)] {
+                let (read, filtered) = repo
+                    .best_per_asset(&mut conn, &query, model, Some(allowed), page)
+                    .await
+                    .expect("filtered");
+                assert_eq!(read, rows, "page {page}: only the allowed rows are read");
+                assert_eq!(filtered.len(), allowed.len(), "page {page}");
+                for id in allowed {
+                    assert_eq!(filtered[id], best[id], "page {page}");
+                }
+            }
+        }
+    }
+
+    /// The `EXPLAIN QUERY PLAN` detail lines of `sql`, with every
+    /// placeholder bound to NULL.
+    async fn plan(repo: &AssetsRepo, sql: &str) -> Vec<String> {
+        let rows: Vec<(i64, i64, i64, String)> =
+            sqlx::query_as(sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {sql}")))
+                .fetch_all(&repo.pool)
+                .await
+                .expect("plan");
+        rows.into_iter().map(|r| r.3).collect()
+    }
+
+    /// The page queries seek in storage order; neither sorts, since a sort
+    /// per page would make a search quadratic in the library size.
+    #[tokio::test]
+    async fn page_queries_seek_without_sorting() {
+        let (_dir, repo) = repo().await;
+        for sql in [PHOTO_PAGE, FRAME_PAGE] {
+            let plan = plan(&repo, sql).await;
+            assert!(
+                plan.iter().all(|step| !step.contains("TEMP B-TREE")),
+                "{sql}: {plan:?}"
+            );
+            assert!(
+                plan.iter().any(|step| step.starts_with("SEARCH")),
+                "a keyset seek, not a scan from the start: {plan:?}"
+            );
+        }
+    }
+
+    /// A filtered search looks its assets up by primary key in both tables,
+    /// never by scanning one.
+    #[tokio::test]
+    async fn allowed_rows_are_looked_up_by_key() {
+        let (_dir, repo) = repo().await;
+        let plan = plan(&repo, &allowed_rows_sql(3)).await;
+        let reads: Vec<&String> = plan.iter().filter(|s| s.contains("embeddings")).collect();
+        assert_eq!(reads.len(), 2, "{plan:?}");
+        for step in reads {
+            assert!(
+                step.starts_with("SEARCH")
+                    && step.contains("(asset_id=?)")
+                    && !step.contains("model_idx"),
+                "{plan:?}"
+            );
+        }
+    }
+
+    /// The video backlog answers "has this video a current frame?" from the
+    /// `(model_id, sampling)` index alone, never touching the frame rows and
+    /// their vector overflow pages.
+    #[tokio::test]
+    async fn the_video_backlog_reads_only_the_sampling_index() {
+        let (_dir, repo) = repo().await;
+        let plan = plan(&repo, &format!("SELECT COUNT(*) {PENDING_VIDEOS}")).await;
+        let frames: Vec<&String> = plan
+            .iter()
+            .filter(|s| s.contains("frame_embeddings"))
+            .collect();
+        assert!(!frames.is_empty(), "{plan:?}");
+        for step in frames {
+            assert!(
+                step.contains("USING COVERING INDEX frame_embeddings_model_idx"),
+                "{plan:?}"
+            );
         }
     }
 }

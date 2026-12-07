@@ -35,6 +35,12 @@ pub enum Error {
         asset: String,
     },
 
+    /// A caller tried to replace a video's frame embeddings with none.
+    /// Refused so that a re-sample where no frame decoded keeps the old
+    /// frames searchable instead of erasing them.
+    #[error("refusing to store an empty frame list for asset {asset}")]
+    NoFrames { asset: String },
+
     /// Every stored embedding was produced by a different model than the one
     /// answering the query. Ranking across models is meaningless, so this
     /// fails loudly instead of returning an empty page that looks like "your

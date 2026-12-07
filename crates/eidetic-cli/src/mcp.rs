@@ -442,7 +442,7 @@ impl EideticMcp {
     }
 
     #[tool(
-        description = "Library totals: asset counts, size, date range, and embedding readiness. embedded counts assets with a stored vector from any model; model is the active embedding model, ready is how many assets search can rank under it, and pending.images/pending.videos are what `eidetic embed` would process for it."
+        description = "Library totals: asset counts, size, date range, and embedding readiness. embedded counts assets with a stored vector from any model; model is the active embedding model, pending.images/pending.videos are what `eidetic embed` would process for it, and ready is every other image and video. pending.videos includes videos sampled at an older frame density: search still ranks those by their old frames until they are re-embedded."
     )]
     async fn library_stats(
         &self,

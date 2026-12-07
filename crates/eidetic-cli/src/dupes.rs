@@ -64,7 +64,7 @@ pub fn photo_pairs(photos: &[(AssetId, PathBuf, Vec<f32>)], threshold: f32) -> V
 /// match in the other, averaged. A truncated copy therefore still scores
 /// high — every frame it *has* matches — which is exactly the "partial
 /// re-upload" case worth flagging.
-fn video_similarity(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
+fn video_similarity<V: AsRef<[f32]>>(a: &[V], b: &[V]) -> f32 {
     let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
     if small.is_empty() {
         return 0.0;
@@ -72,8 +72,10 @@ fn video_similarity(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
     let sum: f32 = small
         .iter()
         .map(|fa| {
+            let fa = fa.as_ref();
             large
                 .iter()
+                .map(AsRef::as_ref)
                 .filter(|fb| fb.len() == fa.len())
                 .map(|fb| dot(fa, fb))
                 .fold(f32::MIN, f32::max)
@@ -83,12 +85,26 @@ fn video_similarity(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
     sum / small.len() as f32
 }
 
+/// The most frames per video [`video_pairs`] compares: the old sampler's
+/// cap, and so the largest sets the video thresholds were calibrated on.
+/// Comparing all 60 dense frames of two videos would cost about 6x as much.
+const DUPE_FRAMES: usize = 24;
+
+/// At most [`DUPE_FRAMES`] of `frames`, evenly spaced in timestamp order.
+fn thin(frames: &[Vec<f32>]) -> Vec<&[f32]> {
+    let (n, keep) = (frames.len(), frames.len().min(DUPE_FRAMES));
+    (0..keep)
+        .map(|k| frames[(2 * k + 1) * n / (2 * keep)].as_slice())
+        .collect()
+}
+
 /// All video pairs above `threshold`.
 pub fn video_pairs(videos: &[(AssetId, PathBuf, Vec<Vec<f32>>)], threshold: f32) -> Vec<DupePair> {
+    let thinned: Vec<Vec<&[f32]>> = videos.iter().map(|v| thin(&v.2)).collect();
     let mut out = Vec::new();
     for i in 0..videos.len() {
         for j in i + 1..videos.len() {
-            let sim = video_similarity(&videos[i].2, &videos[j].2);
+            let sim = video_similarity(&thinned[i], &thinned[j]);
             if sim >= threshold {
                 out.push(DupePair {
                     a: (videos[i].0, videos[i].1.clone()),
@@ -176,6 +192,22 @@ mod tests {
 
         let unrelated = vec![unit(vec![1.0, -1.0, 0.2]); 3];
         assert!(video_similarity(&unrelated, &full) < eidetic_ml::Similarity::BASE.video_duplicate);
+    }
+
+    #[test]
+    fn dense_frame_sets_are_thinned_evenly_to_the_old_cap() {
+        let frames: Vec<Vec<f32>> = (0..60).map(|k| vec![k as f32]).collect();
+        let kept: Vec<f32> = thin(&frames).iter().map(|f| f[0]).collect();
+        assert_eq!(kept.len(), DUPE_FRAMES);
+        assert_eq!((kept[0], kept[23]), (1.0, 58.0), "{kept:?}");
+        assert!(kept.windows(2).all(|w| w[1] - w[0] >= 2.0), "{kept:?}");
+
+        let few: Vec<Vec<f32>> = (0..5).map(|k| vec![k as f32]).collect();
+        assert_eq!(
+            thin(&few),
+            few.iter().map(Vec::as_slice).collect::<Vec<_>>()
+        );
+        assert!(thin(&[]).is_empty());
     }
 
     #[test]
