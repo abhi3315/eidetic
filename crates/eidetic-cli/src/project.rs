@@ -1306,10 +1306,11 @@ type Matte = Option<std::result::Result<eidetic_ml::matte::PersonMatte, String>>
 
 /// Place the effects `sections` ask for on `project`'s planned slots (see
 /// [`crate::recipe::place_effects`]) and return one note per use. A
-/// text-behind-subject candidate is checked with [`reel::check_text_behind`]
-/// at the project's size and look; the matte model is loaded (fetched,
-/// pinned and digest-checked, if missing) only for the first such check,
-/// and a failure to load it skips the use rather than the reel. The placed
+/// text-behind-subject candidate is checked on every visible frame with
+/// [`crate::recipe::check_candidate`] at the project's size and look; the
+/// matte model is loaded (fetched, pinned and digest-checked, if missing)
+/// only for the first such check, and a failure to load it skips the use
+/// rather than the reel. The placed
 /// uses then pass the checks add_effect's would, so a planned project is
 /// one an edit could have made.
 fn place_recipe_effects(
@@ -1339,16 +1340,26 @@ fn place_recipe_effects(
                         .into(),
                 )
             })?;
-            let loaded = matte.get_or_insert_with(|| {
+            let loaded = matte.take().unwrap_or_else(|| {
                 eidetic_ml::matte::PersonMatte::load(models_dir, eidetic_ml::Fetch::Download)
                     .map_err(|e| format!("{e:#}"))
             });
-            let m = loaded.as_mut().map_err(|e| {
-                Refusal::Unavailable(format!("the person-matte model could not be loaded: {e}"))
-            })?;
-            reel::check_text_behind(ffmpeg, slots, i, fit, look, size, p, m)
-                .map(|_| ())
-                .map_err(|e| Refusal::Shot(format!("{e:#}")))
+            let m = match loaded {
+                Ok(m) => m,
+                Err(e) => {
+                    let why = format!("the person-matte model could not be loaded: {e}");
+                    *matte = Some(Err(e));
+                    return Err(Refusal::Unavailable(why));
+                }
+            };
+            // The model comes back with the bands; with any error it is
+            // lost and `matte` stays empty, so the next check loads it again
+            // (from the cache, digest-checked).
+            crate::recipe::check_candidate(slots, i, p, size, |picks| {
+                let (back, bands) = reel::matte_bands(ffmpeg, slots, i, fit, look, size, picks, m)?;
+                *matte = Some(Ok(back));
+                Ok(bands)
+            })
         },
     );
     if placed.is_empty() {
@@ -2818,9 +2829,11 @@ pub async fn apply_ops(
 /// every use must sit on a cover-framed slot, and each one in `sampled`
 /// (original 0-based slot, the op that set or added it; `order` maps those
 /// to the new positions, and a dropped slot took its use with it) must
-/// pass [`reel::check_text_behind`] on its slot's footage, matted with the
-/// person-matte model (fetched once if missing). The cover rule goes first,
-/// so a refusal there touches no model.
+/// pass [`reel::check_text_behind`] on a sample of its slot's frames
+/// ([`reel::Frames::Sample`]), matted with the person-matte model (fetched
+/// once if missing). A sample: the render checks every frame, as a plan's
+/// check does, and can still refuse a frame between the samples. The cover
+/// rule goes first, so a refusal there touches no model.
 async fn check_text_behind(
     proj: &ReelProject,
     config: &Config,
@@ -2846,14 +2859,24 @@ async fn check_text_behind(
             "ffmpeg not found; install it (or set EIDETIC_FFMPEG_PATH) to check a \
              text-behind-subject",
         )?;
-        let mut matte =
+        let mut held = Some(
             eidetic_ml::matte::PersonMatte::load(&models_dir, eidetic_ml::Fetch::Download)
-                .context("load the person-matte model")?;
+                .context("load the person-matte model")?,
+        );
         for (k, i, p) in eidetic_render::effects::text_behind::uses(&fx) {
             let Some(op) = ops.get(&i) else { continue };
-            reel::check_text_behind(ffmpeg, &slots, i, fit, look, size, p, &mut matte).map_err(
-                |e| anyhow::anyhow!("{op}: {}: {e:#}; nothing was changed", fx[k].name(k + 1)),
-            )?;
+            let m = held
+                .take()
+                .expect("the model comes back from every check that passes");
+            reel::check_text_behind(slots[i].duration, reel::Frames::Sample, p, size, |picks| {
+                let (back, bands) =
+                    reel::matte_bands(ffmpeg, &slots, i, fit, look, size, picks, m)?;
+                held = Some(back);
+                Ok(bands)
+            })
+            .map_err(|e| {
+                anyhow::anyhow!("{op}: {}: {e:#}; nothing was changed", fx[k].name(k + 1))
+            })?;
         }
         Ok(())
     })

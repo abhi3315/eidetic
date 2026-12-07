@@ -115,8 +115,8 @@ impl EffectKind {
                  the head, which covers their lower quarter, with an optional small kicker \
                  line above; they leave just before the slot ends. Needs a person, room above \
                  the head and a plain band there (open sky, a plain wall): adding it, changing its \
-                 params, or a swap, retime or rotate of its slot checks a few frames, the render \
-                 every frame."
+                 params, or a swap, retime or rotate of its slot checks a few frames; a recipe's \
+                 plan and the render check every frame."
             }
         }
     }

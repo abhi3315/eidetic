@@ -256,9 +256,11 @@ opening and a shape-split on the drop.
   - **No shot in this section has a place name**: the opening's shots carry
     no GPS. `add_effect` the text-behind-subject by hand with typed
     `text`.
-  - **A checked shot's refusal** (`slot 2 (Rishikesh): …busy…`): the
-    measure and limit are the same as `add_effect`'s. `swap` that slot for a
-    cleaner shot of the person and `add_effect` again, or leave it.
+  - **A checked shot's refusal** (`slot 3 (Sơn Trà): head too close to the
+    top at 1.60 s: …`): the plan checks every frame the render will, so the
+    note names the frame, with the same measure and limit as `add_effect`'s.
+    `swap` that slot for a cleaner shot of the person and `add_effect`
+    again, or leave it.
   - **Not tried** (too short, not cover-framed, a place name over 16
     characters): `retime` the slot, plan without `portrait: false` or
     with `frame: "cover"`, or type a shorter `text` by hand.
@@ -266,11 +268,17 @@ opening and a shape-split on the drop.
     Check the network; the next plan or `add_effect` fetches it again.
   - **ffmpeg was not found**: no shot could be checked. Ask the human to
     install ffmpeg (or set `EIDETIC_FFMPEG_PATH`), then plan again.
-- **A placed text can still fail the render.** The plan checks 5 frames;
-  the render checks every frame. The project is saved before the render,
-  so on a refusal `edit_reel` with `{"op": "remove_effect", "effect": N}`
-  (CLI: `eidetic reel edit <project> --remove-effect N`), or `swap` its
-  slot, and render again.
+- **A placed text was checked on every frame**, framed and sized as the
+  full-size render, so that render of the planned project accepts it. Each
+  checked shot costs about a third of a second per frame on a CPU (a 2 s
+  shot is about 20 s, at most 3 shots per text, per variation), so a plan
+  with a text can take minutes.
+- **An edited text can still fail the render.** An edit's check samples 5
+  frames, a look or transition change is not re-checked, and a preview
+  checks at half size. The project is saved before the render, so on a
+  refusal `edit_reel` with `{"op": "remove_effect", "effect": N}` (CLI:
+  `eidetic reel edit <project> --remove-effect N`), or `swap` its slot,
+  and render again.
 
 ## Editing conventions
 

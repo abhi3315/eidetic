@@ -19,6 +19,7 @@
 
 use crate::reel::{self, Slot, Transition};
 use anyhow::Result;
+use eidetic_render::effects::text_behind::FrameBand;
 use eidetic_render::effects::{Effect, EffectKind, EffectUse, ShapeSplitParams, TextBehindParams};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -814,8 +815,26 @@ pub fn assign(sections: &[Planned], starts: &[f64], hot: &[bool], total: f64) ->
 // ---------------------------------------------------------------------------
 
 /// The most shots one text-behind-subject is checked on while planning:
-/// each check samples and mattes frames.
+/// each check mattes every visible frame (up to 180, at about 3 frames a
+/// second on a CPU).
 pub const MAX_TEXT_TRIES: usize = 3;
+
+/// The plan's check of slot `i` for the text-behind-subject `p` at `size`:
+/// every visible frame the render checks ([`reel::Frames::Every`]), its
+/// bands from `bands`, judged by the same [`reel::check_text_behind`]. So a
+/// placed use is one the full-size render's check accepts on the slot as
+/// planned.
+pub fn check_candidate(
+    slots: &[Slot],
+    i: usize,
+    p: &TextBehindParams,
+    size: (u32, u32),
+    bands: impl FnOnce(&[usize]) -> Result<Vec<FrameBand>>,
+) -> std::result::Result<(), Refusal> {
+    reel::check_text_behind(slots[i].duration, reel::Frames::Every, p, size, bands)
+        .map(|_| ())
+        .map_err(|e| Refusal::Shot(format!("{e:#}")))
+}
 
 /// Why the frame check refused a text-behind-subject.
 #[derive(Debug, Clone, PartialEq)]
@@ -984,7 +1003,8 @@ fn shape_split_run(
 }
 
 /// Put section `k`'s text-behind-subject on the first of its slots, in
-/// order, that passes `check` (the frame check add_effect runs). When the
+/// order, that passes `check` (every visible frame, as the render checks;
+/// see [`check_candidate`]). When the
 /// text shows `{place}`, a slot is a candidate only if `places[i]` names
 /// its place; slots whose filled text the effect refuses, whose length is
 /// out of the effect's limits or that are not cover-framed under `fit` are
@@ -1105,8 +1125,8 @@ pub fn undrawable_joint(slots: &[Slot]) -> Option<String> {
 }
 
 /// Place every effect `sections` ask for over a planned cut list, shape-
-/// splits first, then text-behind-subjects (whose `check` sees the final
-/// joints). With `off` (why effects cannot be placed at all) or a joint the
+/// splits first, then text-behind-subjects (whose `check`, every visible
+/// frame as the render checks, sees the final joints). With `off` (why effects cannot be placed at all) or a joint the
 /// effects engine cannot draw, nothing is placed and nothing is touched.
 /// Returns the uses in slot order and one note per use asked for.
 pub fn place_effects(
@@ -1880,6 +1900,76 @@ mod tests {
             note,
             "opening: text-behind-subject \"Goa\" placed on slot 3 (Goa)"
         );
+    }
+
+    /// A band on the 540x960 grid of a 1080x1920 frame (2 px a row): the
+    /// head top at grid row `head_top`, a flat background.
+    fn band(head_top: u32) -> FrameBand {
+        FrameBand {
+            head_top: Some(head_top),
+            rows: vec![(0.0, 540); 960],
+        }
+    }
+
+    #[test]
+    fn the_planner_refuses_a_shot_failing_between_two_samples() {
+        use eidetic_render::effects::text_behind::check_shot;
+        let size = (1080, 1920);
+        let ask = text_ask(
+            json!({"use": "text-behind-subject", "text": "Son Tra", "kicker": "{region} trip"}),
+        );
+        let p = ask.text_for(None).unwrap();
+        assert!(check_shot(&[(0.0, band(400))], &p, size).is_ok());
+        // Frame 9 (0.30 s), between the samples 5 and 16, has the head at
+        // y 152, above the safe zone's top (y 288).
+        let rising = |n: usize| band(if n == 9 { 76 } else { 400 });
+        let s = slots(&[1.86]);
+        let mut seen = Vec::new();
+        let (u, note) = place_text_behind(
+            &s,
+            &[0],
+            0,
+            "opening",
+            reel::Fit::Cover,
+            &places(&[None]),
+            &ask,
+            |i, p| {
+                check_candidate(&s, i, p, size, |picks| {
+                    seen = picks.to_vec();
+                    Ok(picks.iter().map(|&n| rising(n)).collect())
+                })
+            },
+        );
+        assert_eq!(seen, (0..56).collect::<Vec<_>>(), "every visible frame");
+        assert!(u.is_none(), "{note}");
+        assert!(
+            note.contains("slot 1: head too close to the top at 0.30 s"),
+            "{note}"
+        );
+        // The edit's sample misses that frame.
+        let sampled = reel::check_text_behind(1.86, reel::Frames::Sample, &p, size, |picks| {
+            Ok(picks.iter().map(|&n| rising(n)).collect())
+        });
+        assert!(sampled.is_ok(), "{sampled:?}");
+
+        // A shot that passes every frame is placed.
+        let (u, note) = place_text_behind(
+            &s,
+            &[0],
+            0,
+            "opening",
+            reel::Fit::Cover,
+            &places(&[None]),
+            &ask,
+            |i, p| {
+                check_candidate(&s, i, p, size, |picks| {
+                    Ok(picks.iter().map(|_| band(400)).collect())
+                })
+            },
+        );
+        let u = u.unwrap_or_else(|| panic!("{note}"));
+        assert_eq!((u.first, u.last), (1, 1));
+        assert!(note.contains("placed on slot 1"), "{note}");
     }
 
     #[test]

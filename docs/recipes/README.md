@@ -132,9 +132,12 @@ renders:
   `{place}`, only slots whose shot has a place name are candidates. A slot
   whose filled text the effect refuses (a place name over 16 characters, say),
   that runs outside 1.5-6 s, or that is not cover-framed is skipped without a
-  check. The others get the same frame check `add_effect` runs (a few frames
-  matted at the render size), and the first that passes gets the effect. At
-  most 3 shots are checked.
+  check. The others are checked as the render checks them: every visible
+  frame (30 a second), framed as the render frames it and matted at the
+  render size. The first that passes gets the effect. At most 3 shots are
+  checked. Each check costs about a third of a second per frame on a CPU: a
+  2 s shot is about 20 s, a 6 s shot about a minute, so one text can add up
+  to 3 minutes per variation (much less on CUDA).
 
 Effects are placed only when the effects engine is installed (`eidetic engine
 install`) and the render's engine is `auto` or `hyperframes`. Otherwise nothing
@@ -155,11 +158,15 @@ recipe's `orientation`, that note (`orientation: …`) comes first: it is often
 why a text-behind-subject found no cover-framed shot.
 
 A placed effect is one `add_effect` could have made, and the planned project
-passes the same checks. A placed text-behind-subject passed a 5-frame check,
-but the render checks every frame and can still refuse it. `eidetic reel` saves
-every project before rendering any, so the refused one is on disk: drop the
-effect with `eidetic reel edit <project> --remove-effect N` (MCP: `edit_reel`
-with `remove_effect`), or swap its slot, and render again.
+passes the same checks. A placed text-behind-subject passed the render's own
+check on every frame, so the full-size render of the project as planned accepts
+it; a refusal note names the frame, as the render would (`slot 3 (Sơn Trà):
+head too close to the top at 1.60 s: …`). A half-size preview, or an edit made
+afterwards (an edit's check samples 5 frames, and a look or transition change is
+not re-checked), can still be refused. `eidetic reel` saves every project before
+rendering any, so the refused one is on disk: drop the effect with `eidetic reel
+edit <project> --remove-effect N` (MCP: `edit_reel` with `remove_effect`), or
+swap its slot, and render again.
 
 ## Compatibility
 
