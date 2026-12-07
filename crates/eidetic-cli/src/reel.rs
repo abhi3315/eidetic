@@ -1053,11 +1053,26 @@ impl Fit {
 const SEGMENT_BUDGET: Budget = Budget::new(Duration::from_secs(300), 60.0);
 /// The join of all segments (a full re-encode when there are transitions).
 const JOIN_BUDGET: Budget = Budget::new(Duration::from_secs(300), 30.0);
-/// Laying the track under the joined video (video stream copied).
+/// Laying the track under the joined video (video stream copied), and the
+/// loudness measurement before it.
 const MUX_BUDGET: Budget = Budget::new(Duration::from_secs(120), 5.0);
 /// The effects engine's whole render: a headless browser draws every frame
 /// and ffmpeg encodes them.
 const ENGINE_BUDGET: Budget = Budget::new(Duration::from_secs(600), 60.0);
+
+/// Integrated loudness every reel's music is normalised to (LUFS): where
+/// phone and streaming players normalise, so a reel plays as loud as what
+/// sits next to it.
+const LOUDNESS_I: f64 = -14.0;
+/// True-peak ceiling (dBTP): room for AAC's overshoot under -1 dBTP.
+const LOUDNESS_TP: f64 = -1.5;
+/// Loudness range (LU) above which loudnorm will not apply one linear gain
+/// and rides the gain instead. It changes no gain in linear mode; 20 keeps
+/// linear for nearly all music and is the most every ffmpeg accepts.
+const LOUDNESS_LRA: f64 = 20.0;
+/// A span quieter than this (LUFS) is silence, room tone or hiss: bringing
+/// it to [`LOUDNESS_I`] would only amplify noise, so it is left as is.
+const QUIET_LUFS: f64 = -50.0;
 /// What a render stamps into its output, and what must still hold before
 /// the output is replaced.
 #[derive(Default)]
@@ -1085,7 +1100,11 @@ pub fn effect_spans<'a>(
 
 /// Render the cut list to `output` at `width`x`height`, 30fps, H.264. With
 /// `audio`, the track is laid under the cut, trimmed to the reel length
-/// with a one-second fade-out.
+/// with a one-second fade-out and resampled to 48 kHz. Before any segment
+/// is encoded, the span the reel carries is measured (fades included); a
+/// span louder than -50 LUFS is then brought to -14 LUFS integrated with a
+/// -1.5 dBTP true-peak ceiling by ffmpeg's EBU R128 `loudnorm`, and a
+/// quieter one is left as is.
 ///
 /// `output` is only replaced once every ffmpeg step and `publish.check`
 /// have succeeded: the final encode lands in a staging directory beside it
@@ -1106,7 +1125,9 @@ pub fn effect_spans<'a>(
 /// music's tail fade is drawn in the composition.
 ///
 /// Returns notes on what the effects could not do as asked (a face a
-/// shape-split could not keep inside its shape); none from ffmpeg.
+/// shape-split could not keep inside its shape) and, with `audio`, one
+/// giving the music's measured level and whether, and in which loudnorm
+/// mode, it was normalised.
 ///
 /// A text-behind-subject's slot must be cover-framed ([`require_cover`]);
 /// its segment is matted frame by frame with the person-matte model from
@@ -1153,6 +1174,22 @@ pub fn render(
     } else {
         vec![0.0; slots.len()]
     };
+    let total = total_secs(slots);
+    // The music's fades and its level over the reel's span, measured before
+    // any encode so a track ffmpeg cannot read fails the render at once.
+    let music = audio
+        .map(|Music { track, start }| -> Result<_> {
+            let fade_start = (total - 1.0).max(0.0);
+            // Music cut in mid-track gets a 50 ms fade-in so it does not click.
+            let fades = if start > 0.0 {
+                format!("afade=t=in:st=0:d=0.05,afade=t=out:st={fade_start:.3}:d=1")
+            } else {
+                format!("afade=t=out:st={fade_start:.3}:d=1")
+            };
+            let measured = measure_loudness(ffmpeg, track, start, total, &fades)?;
+            Ok((track, start, fades, measured))
+        })
+        .transpose()?;
 
     // Off /tmp, often a small tmpfs: a long reel's segments add up.
     // Absolute because concat.txt lists the segment paths, and ffmpeg
@@ -1222,7 +1259,6 @@ pub fn render(
         }
     }
 
-    let total = total_secs(slots);
     // The ffmpeg joins can write the tag themselves; the effects engine
     // cannot, so its output always passes through one more ffmpeg run.
     let silent = if audio.is_none() && !effects {
@@ -1288,33 +1324,64 @@ pub fn render(
         xfade_chain(ffmpeg, &seg_paths, slots, &tag, &silent, join_deadline)?;
     }
 
-    if let Some(Music { track, start }) = audio {
-        let fade_start = (total - 1.0).max(0.0);
-        // Music cut in mid-track gets a 50 ms fade-in so it does not click.
-        let fades = if start > 0.0 {
-            format!("afade=t=in:st=0:d=0.05,afade=t=out:st={fade_start:.3}:d=1")
+    if let Some((track, start, fades, measured)) = music {
+        let normalise = measured.i > QUIET_LUFS;
+        // loudnorm's output rate is its own (192 kHz when it rides the
+        // gain), so every reel's audio is resampled to 48 kHz. The fades
+        // come after it so a riding gain cannot lift the fade-out; a linear
+        // gain gives the same either side.
+        let af = if normalise {
+            format!("{},aresample=48000,{fades}", loudnorm(Some(&measured)))
         } else {
-            format!("afade=t=out:st={fade_start:.3}:d=1")
+            format!("aresample=48000,{fades}")
         };
         let done = subprocess::run(
             Command::new(ffmpeg)
-                .args(["-y", "-v", "error"])
+                // At info level so loudnorm reports the mode it ran in.
+                .args(["-y", "-hide_banner", "-nostats", "-loglevel", "level+info"])
                 .arg("-i")
                 .arg(&silent)
                 .args(["-ss", &format!("{start:.3}")])
                 .arg("-i")
                 .arg(track)
-                .args(["-map", "0:v", "-map", "1:a", "-c:v", "copy"])
+                // The one stream the measurement read.
+                .args(["-map", "0:v", "-map", "1:a:0", "-c:v", "copy"])
                 .args(["-c:a", "aac", "-b:a", "192k"])
-                .args(["-af", &fades, "-t", &format!("{total:.3}")])
+                .args(["-af", &af, "-t", &format!("{total:.3}")])
                 .args(&tag)
                 .arg(&staged),
             // A bad track is the usual reason this pass fails.
             track,
             MUX_BUDGET.deadline(Some(total)),
         )
+        .map_err(keep_error_lines)
         .context("ffmpeg audio mux failed")?;
-        note_stderr("audio mux", &done.stderr);
+        note_stderr("audio mux", errors_only(&done.stderr).as_bytes());
+        let name = track.file_name().unwrap_or(track.as_os_str()).display();
+        if normalise {
+            let ran = parse_loudnorm(&done.stderr).with_context(|| {
+                format!(
+                    "ffmpeg did not report how it normalised the music {}: {}",
+                    track.display(),
+                    subprocess::stderr_tail(&done.stderr)
+                )
+            })?;
+            notes.push(format!(
+                "music {name}: {:.1} LUFS integrated, {:.1} dBTP true peak over the reel's span; \
+                 normalised ({}) to {LOUDNESS_I} LUFS, true peak at most {LOUDNESS_TP} dBTP",
+                measured.i, measured.tp, ran.mode
+            ));
+        } else if measured.i.is_finite() {
+            notes.push(format!(
+                "music {name}: {:.1} LUFS over the reel's span, quieter than {QUIET_LUFS} LUFS; \
+                 left as is",
+                measured.i
+            ));
+        } else {
+            notes.push(format!(
+                "music {name}: silent over the reel's span; left as is"
+            ));
+        }
     } else if effects {
         let done = subprocess::run(
             Command::new(ffmpeg)
@@ -1661,6 +1728,149 @@ fn note_stderr(pass: &str, stderr: &[u8]) {
     if !stderr.trim_ascii().is_empty() {
         eprintln!("ffmpeg {pass}: {}", subprocess::stderr_tail(stderr));
     }
+}
+
+/// The lines a `-loglevel level+…` run logged at error level or worse:
+/// what the same run at `-v error` would have printed.
+fn errors_only(stderr: &[u8]) -> String {
+    let mut kept = String::new();
+    for line in String::from_utf8_lossy(stderr).lines() {
+        // `[aac @ 0x…] [error] …`: context tags, then the level's.
+        let mut rest = line;
+        let level = loop {
+            let Some((tag, after)) = rest.strip_prefix('[').and_then(|r| r.split_once(']')) else {
+                break None;
+            };
+            if !tag.contains(" @ ") {
+                break Some(tag);
+            }
+            rest = after.trim_start();
+        };
+        if matches!(level, Some("error" | "fatal" | "panic")) {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    kept
+}
+
+/// A failed `-loglevel level+…` run's error with its stderr tail cut to
+/// the [`errors_only`] lines, so info output logged after the error (the
+/// filters' reports, the output summary) does not bury it. A tail without
+/// error lines is kept whole.
+fn keep_error_lines(mut e: eidetic_ingest::Error) -> eidetic_ingest::Error {
+    if let eidetic_ingest::Error::SubprocessFailed { stderr_tail, .. }
+    | eidetic_ingest::Error::SubprocessTimeout { stderr_tail, .. } = &mut e
+    {
+        let errors = errors_only(stderr_tail.as_bytes());
+        if !errors.is_empty() {
+            *stderr_tail = errors.trim_end().to_string();
+        }
+    }
+    e
+}
+
+/// What loudnorm reports when it finishes (`print_format=json`): its
+/// input's integrated loudness (LUFS), true peak (dBTP), loudness range
+/// (LU) and gating threshold (LUFS), and the mode it ran in.
+#[derive(Debug, PartialEq)]
+struct Loudnorm {
+    i: f64,
+    tp: f64,
+    lra: f64,
+    thresh: f64,
+    mode: String,
+}
+
+/// loudnorm at the reel's targets, reporting as JSON; with `measured`, the
+/// second pass applying the first pass's values.
+fn loudnorm(measured: Option<&Loudnorm>) -> String {
+    let mut filter =
+        format!("loudnorm=I={LOUDNESS_I}:TP={LOUDNESS_TP}:LRA={LOUDNESS_LRA}:print_format=json");
+    // loudnorm printed these with two decimals, so this gives its text back.
+    if let Some(m) = measured {
+        filter.push_str(&format!(
+            ":measured_I={:.2}:measured_TP={:.2}:measured_LRA={:.2}:measured_thresh={:.2}\
+             :linear=true",
+            m.i, m.tp, m.lra, m.thresh
+        ));
+    }
+    filter
+}
+
+/// The report loudnorm logged last in `stderr`. It comes after the
+/// input's dump, whose tags may hold braces, so the last `{…}` is it.
+/// Values are strings (`"-9.53"`, `"-inf"` for silence); NaN is refused.
+fn parse_loudnorm(stderr: &[u8]) -> Option<Loudnorm> {
+    #[derive(Deserialize)]
+    struct Report {
+        input_i: String,
+        input_tp: String,
+        input_lra: String,
+        input_thresh: String,
+        normalization_type: String,
+    }
+    let text = String::from_utf8_lossy(stderr);
+    let open = text.rfind('{')?;
+    let close = open + text[open..].find('}')?;
+    let report: Report = serde_json::from_str(&text[open..=close]).ok()?;
+    let num = |s: &str| s.trim().parse::<f64>().ok().filter(|v| !v.is_nan());
+    Some(Loudnorm {
+        i: num(&report.input_i)?,
+        tp: num(&report.input_tp)?,
+        lra: num(&report.input_lra)?,
+        thresh: num(&report.input_thresh)?,
+        mode: report.normalization_type,
+    })
+}
+
+/// Measure the `total` seconds of `track` from `start` through `fades`,
+/// read exactly as the audio mux reads them: the loudness the reel would
+/// carry without normalisation. A failed run, or a report that cannot be
+/// read, is an error naming the track.
+fn measure_loudness(
+    ffmpeg: &Path,
+    track: &Path,
+    start: f64,
+    total: f64,
+    fades: &str,
+) -> Result<Loudnorm> {
+    let done = subprocess::run(
+        Command::new(ffmpeg)
+            .args(["-hide_banner", "-nostats", "-v", "info"])
+            .args(["-ss", &format!("{start:.3}")])
+            .arg("-i")
+            .arg(track)
+            .args(["-map", "0:a:0"])
+            .args(["-af", &format!("{fades},{}", loudnorm(None))])
+            .args(["-t", &format!("{total:.3}"), "-f", "null", "-"]),
+        track,
+        MUX_BUDGET.deadline(Some(total)),
+    )
+    .with_context(|| {
+        format!(
+            "ffmpeg could not measure the loudness of the music {}",
+            track.display()
+        )
+    })?;
+    let unreadable = || {
+        anyhow::anyhow!(
+            "ffmpeg's loudness measurement of {} could not be read: {}",
+            track.display(),
+            subprocess::stderr_tail(&done.stderr)
+        )
+    };
+    let measured = parse_loudnorm(&done.stderr).ok_or_else(unreadable)?;
+    // Silence reads -inf throughout; a span loud enough to normalise must
+    // have every value the second pass is given.
+    if measured.i > QUIET_LUFS
+        && ![measured.tp, measured.lra, measured.thresh]
+            .iter()
+            .all(|v| v.is_finite())
+    {
+        return Err(unreadable());
+    }
+    Ok(measured)
 }
 
 /// How many seconds past its out-point `slot` can actually extend, capped
@@ -4552,6 +4762,49 @@ mod tests {
         assert_eq!(std::fs::read(&output).unwrap(), b"previous reel");
         assert_eq!(names(out_dir.path()), vec!["reel.mp4"]);
 
+        // The same failure on a track loud enough to normalise: the error
+        // carries ffmpeg's error lines, not the info it logged after them.
+        let tone = media.path().join("sixteen-tone.wav");
+        subprocess::run(
+            Command::new(eidetic_ingest::video::ffmpeg().unwrap())
+                .args(["-y", "-v", "error", "-f", "lavfi"])
+                .args([
+                    "-i",
+                    "aevalsrc=0.1*sin(2*PI*440*t):c=hexadecagonal:s=48000:d=4",
+                ])
+                .arg(&tone),
+            &tone,
+            Duration::from_secs(60),
+        )
+        .expect("ffmpeg makes a synthetic 16-channel tone");
+        let err = render(
+            &slots,
+            &[],
+            &output,
+            64,
+            36,
+            Fit::Blur,
+            Look::Natural,
+            Some(Music {
+                track: &tone,
+                start: 0.0,
+            }),
+            &untagged,
+            cache.path(),
+            cache.path(),
+            Engine::Ffmpeg,
+        )
+        .unwrap_err();
+        let chain = format!("{err:#}");
+        assert!(chain.contains("audio mux"), "{chain}");
+        assert!(chain.contains("[error]"), "{chain}");
+        assert!(
+            !chain.contains("[info]") && !chain.contains("input_i"),
+            "{chain}"
+        );
+        assert_eq!(std::fs::read(&output).unwrap(), b"previous reel");
+        assert_eq!(names(out_dir.path()), vec!["reel.mp4"]);
+
         // A refusing publish check, after every ffmpeg step succeeded: the
         // finished render is dropped with its staging dir.
         let refuse = || -> Result<()> { bail!("not yours") };
@@ -4665,6 +4918,96 @@ mod tests {
             .unwrap();
             assert_eq!(comment(&out), "eidetic-project:test", "audio {audio:?}");
         }
+    }
+
+    // -- loudness -------------------------------------------------------------
+
+    /// What a loudnorm run logs at info level, `report` last; a tag in the
+    /// input's dump holds braces.
+    fn loudnorm_log(report: &str) -> Vec<u8> {
+        format!(
+            "Input #0, wav, from 'track.wav':\n  Metadata:\n    title           : {{live}} \
+             {{2019}}\n  Duration: 00:00:12.00, bitrate: 1411 kb/s\n  Stream #0:0: Audio: \
+             pcm_s16le, 44100 Hz, stereo, s16, 1411 kb/s\nStream mapping:\n  Stream #0:0 -> \
+             #0:0 (pcm_s16le (native) -> pcm_s16le (native))\n[Parsed_loudnorm_1 @ \
+             0x5581c0] \n{report}\n[out#0/null @ 0x5581c4] video:0KiB audio:8100KiB\n"
+        )
+        .into_bytes()
+    }
+
+    fn report(i: &str, tp: &str, lra: &str, thresh: &str, mode: &str) -> String {
+        format!(
+            "{{\n\t\"input_i\" : \"{i}\",\n\t\"input_tp\" : \"{tp}\",\n\t\"input_lra\" : \
+             \"{lra}\",\n\t\"input_thresh\" : \"{thresh}\",\n\t\"output_i\" : \"-14.02\",\n\t\
+             \"output_tp\" : \"-4.57\",\n\t\"output_lra\" : \"1.10\",\n\t\"output_thresh\" : \
+             \"-24.15\",\n\t\"normalization_type\" : \"{mode}\",\n\t\"target_offset\" : \
+             \"0.02\"\n}}"
+        )
+    }
+
+    #[test]
+    fn parse_loudnorm_reads_the_report_after_the_input_dump() {
+        let log = loudnorm_log(&report("-9.53", "0.61", "1.20", "-19.67", "linear"));
+        let m = parse_loudnorm(&log).expect("a report");
+        assert_eq!(
+            m,
+            Loudnorm {
+                i: -9.53,
+                tp: 0.61,
+                lra: 1.2,
+                thresh: -19.67,
+                mode: "linear".into(),
+            }
+        );
+        // The second pass is handed back the text loudnorm printed.
+        assert_eq!(
+            loudnorm(Some(&m)),
+            "loudnorm=I=-14:TP=-1.5:LRA=20:print_format=json:measured_I=-9.53:\
+             measured_TP=0.61:measured_LRA=1.20:measured_thresh=-19.67:linear=true"
+        );
+        assert_eq!(
+            loudnorm(None),
+            "loudnorm=I=-14:TP=-1.5:LRA=20:print_format=json"
+        );
+    }
+
+    #[test]
+    fn parse_loudnorm_reads_silence_and_refuses_garbage() {
+        let silent = parse_loudnorm(&loudnorm_log(&report(
+            "-inf", "-inf", "0.00", "-inf", "dynamic",
+        )))
+        .expect("silence is a report");
+        assert_eq!(silent.i, f64::NEG_INFINITY);
+        assert!(silent.i <= QUIET_LUFS);
+        for bad in [
+            report("nan", "-1.00", "1.00", "-20.00", "linear"),
+            report("loud", "-1.00", "1.00", "-20.00", "linear"),
+            "{\"input_i\" : \"-9.00\"}".to_string(),
+            "{ not json }".to_string(),
+            String::new(),
+        ] {
+            assert_eq!(parse_loudnorm(&loudnorm_log(&bad)), None, "{bad}");
+        }
+        assert_eq!(parse_loudnorm(b"no braces at all"), None);
+    }
+
+    #[test]
+    fn errors_only_keeps_what_minus_v_error_would_print() {
+        let log = b"[info] Input #0, wav, from 'a [error] b.wav':\n\
+            [info]   Duration: 00:00:12.00\n\
+            [aac @ 0x55] [warning] too many bits\n\
+            [aac @ 0x55] [error] Unsupported channel layout\n\
+            [out#0/mp4 @ 0x56] [info] video:1KiB\n\
+            [error] Conversion failed!\n\
+            \t\"input_i\" : \"-9.53\",\n\
+            [in#1/wav @ 0x57] [fatal] gave up\n";
+        assert_eq!(
+            errors_only(log),
+            "[aac @ 0x55] [error] Unsupported channel layout\n\
+             [error] Conversion failed!\n\
+             [in#1/wav @ 0x57] [fatal] gave up\n"
+        );
+        assert_eq!(errors_only(b"[info] all good\n"), "");
     }
 
     // -- segment preparation ------------------------------------------------

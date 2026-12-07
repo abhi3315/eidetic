@@ -289,6 +289,12 @@ open sky, water or a plain wall, the moment the reel says where it is.
   choosing voiceover shots, never burn it in as subtitles.
 - Renders are deterministic from the project file: same file, same reel.
   The project JSON is the ground truth; read it if in doubt.
+- Every render with music is normalised to -14 LUFS integrated with the
+  true peak at most -1.5 dBTP (under -1 dBTP after AAC), whatever level
+  the track was mastered at, so a reel plays as loud as what sits next to
+  it on a phone and loud masters don't clip. There is no gain control: don't promise
+  "louder" or "quieter", and don't weigh a track's mastered level when
+  choosing it. A near-silent span (below -50 LUFS) is left as it is.
 
 ## Cost discipline
 

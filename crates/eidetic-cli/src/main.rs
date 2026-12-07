@@ -2646,7 +2646,9 @@ async fn render_stoppable(
     );
     let engine = engine.resolve(&proj.effects)?;
     if engine != reel::Engine::Hyperframes {
-        project::render_project(proj, &target, cache_dir, models_dir, engine).await?;
+        for note in project::render_project(proj, &target, cache_dir, models_dir, engine).await? {
+            eprintln!("note: {note}");
+        }
         return Ok(false);
     }
     let earlier = target.before_publish.take();
