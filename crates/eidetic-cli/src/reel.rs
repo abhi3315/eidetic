@@ -26,6 +26,7 @@ use eidetic_render::effects::{EffectUse, TextBehindParams};
 use eidetic_render::{compose, engine};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -2090,7 +2091,9 @@ fn read_frame(r: &mut impl std::io::Read, buf: &mut [u8]) -> std::io::Result<boo
 /// Check, before anything is rendered, that a slot of `secs` can take the
 /// text-behind-subject `p` at `size`: `bands` measures the slot's `frames`
 /// picks (given ascending; it returns their bands in that order, fewer when
-/// the footage ends early), and [`text_behind::check_shot`] judges them, so
+/// the footage ends early or when it stops at a frame
+/// [`text_behind::frame_head_top`] refuses), and
+/// [`text_behind::check_shot`] judges them, so
 /// a refusal names the frame's time as the render's does. The one check the
 /// plan ([`Frames::Every`]) and an edit ([`Frames::Sample`]) run; returns
 /// the placement.
@@ -2113,7 +2116,10 @@ pub(crate) fn check_text_behind(
 }
 
 /// The bands of slot `i`'s frames `picks` (see [`slot_frames`]), each
-/// matted with `matte` and measured; hands the model back with them.
+/// matted with `matte` and measured, up to the first frame that cannot take
+/// `p` on its own ([`text_behind::frame_head_top`]): the frame
+/// [`text_behind::check_shot`] refuses whatever follows, so the rest are
+/// not matted. Hands the model back with them.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn matte_bands(
     ffmpeg: &Path,
@@ -2122,9 +2128,11 @@ pub(crate) fn matte_bands(
     fit: Fit,
     look: Look,
     size: (u32, u32),
+    p: &TextBehindParams,
     picks: &[usize],
     matte: PersonMatte,
 ) -> Result<(PersonMatte, Vec<FrameBand>)> {
+    let p = p.clone();
     slot_frames(
         ffmpeg,
         slots,
@@ -2134,22 +2142,27 @@ pub(crate) fn matte_bands(
         size,
         picks,
         matte,
-        |m, frame| {
-            frame_band(m, frame)
-                .map(|(band, _)| band)
-                .map_err(|e| e.to_string())
+        move |m, n, frame| {
+            let (band, _) = frame_band(m, frame).map_err(|e| e.to_string())?;
+            Ok(
+                match text_behind::frame_head_top(n as f64 / 30.0, &band, &p, size) {
+                    Ok(_) => ControlFlow::Continue(band),
+                    Err(_) => ControlFlow::Break(band),
+                },
+            )
         },
     )
 }
 
 /// Slot `i`'s frames `picks` (ascending indices at 30 fps), framed exactly
 /// as its effects-engine segment would be (no encode) at `size`, each passed
-/// to `f` with the model as it is decoded: one streamed ffmpeg run that
-/// stops after the last pick, so only one frame is held at a time. Returns
-/// the model and `f`'s results in pick order (fewer when the footage ends
-/// early). The model is lost with any error.
+/// to `f` with `state` and its index as it is decoded: one streamed ffmpeg
+/// run that stops after the last pick, so only one frame is held at a time.
+/// Returns the state and `f`'s results in pick order, up to and including
+/// the one `f` breaks on (fewer when the footage ends early). The state is
+/// lost with any error.
 #[allow(clippy::too_many_arguments)]
-fn slot_frames<T: Send + 'static>(
+fn slot_frames<S: Send + 'static, T: Send + 'static>(
     ffmpeg: &Path,
     slots: &[Slot],
     i: usize,
@@ -2157,11 +2170,11 @@ fn slot_frames<T: Send + 'static>(
     look: Look,
     size: (u32, u32),
     picks: &[usize],
-    matte: PersonMatte,
-    mut f: impl FnMut(&mut PersonMatte, &image::RgbImage) -> std::result::Result<T, String>
+    state: S,
+    mut f: impl FnMut(&mut S, usize, &image::RgbImage) -> std::result::Result<ControlFlow<T, T>, String>
     + Send
     + 'static,
-) -> Result<(PersonMatte, Vec<T>)> {
+) -> Result<(S, Vec<T>)> {
     let slot = &slots[i];
     let probe = probe_video(slot);
     // As render prepares an overlay slot's segment: no hold, no tail fade.
@@ -2191,25 +2204,33 @@ fn slot_frames<T: Send + 'static>(
         &slot.source,
         MATTE_BUDGET.deadline(Some(slot.duration + extra)),
         move |mut out| {
-            let mut matte = matte;
+            let mut state = state;
             let mut buf = vec![0u8; (w * h * 3) as usize];
             let mut done = Vec::with_capacity(picks.len());
-            // A failure in `f` stops the work, not the read: the decoder is
-            // drained so it ends cleanly and the error is ours.
+            // A break or a failure in `f` stops the work, not the read: the
+            // decoder is drained so it ends cleanly and any error is ours.
             let mut failed: Option<(usize, String)> = None;
+            let mut stopped = false;
             let mut n = 0;
             while read_frame(&mut out, &mut buf)? {
-                if failed.is_none() && picks.binary_search(&n).is_ok() {
+                if !stopped && picks.binary_search(&n).is_ok() {
                     let frame = image::RgbImage::from_raw(w, h, buf.clone())
                         .expect("a frame buffer holds w*h*3 bytes");
-                    match f(&mut matte, &frame) {
-                        Ok(t) => done.push(t),
-                        Err(e) => failed = Some((n, e)),
+                    match f(&mut state, n, &frame) {
+                        Ok(ControlFlow::Continue(t)) => done.push(t),
+                        Ok(ControlFlow::Break(t)) => {
+                            done.push(t);
+                            stopped = true;
+                        }
+                        Err(e) => {
+                            failed = Some((n, e));
+                            stopped = true;
+                        }
                     }
                 }
                 n += 1;
             }
-            Ok((matte, done, failed))
+            Ok((state, done, failed))
         },
     )
     .with_context(|| {
@@ -2219,11 +2240,11 @@ fn slot_frames<T: Send + 'static>(
             slot.describe()
         )
     })?;
-    let (matte, done, failed) = decoded.stdout;
+    let (state, done, failed) = decoded.stdout;
     if let Some((n, e)) = failed {
         bail!("matting slot {} at {:.2} s: {e}", i + 1, n as f64 / 30.0);
     }
-    Ok((matte, done))
+    Ok((state, done))
 }
 
 /// The cutout of the person over the prepared segment `seg` (`secs`: the
@@ -6151,6 +6172,128 @@ mod tests {
         }
     }
 
+    /// A check's frames are the render's: `slot_frames` hands `f` only the
+    /// picked indices, in order, each the frame of that index in the
+    /// segment the render prepares for an overlay slot (up to ProRes's
+    /// loss), and stops handing frames on a break.
+    #[test]
+    fn slot_frames_are_the_frames_of_the_rendered_segment() {
+        let (Some(ffmpeg), Some(_)) = (
+            eidetic_ingest::video::ffmpeg(),
+            eidetic_ingest::video::ffprobe(),
+        ) else {
+            eprintln!("skipping: ffmpeg/ffprobe not installed");
+            return;
+        };
+        let media = tempfile::tempdir().unwrap();
+        // Flat frames whose brightness steps by 4 a frame, so each frame
+        // is told from its neighbours.
+        let clip = media.path().join("ramp.mp4");
+        subprocess::run(
+            Command::new(ffmpeg)
+                .args(["-y", "-v", "error", "-f", "lavfi", "-i"])
+                .arg("color=c=black:s=320x240:r=30:d=2,geq=lum=N*4:cb=128:cr=128")
+                .args(["-pix_fmt", "yuv420p"])
+                .arg(&clip),
+            &clip,
+            Duration::from_secs(60),
+        )
+        .expect("ffmpeg makes a ramp clip");
+        let slots = vec![Slot {
+            source: clip,
+            duration: 1.0,
+            ..video_at(AssetId::new(), 0.5)
+        }];
+        let size = (90, 160);
+        let picks = [0, 7, 8, 29];
+        let (seen, got) = slot_frames(
+            ffmpeg,
+            &slots,
+            0,
+            Fit::Cover,
+            Look::Natural,
+            size,
+            &picks,
+            Vec::new(),
+            |seen: &mut Vec<usize>, n, frame: &image::RgbImage| {
+                seen.push(n);
+                Ok(ControlFlow::Continue(frame.clone().into_raw()))
+            },
+        )
+        .unwrap();
+        assert_eq!(seen, picks);
+
+        let (seg, _) = prepare_segment(
+            ffmpeg,
+            &slots,
+            0,
+            probe_video(&slots[0]).as_ref(),
+            size,
+            Fit::Cover,
+            Look::Natural,
+            0.0,
+            false,
+            SegmentCodec::ProRes,
+            media.path(),
+        )
+        .unwrap();
+        let out = Command::new(ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&seg)
+            .args([
+                "-vf",
+                "scale=in_color_matrix=bt709:in_range=tv,format=rgb24",
+            ])
+            .args(["-an", "-f", "rawvideo", "-"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let bytes = (size.0 * size.1 * 3) as usize;
+        let rendered: Vec<&[u8]> = out.stdout.chunks_exact(bytes).collect();
+        assert!(rendered.len() >= 30, "{} frames", rendered.len());
+        let diff = |a: &[u8], b: &[u8]| {
+            a.iter()
+                .zip(b)
+                .map(|(&x, &y)| f64::from(x.abs_diff(y)))
+                .sum::<f64>()
+                / a.len() as f64
+        };
+        for (&n, frame) in picks.iter().zip(&got) {
+            let frame = frame.as_slice();
+            let nearest = (0..rendered.len())
+                .min_by(|&a, &b| diff(frame, rendered[a]).total_cmp(&diff(frame, rendered[b])))
+                .unwrap();
+            assert_eq!(nearest, n, "frame {n} is the segment's frame {nearest}");
+            assert!(diff(frame, rendered[n]) < 2.0, "frame {n}");
+        }
+
+        // A break keeps that frame's result and hands no later frame.
+        let (seen, got) = slot_frames(
+            ffmpeg,
+            &slots,
+            0,
+            Fit::Cover,
+            Look::Natural,
+            size,
+            &picks,
+            Vec::new(),
+            |seen: &mut Vec<usize>, n, _: &image::RgbImage| {
+                seen.push(n);
+                Ok(if n == 7 {
+                    ControlFlow::Break(n)
+                } else {
+                    ControlFlow::Continue(n)
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!((seen, got), (vec![0, 7], vec![0, 7]));
+    }
+
     // -- text-behind-subject on real footage (needs the person-matte model) --
 
     /// Say why a model test is skipped and skip, or fail under
@@ -6223,7 +6366,8 @@ mod tests {
         size: (u32, u32),
         matte: PersonMatte,
     ) -> Result<text_behind::Placement> {
-        check_text_behind(slots[0].duration, frames, &sky_text(), size, |picks| {
+        let p = sky_text();
+        check_text_behind(slots[0].duration, frames, &p, size, |picks| {
             matte_bands(
                 ffmpeg,
                 slots,
@@ -6231,6 +6375,7 @@ mod tests {
                 Fit::Cover,
                 Look::Natural,
                 size,
+                &p,
                 picks,
                 matte,
             )
@@ -6330,9 +6475,9 @@ mod tests {
             size,
             &picks,
             matte,
-            |m, frame| {
+            |m, _, frame| {
                 frame_band(m, frame)
-                    .map(|(band, mask)| (band, mask, frame.clone()))
+                    .map(|(band, mask)| ControlFlow::Continue((band, mask, frame.clone())))
                     .map_err(|e| e.to_string())
             },
         )

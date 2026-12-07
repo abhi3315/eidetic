@@ -1356,7 +1356,8 @@ fn place_recipe_effects(
             // lost and `matte` stays empty, so the next check loads it again
             // (from the cache, digest-checked).
             crate::recipe::check_candidate(slots, i, p, size, |picks| {
-                let (back, bands) = reel::matte_bands(ffmpeg, slots, i, fit, look, size, picks, m)?;
+                let (back, bands) =
+                    reel::matte_bands(ffmpeg, slots, i, fit, look, size, p, picks, m)?;
                 *matte = Some(Ok(back));
                 Ok(bands)
             })
@@ -2870,7 +2871,7 @@ async fn check_text_behind(
                 .expect("the model comes back from every check that passes");
             reel::check_text_behind(slots[i].duration, reel::Frames::Sample, p, size, |picks| {
                 let (back, bands) =
-                    reel::matte_bands(ffmpeg, &slots, i, fit, look, size, picks, m)?;
+                    reel::matte_bands(ffmpeg, &slots, i, fit, look, size, p, picks, m)?;
                 held = Some(back);
                 Ok(bands)
             })

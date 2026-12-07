@@ -262,7 +262,7 @@ model from [U-2-Net](https://github.com/xuebinqin/U-2-Net) by Xuebin Qin et al.
 (Apache-2.0), in the ONNX export and with the pre- and post-processing of
 [rembg](https://github.com/danielgatis/rembg) by Daniel Gatis (MIT). The model
 (~176 MB) is fetched from rembg's `v0.0.0` release the first time the effect is
-added or rendered, checked against a pinned size and SHA-256, and is not
+planned, added or rendered, checked against a pinned size and SHA-256, and is not
 redistributed here.
 
 ## License
