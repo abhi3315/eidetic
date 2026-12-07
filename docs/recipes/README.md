@@ -53,6 +53,7 @@ that is the whole customisation story.
 | `params` | Named values the templates use as `{name}`. Each has a `description` and an optional `default`; one without a default must be given (`--param name=value`, or `params` over MCP). Every declared parameter must be used. `{{` and `}}` are literal braces. |
 | `transition` | Joint between shots inside a section unless the section sets its own: `cut` (default), `crossfade`, `dip`, `slide`, `whip`, optionally `:secs`. Joints between sections are always a short crossfade. |
 | `look` | One colour grade over the whole reel: `natural` (default), `vivid`, `warm`, `cool`, `film`, `mono`. A `--look` (or MCP `look`) given when planning wins. |
+| `orientation` | Which way up the reel is: `portrait` (1080x1920) or `landscape` (1920x1080). Optional, in any format version; absent, the reel is 1920x1080 unless the planner is given a size. A size given when planning wins (`--portrait` or `--size`, MCP `portrait`), then the recipe's `orientation`, then 1920x1080. When the size given is not the recipe's orientation (a square one counts), the plan gets one `orientation: …` note saying so. Framing follows the size actually used, so `--frame auto` (the default) on a portrait recipe follows faces with a cover crop, as `--portrait` does. The postcard starter is portrait. |
 | `order` | `score` (default): shots stay where the planner put them. `time`: the reel runs in the order the shots were taken, a story from first to last. The opening shot, each drop's hero and the last shot keep their places. Every span keeps its own length, so the beat sync holds; shots trade only between spans whose lengths are within a frame of each other, so each clip's footage stays close to what it was chosen for. Shots of one section can land in another's spans, so pick it for stories, not for a reel whose sections must keep their own kind of shot (day-to-night, whose sections already encode the time of day, leaves it off). Photo times are camera-local, video times UTC ([#99](https://github.com/abhi3315/eidetic/issues/99)), so away from UTC photos and videos interleave a few hours off. The trip-montage and family-moments starters use it. |
 | `sections` | One to four, one per role. |
 | `sections[].role` | `opening` (about the first 15% of the reel), `closing` (about the last 15%), `drop` (the music's high-energy sections in between; none without music), `calm` (the rest). A role the recipe leaves out is filled by its calm section, or else its first section. |
@@ -149,7 +150,9 @@ note says where the effect went (`drop: shape-split placed on slots 9-13
 (4.6 s)`) or why it did not: no engine, a joint the effects engine cannot draw,
 no slot in the section, too few short slots in a row, every run repeats a shot,
 no shot with a place name, each checked shot's refusal, no matte model, or no
-ffmpeg to check a shot with.
+ffmpeg to check a shot with. When a size given when planning overrode the
+recipe's `orientation`, that note (`orientation: …`) comes first: it is often
+why a text-behind-subject found no cover-framed shot.
 
 A placed effect is one `add_effect` could have made, and the planned project
 passes the same checks. A placed text-behind-subject passed a 5-frame check,
@@ -166,6 +169,18 @@ recipe with "format version 2 is not supported" rather than misreading it.
 Within a version, new **optional** fields may appear (an older build refuses a
 recipe that uses one, naming the field) and documented defaults do not change
 meaning. Anything else (a renamed or removed field, a changed default, a new
-required field) is a new version. Recipes stay declarative: no expressions,
+required field) is a new version.
+
+`orientation` is such an optional field, allowed in versions 1 and 2: it needs
+neither a new version nor version 2. Leaving it out means what
+it always meant (1920x1080 unless the caller asks), and it changes the
+meaning of no other field. `effect` did need version 2 because it changes an
+existing name: it reserves `place` and makes `{place}` a placeholder. A build
+older than `orientation` refuses a recipe that uses it with ``unknown field
+`orientation` ``, so the recipe is never misread as landscape. A project
+planned from such a recipe still loads in that build: projects record the
+recipe as plain JSON.
+
+Recipes stay declarative: no expressions,
 conditions or code, ever. Logic belongs to the agent driving the edit
 ([director playbook](../director-playbook.md)), not to the recipe.

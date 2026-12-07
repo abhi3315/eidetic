@@ -258,6 +258,59 @@ fn edit_reel_descriptions_state_the_contract_the_tests_check() {
     for tool in ["render", "export_otio"] {
         assert!(describe(tool).contains("ops: [] adopts"), "{tool}");
     }
+    let create = tools["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "create_reel")
+        .unwrap();
+    let portrait = create["inputSchema"]["properties"]["portrait"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(portrait.contains("recipe's orientation"), "{portrait}");
+}
+
+/// `--size` reads as defaulting to 1920x1080 and a malformed one is refused
+/// before any library or model is touched, with or without a recipe.
+#[test]
+fn reel_help_shows_the_size_default_and_refuses_bad_sizes() {
+    let home = scratch();
+    let dir = home.path();
+    let help = eidetic(dir, &["reel", "--help"]);
+    assert!(help.status.success());
+    let help = String::from_utf8_lossy(&help.stdout);
+    let from = help.find("--size").expect("reel --help lists --size");
+    let rest = &help[from + 2..];
+    let size = &rest[..rest.find("\n  -").unwrap_or(rest.len())];
+    assert!(size.contains("[default: 1920x1080]"), "{size}");
+
+    let recipe = repo_recipe("postcard.json");
+    for args in [
+        vec!["reel", "a beach", "--size", "0x5", "--dry-run"],
+        vec![
+            "reel",
+            "--recipe",
+            recipe.to_str().unwrap(),
+            "--size",
+            "wide",
+            "--dry-run",
+        ],
+        vec![
+            "reel",
+            "a beach",
+            "--size",
+            "wide",
+            "--portrait",
+            "--dry-run",
+        ],
+    ] {
+        let out = eidetic(dir, &args);
+        assert!(!out.status.success(), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains("invalid --size"), "{args:?}: {err}");
+    }
+    assert_no_model_touched(dir);
+    assert!(!dir.join("eidetic.db").exists());
 }
 
 #[test]
@@ -3063,6 +3116,14 @@ fn check_recipe_cli_validates_without_a_model_or_library() {
             String::from_utf8_lossy(&out.stderr)
         );
         assert!(stdout.contains("valid recipe"), "{stdout}");
+        // Only the postcard says its orientation, and the line shows it.
+        if path.file_name().is_some_and(|f| f == "postcard.json") {
+            assert!(stdout.contains("(format 2, portrait)"), "{stdout}");
+        } else {
+            for o in [", portrait)", ", landscape)"] {
+                assert!(!stdout.contains(o), "{}: {stdout}", path.display());
+            }
+        }
     }
 
     let bad = dir.join("bad.json");
@@ -3164,6 +3225,14 @@ fn validate_recipe_and_create_reel_take_recipes_over_mcp() {
         .unwrap();
     assert_eq!(out["valid"], json!(true));
     assert!(out["needs"].as_str().unwrap().contains("place"), "{out}");
+    assert_eq!(out["orientation"], json!(null), "{out}");
+    let mut portrait = inline.clone();
+    portrait["orientation"] = json!("portrait");
+    let out = mcp
+        .call("validate_recipe", json!({"recipe": portrait}))
+        .unwrap();
+    assert!(out["needs"].is_string(), "{out}");
+    assert_eq!(out["orientation"], json!("portrait"), "{out}");
 
     let path = repo_recipe("trip-montage.json");
     let out = mcp
@@ -3172,12 +3241,13 @@ fn validate_recipe_and_create_reel_take_recipes_over_mcp() {
     assert_eq!(out["valid"], json!(true), "{out}");
     assert_eq!(out["sections"].as_array().unwrap().len(), 4);
 
-    // A format 2 recipe reports each section's effect.
+    // A format 2 recipe reports each section's effect, and its orientation.
     let path = repo_recipe("postcard.json");
     let out = mcp
         .call("validate_recipe", json!({"recipe": path}))
         .unwrap();
     assert_eq!(out["valid"], json!(true), "{out}");
+    assert_eq!(out["orientation"], json!("portrait"), "{out}");
     let effects: Vec<&serde_json::Value> = out["sections"]
         .as_array()
         .unwrap()
@@ -5226,17 +5296,24 @@ fn plan_setup() -> Option<PathBuf> {
     Some(models)
 }
 
-/// `eidetic reel --recipe recipes/postcard.json` without the effects
-/// engine: the reel renders with ffmpeg and its project is saved, no effect
-/// is placed, both uses are noted naming `eidetic engine install`, and the
-/// cut list is the one the same recipe without its effects plans.
-#[test]
-fn a_recipe_with_effects_renders_without_the_engine_and_says_why() {
-    let Some(models) = plan_setup() else {
-        return;
-    };
-    let home = scratch();
-    let dir = home.path();
+/// Run eidetic in `dir` with the cached models, asserting it succeeds.
+fn planned(dir: &Path, models: &Path, args: &[&std::ffi::OsStr]) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_eidetic"));
+    cmd.args(args);
+    hermetic(&mut cmd, dir);
+    cmd.env("EIDETIC_MODELS_CACHE", models);
+    let out = cmd.output().expect("run eidetic");
+    assert!(
+        out.status.success(),
+        "eidetic {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+/// A small synthetic library in `dir`, imported and embedded: four
+/// landscape clips and four portrait photos, none with a place name.
+fn recipe_library(dir: &Path, models: &Path) {
     // Empty GeoNames files: import geocodes nothing and downloads nothing.
     let geonames = dir.join(".cache/eidetic/geonames");
     std::fs::create_dir_all(&geonames).unwrap();
@@ -5277,21 +5354,33 @@ fn a_recipe_with_effects_renders_without_the_engine_and_says_why() {
             media.join(format!("photo{i}.jpg")).to_str().unwrap(),
         ]);
     }
-    let run = |args: &[&std::ffi::OsStr]| {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_eidetic"));
-        cmd.args(args);
-        hermetic(&mut cmd, dir);
-        cmd.env("EIDETIC_MODELS_CACHE", &models);
-        let out = cmd.output().expect("run eidetic");
-        assert!(
-            out.status.success(),
-            "eidetic {args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        out
+    planned(dir, models, &["import".as_ref(), media.as_os_str()]);
+    planned(dir, models, &["embed".as_ref()]);
+}
+
+/// The plan's `orientation:` notes in a CLI run's stderr.
+fn orientation_notes(stderr: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .filter(|l| l.starts_with("note: orientation:"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// `eidetic reel --recipe recipes/postcard.json` without the effects
+/// engine: the reel renders with ffmpeg and its project is saved, no effect
+/// is placed, both uses are noted naming `eidetic engine install`, and the
+/// cut list is the one the same recipe without its effects plans. Planned
+/// with no size, the portrait recipe makes a 1080x1920 reel.
+#[test]
+fn a_recipe_with_effects_renders_without_the_engine_and_says_why() {
+    let Some(models) = plan_setup() else {
+        return;
     };
-    run(&["import".as_ref(), media.as_os_str()]);
-    run(&["embed".as_ref()]);
+    let home = scratch();
+    let dir = home.path();
+    recipe_library(dir, &models);
+    let run = |args: &[&std::ffi::OsStr]| planned(dir, &models, args);
 
     let recipe = repo_recipe("postcard.json");
     let reel = dir.join("reel.mp4");
@@ -5301,14 +5390,20 @@ fn a_recipe_with_effects_renders_without_the_engine_and_says_why() {
         recipe.as_os_str(),
         "--duration".as_ref(),
         "12".as_ref(),
-        "--portrait".as_ref(),
         "-o".as_ref(),
         reel.as_os_str(),
     ]);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(reel.is_file(), "no reel was written: {stderr}");
+    assert_eq!(size_of(&reel), (1080, 1920), "{stderr}");
     let project = saved(&dir.join("reel.eidetic.json"));
     assert!(project.get("effects").is_none(), "{project}");
+    assert_eq!(
+        (&project["width"], &project["height"], &project["frame"]),
+        (&json!(1080), &json!(1920), &json!("auto")),
+        "{project}"
+    );
+    assert_eq!(orientation_notes(&out.stderr), Vec::<String>::new());
     for want in [
         "note: opening: text-behind-subject not placed: ",
         "note: drop: shape-split not placed: ",
@@ -5335,12 +5430,122 @@ fn a_recipe_with_effects_renders_without_the_engine_and_says_why() {
             recipe.as_os_str(),
             "--duration".as_ref(),
             "12".as_ref(),
-            "--portrait".as_ref(),
             "--dry-run".as_ref(),
         ]);
         String::from_utf8_lossy(&out.stdout).into_owned()
     };
     let with = cut(&recipe);
     assert!(with.contains("Cut list for \"Postcard\""), "{with}");
+    // The bare copy is a format 1 recipe that keeps `orientation`.
+    assert_eq!(bare["orientation"], json!("portrait"));
     assert_eq!(with, cut(&bare_path));
+}
+
+/// The size precedence, on the CLI and over MCP: a size the caller gives
+/// wins with one note, else the recipe's orientation, else 1920x1080.
+#[test]
+fn a_recipes_orientation_sizes_the_reel_unless_the_caller_gives_one() {
+    let Some(models) = plan_setup() else {
+        return;
+    };
+    let home = scratch();
+    let dir = home.path();
+    recipe_library(dir, &models);
+    let postcard = repo_recipe("postcard.json");
+    let squad = repo_recipe("squad.json");
+
+    let dry = |extra: &[&str]| {
+        let mut args: Vec<&std::ffi::OsStr> = vec![
+            "reel".as_ref(),
+            "--recipe".as_ref(),
+            postcard.as_os_str(),
+            "--duration".as_ref(),
+            "12".as_ref(),
+            "--dry-run".as_ref(),
+        ];
+        args.extend(extra.iter().map(std::ffi::OsStr::new));
+        planned(dir, &models, &args)
+    };
+    let notes = orientation_notes(&dry(&["--size", "1920x1080"]).stderr);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(
+        notes[0].contains("\"Postcard\" is portrait") && notes[0].contains("1920x1080"),
+        "{notes:?}"
+    );
+    assert_eq!(orientation_notes(&dry(&[]).stderr), Vec::<String>::new());
+    assert_eq!(
+        orientation_notes(&dry(&["--portrait"]).stderr),
+        Vec::<String>::new()
+    );
+
+    // The saved project holds the size planned. Squad has no orientation,
+    // so it sizes as a prompt reel does: it takes --size, and --portrait
+    // beats --size; a --size against Postcard's orientation wins.
+    for (n, (recipe, extra, size, noted)) in [
+        (&squad, &["--size", "1280x720"][..], (1280, 720), false),
+        (
+            &squad,
+            &["--portrait", "--size", "1280x720"][..],
+            (1080, 1920),
+            false,
+        ),
+        (&postcard, &["--size", "1920x1080"][..], (1920, 1080), true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let output = dir.join(format!("sized{n}.mp4"));
+        let mut args: Vec<&std::ffi::OsStr> = vec![
+            "reel".as_ref(),
+            "--recipe".as_ref(),
+            recipe.as_os_str(),
+            "--duration".as_ref(),
+            "12".as_ref(),
+            "-o".as_ref(),
+            output.as_os_str(),
+        ];
+        args.extend(extra.iter().map(std::ffi::OsStr::new));
+        let out = planned(dir, &models, &args);
+        let project = saved(&output.with_extension("eidetic.json"));
+        assert_eq!(
+            (&project["width"], &project["height"]),
+            (&json!(size.0), &json!(size.1)),
+            "{extra:?}"
+        );
+        let notes = orientation_notes(&out.stderr);
+        assert_eq!(notes.len(), usize::from(noted), "{extra:?}: {notes:?}");
+    }
+
+    let mut mcp = Mcp::start_env(dir, &[], &[("EIDETIC_MODELS_CACHE", models.as_path())]);
+    for (n, (recipe, portrait, size, noted)) in [
+        (&postcard, None, "1080x1920", false),
+        (&postcard, Some(false), "1920x1080", true),
+        (&squad, None, "1920x1080", false),
+        (&squad, Some(true), "1080x1920", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let output = dir.join(format!("reel{n}.mp4"));
+        let mut args = json!({"recipe": recipe, "duration": 12, "output": output});
+        if let Some(p) = portrait {
+            args["portrait"] = json!(p);
+        }
+        let out = mcp
+            .call("create_reel", args.clone())
+            .unwrap_or_else(|e| panic!("{args}: {e}"));
+        let p = &out["projects"][0];
+        assert_eq!(p["size"], json!(size), "{args}: {out}");
+        let notes: Vec<&str> = p["notes"]
+            .as_array()
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let ours: Vec<&&str> = notes
+            .iter()
+            .filter(|n| n.starts_with("orientation:"))
+            .collect();
+        assert_eq!(ours.len(), usize::from(noted), "{args}: {notes:?}");
+        let project = saved(Path::new(p["project"].as_str().unwrap()));
+        assert_eq!(project["frame"], json!("auto"), "{args}");
+    }
 }
