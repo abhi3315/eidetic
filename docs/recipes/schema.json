@@ -91,6 +91,17 @@
     "Section": {
       "additionalProperties": false,
       "properties": {
+        "effect": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SectionEffect"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "An effect to place in this section where its footage fits it\n(format 2): shape-split or text-behind-subject, with that effect's\nparams beside `use`."
+        },
         "faces": {
           "$ref": "#/$defs/Lean",
           "description": "Prefer or avoid shots with faces in them (default: either)."
@@ -141,6 +152,100 @@
         "queries"
       ],
       "type": "object"
+    },
+    "SectionEffect": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "description": "shape-split: Covering: composes its slots itself. The first slot fills the frame; each later slot opens at its own reel start (its beat) as a geometric panel over the ones already showing (a wedge, slanted slices, a shatter from the centre, an iris), its footage settling from a slight zoom while a stroke draws along the new split. Faces are kept inside their shapes where an arrangement allows. The joints inside the range must be cuts.",
+          "properties": {
+            "shapes": {
+              "description": "One shape per slot after the first (so a range of 5 slots lists 4):\nwedge, slice, shatter or iris. Consecutive slices form a group of up\nto 3 bands and consecutive shatters one of up to 4 triangles. Leave\nit out to have the shapes picked from the seed: a wedge, then slices,\nthen a shatter, and an iris last when the range has 4 slots or more.",
+              "items": {
+                "$ref": "#/$defs/Shape"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "stroke": {
+              "default": true,
+              "description": "Draw a stroke along each new split, and a ring around the iris\n(default true).",
+              "type": "boolean"
+            },
+            "stroke_colour": {
+              "default": "#ffffff",
+              "description": "The stroke's colour as #rrggbb (default #ffffff).",
+              "type": "string"
+            },
+            "use": {
+              "const": "shape-split",
+              "description": "The effect."
+            }
+          },
+          "required": [
+            "use"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "text-behind-subject: One huge upper-case line (a place name) set behind the person in one cover-framed shot: the letters rise in, staggered, into the open band above the head, which covers their lower quarter, with an optional small kicker line above; they leave just before the slot ends. Needs a person, room above the head and a plain band there (open sky, a plain wall): adding it, changing its params, or a swap, retime or rotate of its slot checks a few frames, the render every frame.",
+          "properties": {
+            "colour": {
+              "default": "#ffffff",
+              "description": "The text's colour as #rrggbb (default #ffffff).",
+              "type": "string"
+            },
+            "kicker": {
+              "description": "A template over the recipe's params plus {place}, the chosen shot's place name. Filled in: An optional small line above the text (0-30 characters, upper-case;\n\"\" = none), e.g. the region.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "text": {
+              "description": "A template over the recipe's params plus {place}, the chosen shot's place name. Filled in: The text, 1-16 characters (trimmed), drawn upper-case on one line:\nusually the place name. Capitals of Latin (Vietnamese included),\nGreek and Cyrillic, digits, the space and . , ' ’ - – & · ! ? : / ( ) #.",
+              "type": "string"
+            },
+            "use": {
+              "const": "text-behind-subject",
+              "description": "The effect."
+            }
+          },
+          "required": [
+            "use",
+            "text"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Shape": {
+      "description": "How one slot after the first opens.",
+      "oneOf": [
+        {
+          "const": "wedge",
+          "description": "One slot: fans open from a diagonal to the full frame.",
+          "type": "string"
+        },
+        {
+          "const": "slice",
+          "description": "A run of up to 3 slots: slanted bands that together cover the frame,\nopening alternately downwards and upwards.",
+          "type": "string"
+        },
+        {
+          "const": "shatter",
+          "description": "A run of up to 4 slots: triangles growing out of the centre (top,\nright, bottom, left).",
+          "type": "string"
+        },
+        {
+          "const": "iris",
+          "description": "One slot: a circle opening from its centre to past the frame's\ncorners, with a ring.",
+          "type": "string"
+        }
+      ]
     }
   },
   "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -177,7 +282,7 @@
       "type": "object"
     },
     "recipe": {
-      "description": "Format version: 1.",
+      "description": "Format version: 1, or 2 when a section has an `effect`.",
       "format": "uint32",
       "minimum": 0,
       "type": "integer"

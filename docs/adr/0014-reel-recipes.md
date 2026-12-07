@@ -1,7 +1,7 @@
 # ADR-0014: Reel recipes are versioned declarative JSON planned by sections
 
 Date: 2026-11-29
-Status: accepted
+Status: accepted; amended 2026-12-06 (see Amendment: format 2)
 
 ## Context
 
@@ -14,8 +14,8 @@ on the landscape, motion on the drop, close on faces.
 
 ## Decision
 
-1. **Format.** One JSON object, `"recipe": 1`, with a name, optional named
-   parameters, a default joint and one to four sections, one per role (`opening`,
+1. **Format.** One JSON object, `"recipe": 1` (or 2: see the amendment below),
+   with a name, optional named parameters, a default joint and one to four sections, one per role (`opening`,
    `calm`, `drop`, `closing`). A section holds query templates and leanings
    (`kind`, `faces`, `motion`, `person`, `transition`). Serde types in
    `crates/eidetic-cli/src/recipe.rs` with `deny_unknown_fields` are the
@@ -68,3 +68,22 @@ variations rotate their one pool.
   agent.
 - **A separate recipe planner beside `plan_synced`**: rejected; two planners
   would drift. `plan_synced` became a call into the sectioned planner.
+
+## Amendment: format 2, effects in recipes (2026-12-06)
+
+Format 2 adds `sections[].effect`: a section may ask for a `shape-split` or a
+`text-behind-subject`, with that effect's own params, checked the way
+`add_effect` checks them. A version 1 recipe stays valid and plans as before; a
+build that reads only version 1 refuses a version 2 recipe rather than
+misreading it. In a recipe with effects, `place` is reserved: `text` and
+`kicker` fill `{place}` from the chosen shot's place name.
+
+An effect in a recipe is a request, not a requirement. It is placed after the
+cut list is planned, only where the footage fits it, and only when the effects
+engine is installed and the engine is `auto` or `hyperframes`. Every requested
+use gets a note saying where it went or why not, and a use that cannot be
+placed never fails the plan: a recipe has to adapt to any library and track
+(decision 1's point), and a reel without its effect beats no reel. A
+text-behind-subject is frame-checked on at most 3 shots so a plan stays
+bounded. The placed project passes the same checks an edit would. Details are
+in [docs/recipes/README.md](../recipes/README.md#format-version-2-effects).

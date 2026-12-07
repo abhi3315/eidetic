@@ -20,8 +20,10 @@ Over MCP: `validate_recipe` checks one (inline or by path) without planning, and
 `prompt`.
 
 The starter pack in [`recipes/`](../../recipes/): trip montage, POV ride, squad,
-waterfall day, day to night, city walk, slow nature, family moments. Copy one and
-change its queries; that is the whole customisation story.
+waterfall day, day to night, city walk, slow nature, family moments, and
+postcard, which also places effects (see
+[format version 2](#format-version-2-effects)). Copy one and change its queries;
+that is the whole customisation story.
 
 ## The format (version 1)
 
@@ -45,7 +47,7 @@ change its queries; that is the whole customisation story.
 
 | Field | Meaning |
 |---|---|
-| `recipe` | Format version. Must be `1`. |
+| `recipe` | Format version: `1`, or `2` when a section has an `effect` (see [below](#format-version-2-effects)). |
 | `name` | Short name; becomes the project's prompt. |
 | `description` | Optional prose. |
 | `params` | Named values the templates use as `{name}`. Each has a `description` and an optional `default`; one without a default must be given (`--param name=value`, or `params` over MCP). Every declared parameter must be used. `{{` and `}}` are literal braces. |
@@ -93,13 +95,77 @@ tempo (narration, or music the beat tracker cannot follow) a recipe is cut in
 fixed three-second shots; voiceover mode is not used for recipes: a recipe
 describes shots by role in the music, and narration has no drops or bars.
 
+## Format version 2: effects
+
+A section may ask for one effect, which the planner places in that section
+where the footage fits it. A recipe with any `effect` says `"recipe": 2`; one
+without stays `1` and plans exactly as before.
+
+```json
+{ "role": "opening", "queries": ["a person under open sky"], "faces": "prefer",
+  "effect": { "use": "text-behind-subject", "text": "{place}", "kicker": "{region}" } },
+{ "role": "drop", "queries": ["an outdoor adventure"], "kind": "video",
+  "effect": { "use": "shape-split" } }
+```
+
+| Field | Meaning |
+|---|---|
+| `sections[].effect` | `{"use": "shape-split"}`, optionally with that effect's params (`shapes`, `stroke`, `stroke_colour`), or `{"use": "text-behind-subject", "text": …}`, optionally with `kicker` and `colour`. The params are the effect's own (MCP `list_effects` lists them; [`schema.json`](schema.json) has them under `SectionEffect`), checked the same way, and an unknown one is refused. |
+
+`text` and `kicker` are templates over the recipe's params plus `{place}`, the
+place name of the shot the text lands on (the library's `assets.place`, filled
+in on import from GPS). So in a recipe with effects, `place` is reserved and
+cannot be declared under `params`. A param used only in `text` or `kicker`
+counts as used.
+
+How each one is placed, after the cut list is planned and before anything
+renders:
+
+- **shape-split**: the first run of consecutive slots inside the section's
+  first stretch (a run never crosses into another section) that meets the
+  effect's limits (3 to 10 slots, each 0.25-3 s, at most 10 s in all; exactly
+  one more slot than `shapes` when it is given) and in which no slot repeats
+  another. The run is as long as those limits allow. The joints inside it
+  become cuts, as a covering effect needs; the joint into it stays as planned.
+- **text-behind-subject**: the section's slots in order. When the text shows
+  `{place}`, only slots whose shot has a place name are candidates. A slot
+  whose filled text the effect refuses (a place name over 16 characters, say),
+  that runs outside 1.5-6 s, or that is not cover-framed is skipped without a
+  check. The others get the same frame check `add_effect` runs (a few frames
+  matted at the render size), and the first that passes gets the effect. At
+  most 3 shots are checked.
+
+Effects are placed only when the effects engine is installed (`eidetic engine
+install`) and the render's engine is `auto` or `hyperframes`. Otherwise nothing
+is placed and the reel is the one the same recipe plans without effects. The
+same holds for a cut list with a joint the effects engine cannot draw (one
+longer than the slot it enters). A text-behind-subject needs the person-matte
+model, fetched on its first check (about 176 MB, pinned and digest-checked). If
+it cannot be fetched, that effect is skipped and the reel is still planned.
+
+Every effect asked for gets one plan note, on stderr as `note: …` (`eidetic
+reel`, dry runs included) and in each project's `notes` (MCP `create_reel`). The
+note says where the effect went (`drop: shape-split placed on slots 9-13
+(4.6 s)`) or why it did not: no engine, a joint the effects engine cannot draw,
+no slot in the section, too few short slots in a row, every run repeats a shot,
+no shot with a place name, each checked shot's refusal, no matte model, or no
+ffmpeg to check a shot with.
+
+A placed effect is one `add_effect` could have made, and the planned project
+passes the same checks. A placed text-behind-subject passed a 5-frame check,
+but the render checks every frame and can still refuse it. `eidetic reel` saves
+every project before rendering any, so the refused one is on disk: drop the
+effect with `eidetic reel edit <project> --remove-effect N` (MCP: `edit_reel`
+with `remove_effect`), or swap its slot, and render again.
+
 ## Compatibility
 
-Version 1 is the format above. Within version 1, new **optional** fields may
-appear (an older build refuses a recipe that uses one, naming the field) and
-documented defaults do not change meaning. Anything else — a renamed or removed
-field, a changed default, a new required field — is version 2, and a build that
-reads only version 1 refuses a version 2 recipe with "format version 2 is not
-supported" rather than misreading it. Recipes stay declarative: no expressions,
+Version 1 is the format without effects; version 2 adds `sections[].effect`.
+This build reads both. A build that reads only version 1 refuses a version 2
+recipe with "format version 2 is not supported" rather than misreading it.
+Within a version, new **optional** fields may appear (an older build refuses a
+recipe that uses one, naming the field) and documented defaults do not change
+meaning. Anything else (a renamed or removed field, a changed default, a new
+required field) is a new version. Recipes stay declarative: no expressions,
 conditions or code, ever. Logic belongs to the agent driving the edit
 ([director playbook](../director-playbook.md)), not to the recipe.
