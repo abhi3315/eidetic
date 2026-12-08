@@ -319,10 +319,22 @@ opening and a shape-split on the drop.
 - **Motion belongs in the loud parts.** High-energy spans prefer videos
   with measured motion over equally relevant stills. `motion` is
   relative: compare slots within one cut list, don't read 0.05 as "slow".
-- **Respect the frame.** Portrait reels crop hard; scenic panoramas belong
-  in landscape output or as `photo_scenic` slots (blur-fill). If a swap
-  puts a wide landscape into a portrait reel, expect it to render as the
-  blurred-backdrop treatment — that's correct, not a bug.
+- **Respect the frame.** A landscape shot in a portrait reel that is not
+  cover-cropped on a face renders letterboxed, as a strip over a blurred
+  copy of itself (or between black bars under `pad`); a portrait shot in a
+  landscape reel renders pillarboxed. The planner prefers shots that fill
+  the frame: such a shot is taken only when its section's pool (the
+  prompt's hits, for a prompt reel) has no other unused shot, after shots
+  whose orientation is in doubt and before repeats. Whatever is left is
+  marked in the cut list (`[landscape shot letterboxed over a blurred
+  fill]`, `fills_frame: false`) and counted in one plan note: the queries
+  found nothing better, so swap with a query that names a portrait
+  subject, or accept the strip. Under `cover` only faceless photos in music
+  and recipe reels (`photo_scenic`, always blur-filled) can still
+  letterbox. A swap is not checked: if one brings in a wide landscape, the
+  mark says so, and the blurred backdrop is correct, not a bug. Voiceover
+  plans do not apply the preference either; there the mark only reports
+  framing.
 - **Pin what the human approves.** When the user says "keep that shot",
   `pin` it immediately — later swaps and drops will refuse to touch it.
 
@@ -340,6 +352,9 @@ opening and a shape-split on the drop.
   footage twice (one photo, or one video moment) and near-duplicate stored
   SigLIP embeddings of the same model, per moment — two different scenes
   of one long video are not repeats. `null` means it could not check.
+  `fills_frame: false` means the slot renders letterboxed or pillarboxed
+  (see "Respect the frame"; only orientation counts, so a 4:3 shot in a
+  16:9 reel is `true`); `null` means its size is unknown.
   Voiceover shots get the same treatment per narration span, but only
   among that span's relevant hits (the usual weak-tail floor): a repeat
   of the right scene beats a fresh but unrelated shot. `--variations`

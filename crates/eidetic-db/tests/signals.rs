@@ -577,3 +577,28 @@ async fn photo_orientation_scores_round_trip_and_clear_on_re_embed() {
         1
     );
 }
+
+#[tokio::test]
+async fn pixel_sizes_come_back_for_probed_videos_only() {
+    let (_tmp, config) = temp_db();
+    let repo = AssetsRepo::new(eidetic_db::connect(&config).await.expect("connect"));
+    let wide = insert(&repo, 1, "video/mp4").await;
+    let tall = insert(&repo, 2, "video/quicktime").await;
+    let unprobed = insert(&repo, 3, "video/mp4").await;
+    let photo = insert(&repo, 4, "image/jpeg").await;
+    repo.update_video_probe(wide, Some(10.0), Some("h264"), Some(3840), Some(2160))
+        .await
+        .unwrap();
+    repo.update_video_probe(tall, Some(10.0), Some("hevc"), Some(1080), Some(1920))
+        .await
+        .unwrap();
+
+    let got = repo
+        .fetch_pixel_sizes(&[wide, tall, unprobed, photo, AssetId::new()])
+        .await
+        .unwrap();
+    assert_eq!(got.len(), 2, "{got:?}");
+    assert_eq!(got[&wide], (3840, 2160));
+    assert_eq!(got[&tall], (1080, 1920));
+    assert!(repo.fetch_pixel_sizes(&[]).await.unwrap().is_empty());
+}
