@@ -915,6 +915,38 @@ impl AssetsRepo {
         Ok(out)
     }
 
+    /// The listed assets' stored pixel sizes as (width, height). For videos
+    /// these are display sizes, after the container's rotation (the probe
+    /// swaps a quarter-turned stream's dimensions). Images, never-probed
+    /// videos and sizes that do not fit a `u32` are absent from the map.
+    pub async fn fetch_pixel_sizes(
+        &self,
+        ids: &[AssetId],
+    ) -> crate::Result<std::collections::HashMap<AssetId, (u32, u32)>> {
+        let mut out = std::collections::HashMap::new();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let placeholders = std::iter::repeat_n("?", ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT id, pixel_width, pixel_height FROM assets \
+             WHERE pixel_width > 0 AND pixel_height > 0 AND id IN ({placeholders})"
+        );
+        // Safe: constant text plus `?` placeholders; every value goes through `.bind`.
+        let mut q = sqlx::query_as::<_, (String, i64, i64)>(sqlx::AssertSqlSafe(sql));
+        for id in ids {
+            q = q.bind(id_text(*id));
+        }
+        for (id, w, h) in q.fetch_all(&self.pool).await.map_err(crate::Error::Query)? {
+            if let (Ok(w), Ok(h)) = (u32::try_from(w), u32::try_from(h)) {
+                out.insert(parse_id(&id), (w, h));
+            }
+        }
+        Ok(out)
+    }
+
     /// Each listed video's per-frame orientation scores from `model_id`'s
     /// rows (frames scored by another model, not at all, or before the
     /// upside-down score existed are left out); a video with none is absent

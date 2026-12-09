@@ -393,15 +393,22 @@ impl ReelProject {
             self.total_secs(),
             self.slots.len()
         );
+        // An invalid frame style marks nothing; rendering names the error.
+        let fit = reel::Fit::parse(&self.frame, self.height > self.width).ok();
         for (i, slot) in self.slots.iter().enumerate() {
-            let similar = match reel::similar_to(&self.slots, i) {
+            let mut marks = match reel::similar_to(&self.slots, i) {
                 Some(v) if !v.is_empty() => {
                     let v: Vec<String> = v.iter().map(usize::to_string).collect();
                     format!(" [similar to {}]", v.join(", "))
                 }
                 _ => String::new(),
             };
-            println!("  {:>2}. {}{similar}", i + 1, slot.describe());
+            if let Some(mark) =
+                fit.and_then(|f| reel::fill_mark(slot, f, (self.width, self.height)))
+            {
+                marks.push_str(&format!(" [{mark}]"));
+            }
+            println!("  {:>2}. {}{marks}", i + 1, slot.describe());
         }
         if self.effects.is_empty() {
             return;
@@ -1005,7 +1012,8 @@ async fn analyze_track(
 /// assignment — without rendering anything. One project normally; several
 /// with variations (rotated shot pools, cycled joint styles), named
 /// `<output>.vN.mp4`. Each comes with its plan notes: that a size given
-/// overrode the recipe's orientation, and where each effect a recipe asked
+/// overrode the recipe's orientation, how many slots still do not fill the
+/// frame (see [`reel::fill_note`]), and where each effect a recipe asked
 /// for went or why it was not placed.
 pub async fn plan_projects(
     spec: &ReelSpec,
@@ -1067,7 +1075,7 @@ pub async fn plan_projects(
     };
 
     let mut scenes = fetch_scenes(&repo, &results).await?;
-    let signals = load_signals(&repo, model_id, &result_keys(&results)).await?;
+    let mut signals = load_signals(&repo, model_id, &result_keys(&results)).await?;
 
     // With audio: detect beats and sync cuts to them; the reel runs at most
     // as long as the track. A track with no stable tempo falls back to
@@ -1132,6 +1140,17 @@ pub async fn plan_projects(
     }
 
     let mut focus = framing_focus(config, &repo, &results).await?;
+    // Beat-synced plans frame slots by their faces; the unsynced plan does
+    // not. Voiceover chooses without these signals.
+    let fit = reel::Fit::parse(&spec.frame, size.1 > size.0)?;
+    let sizes = picture_sizes(&repo, &results, &config.paths.library_dir).await?;
+    signals.judge_fill(
+        &results,
+        &sizes,
+        fit,
+        size,
+        grid.is_some().then_some(&focus),
+    );
 
     // Voiceover: each spoken span becomes a search; its best
     // un-recently-used hit becomes the shot for exactly that span.
@@ -1227,7 +1246,10 @@ pub async fn plan_projects(
             );
             project.audio_start = audio_start;
             project.look = spec.look.unwrap_or_default();
-            projects.push((project, Vec::new()));
+            let notes = reel::fill_note(&project.slots, fit, size)
+                .into_iter()
+                .collect();
+            projects.push((project, notes));
         }
         return Ok(projects);
     }
@@ -1280,7 +1302,14 @@ pub async fn plan_projects(
     );
     project.audio_start = audio_start;
     project.look = spec.look.unwrap_or_default();
-    Ok(vec![(project, Vec::new())])
+    // Only the choosers that defer misfits can say none was left to use.
+    let notes = match voiceover_pairs {
+        Some(_) => Vec::new(),
+        None => reel::fill_note(&project.slots, fit, size)
+            .into_iter()
+            .collect(),
+    };
+    Ok(vec![(project, notes)])
 }
 
 /// Why a plan for `engine` places no effects, or None when it may: the
@@ -1390,6 +1419,7 @@ async fn plan_recipe(
     use crate::recipe::{EffectAsk, Kind};
     let sections = crate::recipe::plan(&use_.recipe, &use_.params)?;
     let (size, size_note) = crate::recipe::frame_size(Some(&use_.recipe), spec.size);
+    let fit = reel::Fit::parse(&spec.frame, size.1 > size.0)?;
     // Whether effects can be placed at all, decided once for every variation.
     let asks_effects = sections.iter().any(|s| s.effect.is_some());
     let off = if asks_effects {
@@ -1544,9 +1574,11 @@ async fn plan_recipe(
         None => (spans, hot, section_of),
     };
     let scenes = fetch_scenes(&repo, &union).await?;
-    let signals = load_signals(&repo, model_id, &result_keys(&union)).await?;
+    let mut signals = load_signals(&repo, model_id, &result_keys(&union)).await?;
 
     let focus = framing_focus(config, &repo, &union).await?;
+    let sizes = picture_sizes(&repo, &union, &config.paths.library_dir).await?;
+    signals.judge_fill(&union, &sizes, fit, size, Some(&focus));
 
     // First picks: each drop's hero, then the hook, then the last shot.
     let mut priority = match &grid {
@@ -1663,6 +1695,7 @@ async fn plan_recipe(
 
         // The orientation note first: it may explain an effect's note.
         let mut notes: Vec<String> = size_note.iter().cloned().collect();
+        notes.extend(reel::fill_note(&project.slots, fit, size));
         if asks_effects {
             // Place names only for the slots whose text shows one, and only
             // when effects can be placed.
@@ -2122,6 +2155,39 @@ async fn probe_geometry(
         slot.geometry = g;
     }
     Ok(())
+}
+
+/// The picture size the render reads for each hit, for
+/// [`reel::Signals::judge_fill`]: a video's stored display size, a photo's
+/// header of the file [`reel::photo_source`] names (what
+/// [`reel::probe_geometry`] reads later). Absent = unknown: a never-probed
+/// video, or a photo whose file cannot be read.
+async fn picture_sizes(
+    repo: &AssetsRepo,
+    hits: &[SearchResult],
+    library_dir: &Path,
+) -> Result<std::collections::HashMap<eidetic_core::AssetId, (u32, u32)>> {
+    let (videos, photos): (Vec<&SearchResult>, Vec<&SearchResult>) =
+        hits.iter().partition(|r| r.frame_ts.is_some());
+    let ids: Vec<eidetic_core::AssetId> = videos.iter().map(|r| r.id).collect();
+    let mut sizes = repo
+        .fetch_pixel_sizes(&ids)
+        .await
+        .context("failed to load video sizes")?;
+    let files: Vec<(eidetic_core::AssetId, PathBuf)> = photos
+        .iter()
+        .map(|r| (r.id, reel::photo_source(r, library_dir)))
+        .collect();
+    let read = tokio::task::spawn_blocking(move || {
+        files
+            .into_iter()
+            .filter_map(|(id, f)| image::image_dimensions(f).ok().map(|d| (id, d)))
+            .collect::<Vec<_>>()
+    })
+    .await
+    .context("picture size thread panicked")?;
+    sizes.extend(read);
+    Ok(sizes)
 }
 
 /// Face-aware framing data (goals-v0.7.md phase 1b): which assets have

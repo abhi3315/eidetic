@@ -435,6 +435,83 @@ fn reel_edit_cli_shares_the_numbering_and_refuses_without_writing() {
     assert!(!dir.join("reel.mp4").exists(), "--dry-run rendered");
 }
 
+/// A portrait project whose first slot is a landscape clip with no face
+/// data (a strip over its own blur), its second a portrait clip, and its
+/// third a portrait-encoded clip turned a quarter: the CLI cut list marks
+/// the first and third, and MCP's cut list says `fills_frame` false for
+/// them, true for the portrait clip.
+#[test]
+fn cut_lists_mark_the_slots_that_do_not_fill_the_frame() {
+    let home = scratch();
+    let dir = home.path();
+    let clip = |name: &str| SlotSpec {
+        source: dir.join(name),
+        kind: "video",
+        start: 0.0,
+        duration: 2.0,
+        transition_in: json!("cut"),
+    };
+    let project = write_project(
+        dir,
+        (1080, 1920),
+        "auto",
+        &[clip("wide.mp4"), clip("tall.mp4"), clip("turned.mp4")],
+    );
+    let mut p = saved(&project);
+    for (i, (w, h)) in [(1920, 1080), (1080, 1920), (1080, 1920)]
+        .iter()
+        .enumerate()
+    {
+        p["slots"][i]["geometry"] = json!({
+            "width": w, "height": h, "rotation_cw": null, "rotation_applied": true
+        });
+    }
+    p["slots"][2]["rotate"] = json!(270);
+    std::fs::write(&project, serde_json::to_vec_pretty(&p).unwrap()).unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_eidetic"));
+    cmd.args(["reel", "edit"])
+        .arg(&project)
+        .args(["--pin", "2", "--dry-run"]);
+    hermetic(&mut cmd, dir);
+    let out = cmd.output().expect("run eidetic reel edit");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let marked: Vec<bool> = stdout
+        .lines()
+        .filter(|l| l.trim_start().starts_with(['1', '2', '3']))
+        .map(|l| l.ends_with("[landscape shot letterboxed over a blurred fill]"))
+        .collect();
+    assert_eq!(marked, vec![true, false, true], "{stdout}");
+
+    let mut mcp = Mcp::start(dir);
+    let out = mcp
+        .call(
+            "edit_reel",
+            json!({"project": project.to_str().unwrap(), "ops": [{"op": "unpin", "slot": 2}]}),
+        )
+        .unwrap();
+    let fills: Vec<&Value> = out["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| &s["fills_frame"])
+        .collect();
+    assert_eq!(fills, vec![&json!(false), &json!(true), &json!(false)]);
+    assert!(
+        out["signals"]
+            .as_str()
+            .unwrap()
+            .contains("fills_frame: false"),
+        "{}",
+        out["signals"]
+    );
+}
+
 #[test]
 fn reel_edit_cli_repairs_a_project_the_mcp_tools_refuse() {
     let home = scratch();
@@ -5412,6 +5489,20 @@ fn a_recipe_with_effects_renders_without_the_engine_and_says_why() {
         "{project}"
     );
     assert_eq!(orientation_notes(&out.stderr), Vec::<String>::new());
+    // The library's landscape clips have no faces: any the portrait reel
+    // still uses is counted in one note and marked in the cut list.
+    let marked = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|l| l.ends_with("[landscape shot letterboxed over a blurred fill]"))
+        .count();
+    let counted: Vec<usize> = stderr
+        .lines()
+        .filter_map(|l| l.strip_prefix("note: "))
+        .filter_map(|l| l.split_once(" slot(s) are landscape shots in a portrait reel"))
+        .map(|(n, _)| n.parse().unwrap())
+        .collect();
+    let want: Vec<usize> = (marked > 0).then_some(marked).into_iter().collect();
+    assert_eq!(counted, want, "{stderr}");
     for want in [
         "note: opening: text-behind-subject not placed: ",
         "note: drop: shape-split not placed: ",

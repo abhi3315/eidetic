@@ -399,7 +399,7 @@ pub struct Moment {
 }
 
 /// Plan-time quality signals per [`MomentRef`], plus each asset's
-/// orientation verdict. Empty = no signals, and every planner then behaves
+/// orientation and framing verdicts. Empty = no signals, and every planner then behaves
 /// exactly as it did before signals existed.
 #[derive(Debug)]
 pub struct Signals {
@@ -412,6 +412,9 @@ pub struct Signals {
     /// stored scores are in `unscored`.
     verdicts: HashMap<AssetId, eidetic_ml::orientation::Verdict>,
     unscored: std::collections::HashSet<AssetId>,
+    /// Assets that would not fill the reel's frame (see
+    /// [`Signals::judge_fill`]); absent = fills, or its size is unknown.
+    misfits: std::collections::HashSet<AssetId>,
 }
 
 /// Tests only: production code always says which model it compares.
@@ -430,6 +433,7 @@ impl Signals {
             thresholds: eidetic_ml::similarity(model_id),
             verdicts: HashMap::new(),
             unscored: std::collections::HashSet::new(),
+            misfits: std::collections::HashSet::new(),
         }
     }
 
@@ -463,6 +467,51 @@ impl Signals {
     /// after surer candidates; under base, 4 clips, 1 of them upright.
     pub fn is_doubtful(&self, asset: AssetId) -> bool {
         self.verdict(asset).is_some_and(|v| !v.confident)
+    }
+
+    /// Would render letterboxed or pillarboxed: its picture's orientation
+    /// differs from the frame's and the slot it would become is fitted
+    /// inside (blur or pad), not cover-cropped. Choosers take it after
+    /// every sure shot that fills the frame, ahead of a shot whose
+    /// orientation is in doubt and of a repeat.
+    pub fn is_misfit(&self, asset: AssetId) -> bool {
+        self.misfits.contains(&asset)
+    }
+
+    /// Mark the `hits` that would not fill a `frame` reel under `fit`.
+    /// `sizes` are the pictures the render reads (display size for videos,
+    /// the upright thumbnail for photos), before the planner's turn: a
+    /// confident orientation verdict already recorded here turns them as
+    /// [`Slot::rotate`] will, a doubtful hint does not. `focus` is the face
+    /// data the planner frames slots with, as [`fill_span`] does (sectioned
+    /// and beat-synced plans), or None for [`plan`], which ignores it. An
+    /// unknown size counts as filling: deferral needs evidence.
+    pub fn judge_fill(
+        &mut self,
+        hits: &[SearchResult],
+        sizes: &HashMap<AssetId, (u32, u32)>,
+        fit: Fit,
+        frame: (u32, u32),
+        focus: Option<&HashMap<AssetId, f64>>,
+    ) {
+        for r in hits {
+            let Some(&size) = sizes.get(&r.id) else {
+                continue;
+            };
+            // Framing reads only the slot's kind and face data, never its
+            // source or timing.
+            let slot = match focus {
+                Some(focus) => fill_span(r, 1.0, Path::new(""), &HashMap::new(), focus),
+                None => plain_slot(r, Path::new(""), &HashMap::new()),
+            };
+            let turn = self
+                .verdict(r.id)
+                .filter(|v| v.confident)
+                .map_or(0, |v| v.turn_cw);
+            if !fills(slot_fit(&slot, fit), size, turn, frame) {
+                self.misfits.insert(r.id);
+            }
+        }
     }
 
     pub fn get(&self, at: MomentRef) -> Option<&Moment> {
@@ -827,7 +876,9 @@ fn photo_slot(r: &SearchResult, library_dir: &Path, duration: f64, scenic: bool)
 /// shot / undetected) so cuts snap to shots — see [`clip_bounds`].
 ///
 /// With `signals`, near-duplicates of shots already taken are deferred to
-/// the back of the queue (see [`diverse_order`]).
+/// the back of the queue, and so, ahead of them, are shots whose
+/// orientation is in doubt and shots that would not fill the frame (see
+/// [`diverse_order`]).
 pub fn plan(
     results: &[SearchResult],
     target_secs: f64,
@@ -842,15 +893,7 @@ pub fn plan(
         .into_iter()
         .map(|i| &strong[i])
     {
-        let slot = match r.frame_ts {
-            Some(ts) => {
-                let empty = Vec::new();
-                let bounds = scenes.get(&r.id).unwrap_or(&empty);
-                let (start, len) = clip_bounds(ts, r.duration_secs, bounds);
-                video_slot(r, start, len, None)
-            }
-            None => photo_slot(r, library_dir, PHOTO_CLIP_SECS, false),
-        };
+        let slot = plain_slot(r, library_dir, scenes);
         if total + slot.duration > target_secs && !slots.is_empty() {
             break;
         }
@@ -860,12 +903,31 @@ pub fn plan(
     slots
 }
 
+/// The slot [`plan`] makes of `r`: a video cut around its moment with no
+/// face steering, a photo with Ken Burns.
+fn plain_slot(r: &SearchResult, library_dir: &Path, scenes: &HashMap<AssetId, Vec<f64>>) -> Slot {
+    match r.frame_ts {
+        Some(ts) => {
+            let empty = Vec::new();
+            let bounds = scenes.get(&r.id).unwrap_or(&empty);
+            let (start, len) = clip_bounds(ts, r.duration_secs, bounds);
+            video_slot(r, start, len, None)
+        }
+        None => photo_slot(r, library_dir, PHOTO_CLIP_SECS, false),
+    }
+}
+
 /// The next shot from the unused part of `pool`. The diversity penalty is
 /// lexicographic: a near-duplicate of an already-chosen shot is taken only
 /// when nothing else is left (scarcity), so no score can buy a repeat —
 /// and when scarcity forces one, [`annotate`] surfaces it as `similar_to`.
-/// Within a tier the highest `value` wins; ties go to the earlier hit in
-/// `pool` order, so the choice is deterministic.
+/// Below the repeat tier, a shot whose orientation is in doubt comes after
+/// every sure one, and among either, a shot that would not fill the frame
+/// ([`Signals::is_misfit`]) after those that do. Doubt ranks above fit: a
+/// doubtful shot is usually sideways and reads as broken, while a shot
+/// letterboxed over its own blur is the render's designed mismatch, weaker
+/// but whole. Within a tier the highest `value` wins; ties go to the
+/// earlier hit in `pool` order, so the choice is deterministic.
 fn pick(
     pool: &[SearchResult],
     used: &[bool],
@@ -874,13 +936,16 @@ fn pick(
     value: impl Fn(usize) -> f64,
 ) -> Option<usize> {
     // A repeat of a placed shot comes last, then a shot whose orientation
-    // is in doubt (it may render on its side), then by value.
+    // is in doubt (it may render on its side), then one that would not fill
+    // the frame, then by value.
     (0..pool.len()).filter(|&j| !used[j]).min_by(|&a, &b| {
         let dup = |j: usize| signals.repeats_any(MomentRef::of_hit(&pool[j]), chosen);
         let doubt = |j: usize| signals.is_doubtful(pool[j].id);
+        let misfit = |j: usize| signals.is_misfit(pool[j].id);
         dup(a)
             .cmp(&dup(b))
             .then(doubt(a).cmp(&doubt(b)))
+            .then(misfit(a).cmp(&misfit(b)))
             .then(value(b).total_cmp(&value(a)))
             .then(a.cmp(&b))
     })
@@ -888,7 +953,8 @@ fn pick(
 
 /// Indices of `pool` in the order [`plan`] consumes them: `pool` order
 /// (score order from search, or a `--variations` rotation of it), with
-/// repeats of earlier picks deferred.
+/// repeats of earlier picks, doubtful orientations and shots that would not
+/// fill the frame deferred (see [`pick`]).
 pub fn diverse_order(pool: &[SearchResult], signals: &Signals) -> Vec<usize> {
     let mut used = vec![false; pool.len()];
     let mut chosen = Vec::with_capacity(pool.len());
@@ -1965,6 +2031,76 @@ pub(crate) fn slot_fit(slot: &Slot, fit: Fit) -> Fit {
     }
 }
 
+/// Whether a `w`x`h` picture, turned `turn_cw` degrees, fills a `fw`x`fh`
+/// frame when framed as `framing`: a cover crop always does, a fitted one
+/// (blur or pad) when its orientation matches the frame's. A square-ish
+/// picture or frame (aspect 0.9..=1.1) has no orientation to miss. Only
+/// orientation counts: a 4:3 shot in a 16:9 frame fills, with thin bars.
+fn fills(framing: Fit, (w, h): (u32, u32), turn_cw: u16, (fw, fh): (u32, u32)) -> bool {
+    if framing == Fit::Cover {
+        return true;
+    }
+    let (w, h) = if turn_cw.is_multiple_of(180) {
+        (w, h)
+    } else {
+        (h, w)
+    };
+    let squarish = |w: u32, h: u32| h > 0 && (0.9..=1.1).contains(&(f64::from(w) / f64::from(h)));
+    squarish(w, h) || squarish(fw, fh) || (h > w) == (fh > fw)
+}
+
+/// Whether `slot` fills a `frame` reel under `fit` (see [`fills`]), from
+/// its probed geometry and its turn. None when its size is unknown.
+pub fn fills_frame(slot: &Slot, fit: Fit, frame: (u32, u32)) -> Option<bool> {
+    let g = slot.geometry?;
+    Some(fills(
+        slot_fit(slot, fit),
+        (g.width, g.height),
+        slot.rotate,
+        frame,
+    ))
+}
+
+/// The cut-list mark of a slot that does not fill the frame: how it
+/// renders instead. None when it fills or its size is unknown.
+pub fn fill_mark(slot: &Slot, fit: Fit, frame: (u32, u32)) -> Option<String> {
+    if fills_frame(slot, fit, frame)? {
+        return None;
+    }
+    let shot = if frame.1 > frame.0 {
+        "landscape shot letterboxed"
+    } else {
+        "portrait shot pillarboxed"
+    };
+    let fill = match slot_fit(slot, fit) {
+        Fit::Pad => "between black bars",
+        _ => "over a blurred fill",
+    };
+    Some(format!("{shot} {fill}"))
+}
+
+/// The plan note for the slots of a `frame` reel that do not fill it, or
+/// None when every slot fills it (or its size is unknown).
+pub fn fill_note(slots: &[Slot], fit: Fit, frame: (u32, u32)) -> Option<String> {
+    let n = slots
+        .iter()
+        .filter(|s| fills_frame(s, fit, frame) == Some(false))
+        .count();
+    if n == 0 {
+        return None;
+    }
+    let (shots, reel, boxed) = if frame.1 > frame.0 {
+        ("landscape", "portrait", "letterboxed")
+    } else {
+        ("portrait", "landscape", "pillarboxed")
+    };
+    Some(format!(
+        "{n} slot(s) are {shots} shots in a {reel} reel and render {boxed}: their queries \
+         matched no other {reel} shot the reel could use, apart from any in doubt of being \
+         sideways (marked in the cut list)"
+    ))
+}
+
 /// Refuse a text-behind-subject in `fx` over a slot that is not
 /// cover-framed under `fit`: its cutout and text need the person at full
 /// frame, which pad and blur framing shrink. Names the cause and the fix.
@@ -2651,8 +2787,9 @@ const SECTION_FADE_SECS: f64 = 0.5;
 /// semantic floor (and whatever filters produced `results`) still binds.
 /// High-energy spans value measured motion ([`MOTION_WEIGHT`]) alongside
 /// score, and near-duplicates of shots already placed are deferred until
-/// nothing else is left ([`pick`]). With empty `signals` the plan is
-/// exactly the score-order plan.
+/// nothing else is left, as, short of them, are doubtful orientations and
+/// shots that would not fill the frame ([`pick`]). With empty `signals` the
+/// plan is exactly the score-order plan.
 pub fn plan_synced(
     results: &[SearchResult],
     grid: &BeatGrid,
@@ -2905,9 +3042,11 @@ fn order_by_time(hits: &mut [Option<&SearchResult>], spans: &[Span], keep: &[usi
 /// filled from its section's pool (after [`strong_prefix`]), valued by rank
 /// plus the section's motion and face leanings, with one diversity rule
 /// across the whole reel ([`pick`]: no moment twice, repeats only under
-/// scarcity). A section whose pool runs dry takes the best unused shot of
-/// any pool. The reel stops early only when the pools together hold fewer
-/// distinct moments than there are spans.
+/// scarcity, a shot that would not fill the frame only once the section's
+/// own pool has no other unused sure shot that fills it). A section whose
+/// pool runs dry takes the best unused shot of any pool. The reel stops
+/// early only when the pools together hold fewer distinct moments than
+/// there are spans.
 pub fn plan_sections(p: &SectionPlan<'_>) -> Vec<Slot> {
     let strong: Vec<&[SearchResult]> = p.pools.iter().map(|r| strong_prefix(r)).collect();
     let base: Vec<Vec<f64>> = strong.iter().map(|s| rank_values(s)).collect();
@@ -3788,6 +3927,383 @@ mod tests {
             );
         }
         assert_eq!(diverse_order(&pool, &signals), vec![1, 0, 2]);
+    }
+
+    const PORTRAIT: (u32, u32) = (1080, 1920);
+    const LANDSCAPE: (u32, u32) = (1920, 1080);
+    const WIDE: Option<(u32, u32)> = Some((1920, 1080));
+    const TALL: Option<(u32, u32)> = Some((1080, 1920));
+
+    fn clip(score: f32) -> SearchResult {
+        hit(score, Some(2.0), Some(10.0))
+    }
+
+    /// `signals` with `pool` judged for a `frame` reel under `fit`, each hit
+    /// at `sizes[i]` (None = unknown) and the `faced` hits with face data,
+    /// framed as the sectioned planner frames them.
+    fn judged(
+        mut signals: Signals,
+        pool: &[SearchResult],
+        sizes: &[Option<(u32, u32)>],
+        faced: &[usize],
+        fit: Fit,
+        frame: (u32, u32),
+    ) -> Signals {
+        let sizes: HashMap<AssetId, (u32, u32)> = pool
+            .iter()
+            .zip(sizes)
+            .filter_map(|(r, s)| s.map(|s| (r.id, s)))
+            .collect();
+        let focus: HashMap<AssetId, f64> = faced.iter().map(|&i| (pool[i].id, 0.5)).collect();
+        signals.judge_fill(pool, &sizes, fit, frame, Some(&focus));
+        signals
+    }
+
+    /// In a portrait reel with auto framing, a better-matching landscape
+    /// clip with no face data (a strip over its own blur) is picked after a
+    /// portrait one; with face data it is cover-cropped on the face and
+    /// keeps its place. The unsynced plan never follows faces, so there
+    /// the faced clip is deferred too.
+    #[test]
+    fn a_portrait_reel_defers_landscape_shots_it_would_letterbox() {
+        let pool = vec![clip(0.5), clip(0.4)];
+        let sizes = [WIDE, TALL];
+        assert_eq!(diverse_order(&pool, &Signals::default()), vec![0, 1]);
+        let s = judged(Signals::default(), &pool, &sizes, &[], Fit::Auto, PORTRAIT);
+        assert!(s.is_misfit(pool[0].id) && !s.is_misfit(pool[1].id));
+        assert_eq!(diverse_order(&pool, &s), vec![1, 0]);
+
+        let s = judged(Signals::default(), &pool, &sizes, &[0], Fit::Auto, PORTRAIT);
+        assert!(!s.is_misfit(pool[0].id), "cover-cropped on the face");
+        assert_eq!(diverse_order(&pool, &s), vec![0, 1]);
+
+        let mut s = Signals::default();
+        let sized = HashMap::from([(pool[0].id, (1920, 1080)), (pool[1].id, (1080, 1920))]);
+        s.judge_fill(&pool, &sized, Fit::Auto, PORTRAIT, None);
+        assert!(s.is_misfit(pool[0].id), "plan frames no clip on faces");
+    }
+
+    /// A portrait-encoded clip the planner turns a quarter (a confident
+    /// verdict) shows landscape content, so it is deferred; a doubtful hint
+    /// is not applied, so it does not change the clip's aspect (doubt alone
+    /// defers it).
+    #[test]
+    fn an_auto_turned_portrait_clip_is_judged_as_it_will_render() {
+        let pool = vec![clip(0.5), clip(0.4)];
+        let turned = |confident| {
+            let mut s = Signals::default();
+            s.set_verdict(
+                pool[0].id,
+                eidetic_ml::orientation::Verdict {
+                    turn_cw: 270,
+                    confident,
+                },
+            );
+            judged(s, &pool, &[TALL, TALL], &[], Fit::Auto, PORTRAIT)
+        };
+        let s = turned(true);
+        assert!(s.is_misfit(pool[0].id) && !s.is_misfit(pool[1].id));
+        assert_eq!(diverse_order(&pool, &s), vec![1, 0]);
+        let s = turned(false);
+        assert!(!s.is_misfit(pool[0].id), "a hint is not applied");
+        assert!(s.is_doubtful(pool[0].id));
+        assert_eq!(diverse_order(&pool, &s), vec![1, 0]);
+    }
+
+    /// A repeat of a placed shot still comes after every other shot, one
+    /// that would not fill the frame included; a shot in doubt of its
+    /// orientation comes after a sure one that would not fill it.
+    #[test]
+    fn misfits_rank_below_doubt_and_above_repeats() {
+        // 0 portrait, 1 a portrait repeat of 0, 2 a landscape misfit.
+        let pool = vec![clip(0.5), clip(0.45), clip(0.4)];
+        let mut s = Signals::default();
+        for (j, v) in [
+            (0, vec![1.0, 0.0]),
+            (1, vec![1.0, 0.0]),
+            (2, vec![0.0, 1.0]),
+        ] {
+            s.insert(
+                MomentRef::of_hit(&pool[j]),
+                Moment {
+                    frame: None,
+                    embedding: Some(v),
+                    motion: None,
+                },
+            );
+        }
+        let s = judged(s, &pool, &[TALL, TALL, WIDE], &[], Fit::Auto, PORTRAIT);
+        assert_eq!(diverse_order(&pool, &s), vec![0, 2, 1]);
+
+        // 0 portrait but in doubt, 1 a sure landscape misfit.
+        let pool = vec![clip(0.5), clip(0.4)];
+        let mut s = Signals::default();
+        s.set_verdict(
+            pool[0].id,
+            eidetic_ml::orientation::Verdict {
+                turn_cw: 90,
+                confident: false,
+            },
+        );
+        let s = judged(s, &pool, &[TALL, WIDE], &[], Fit::Auto, PORTRAIT);
+        assert_eq!(diverse_order(&pool, &s), vec![1, 0]);
+    }
+
+    /// Deferred, never excluded: a pool of only misfits still yields every
+    /// shot in score order. Square-ish pictures, square-ish frames and
+    /// unknown sizes are never deferred.
+    #[test]
+    fn misfits_are_deferred_not_dropped_and_square_or_unknown_fill() {
+        let pool = vec![clip(0.5), clip(0.4), clip(0.3)];
+        let s = judged(
+            Signals::default(),
+            &pool,
+            &[WIDE, WIDE, WIDE],
+            &[],
+            Fit::Auto,
+            PORTRAIT,
+        );
+        assert!(pool.iter().all(|r| s.is_misfit(r.id)));
+        assert_eq!(diverse_order(&pool, &s), vec![0, 1, 2]);
+
+        let s = judged(
+            Signals::default(),
+            &pool,
+            &[Some((1000, 1050)), None, TALL],
+            &[],
+            Fit::Auto,
+            PORTRAIT,
+        );
+        assert!(pool.iter().all(|r| !s.is_misfit(r.id)));
+        let s = judged(
+            Signals::default(),
+            &pool,
+            &[WIDE, TALL, WIDE],
+            &[],
+            Fit::Auto,
+            (1080, 1080),
+        );
+        assert!(pool.iter().all(|r| !s.is_misfit(r.id)), "a square frame");
+    }
+
+    /// The mirror case and explicit styles: a landscape reel (auto = pad)
+    /// defers portrait clips, faced or not, and faceless portrait photos,
+    /// but not a faced photo (Ken Burns, a cover). Under cover only a
+    /// faceless photo, always blur-filled, is still deferred; under blur a
+    /// faced landscape clip is too.
+    #[test]
+    fn landscape_reels_and_explicit_styles_defer_what_they_box() {
+        let land = Fit::parse("auto", false).unwrap();
+        let pool = vec![clip(0.5), clip(0.45), clip(0.4)];
+        let s = judged(
+            Signals::default(),
+            &pool,
+            &[TALL, TALL, WIDE],
+            &[1],
+            land,
+            LANDSCAPE,
+        );
+        assert!(s.is_misfit(pool[0].id) && s.is_misfit(pool[1].id));
+        assert_eq!(diverse_order(&pool, &s), vec![2, 0, 1]);
+        let photos = vec![hit(0.5, None, None), hit(0.4, None, None)];
+        let s = judged(
+            Signals::default(),
+            &photos,
+            &[TALL, TALL],
+            &[1],
+            land,
+            LANDSCAPE,
+        );
+        assert!(s.is_misfit(photos[0].id), "faceless: blur-filled");
+        assert!(!s.is_misfit(photos[1].id), "faced: Ken Burns covers");
+
+        // Cover on a portrait reel: clips faced or not, and a faced photo.
+        let mixed = vec![
+            clip(0.5),
+            clip(0.45),
+            hit(0.4, None, None),
+            hit(0.3, None, None),
+        ];
+        let s = judged(
+            Signals::default(),
+            &mixed,
+            &[WIDE, WIDE, WIDE, WIDE],
+            &[1, 2],
+            Fit::Cover,
+            PORTRAIT,
+        );
+        let deferred: Vec<bool> = mixed.iter().map(|r| s.is_misfit(r.id)).collect();
+        assert_eq!(deferred, vec![false, false, false, true]);
+        assert_eq!(diverse_order(&mixed, &s), vec![0, 1, 2, 3]);
+
+        let s = judged(
+            Signals::default(),
+            &mixed,
+            &[WIDE, WIDE, WIDE, WIDE],
+            &[1, 2],
+            Fit::Blur,
+            PORTRAIT,
+        );
+        assert!(s.is_misfit(mixed[1].id), "blur fits a faced clip inside");
+    }
+
+    /// A section whose pool holds a misfit takes it only once its own
+    /// portrait shots are used, before borrowing from another pool: no
+    /// span is left empty and nothing is borrowed.
+    #[test]
+    fn plan_sections_keeps_a_section_on_its_own_pool_of_misfits() {
+        let a = vec![
+            hit(0.5, None, None),
+            hit(0.45, None, None),
+            hit(0.4, None, None),
+        ];
+        let b = vec![hit(0.4, None, None), hit(0.39, None, None)];
+        let all: Vec<SearchResult> = a.iter().chain(&b).cloned().collect();
+        let s = judged(
+            Signals::default(),
+            &all,
+            &[WIDE, TALL, WIDE, TALL, TALL],
+            &[],
+            Fit::Auto,
+            PORTRAIT,
+        );
+        let sp = spans(4, 2.0);
+        let slots = plan_sections(&SectionPlan {
+            spans: &sp,
+            section: &[0, 0, 1, 1],
+            pools: &[&a, &b],
+            prefs: &[
+                prefs(Lean::Any, Transition::Cut),
+                prefs(Lean::Any, Transition::Cut),
+            ],
+            priority: &[],
+            library_dir: &lib(),
+            scenes: &HashMap::new(),
+            focus: &HashMap::new(),
+            signals: &s,
+            by_time: false,
+        });
+        let ids: Vec<AssetId> = slots.iter().map(|s| s.asset).collect();
+        assert_eq!(ids, vec![a[1].id, a[0].id, b[0].id, b[1].id]);
+    }
+
+    /// The verdict a chooser reads is what the planned slot renders: for
+    /// clips and photos, faced or not, under every style, the slot each
+    /// planner builds fills the frame exactly when the hit was not judged
+    /// a misfit.
+    #[test]
+    fn the_fill_verdict_matches_the_slot_the_planner_builds() {
+        let geometry = |(width, height)| Geometry {
+            width,
+            height,
+            rotation_cw: None,
+            rotation_applied: true,
+        };
+        for fit in [Fit::Auto, Fit::Cover, Fit::Blur, Fit::Pad] {
+            for r in [clip(0.5), hit(0.5, None, None)] {
+                for faced in [false, true] {
+                    let focus: HashMap<AssetId, f64> =
+                        faced.then_some((r.id, 0.5)).into_iter().collect();
+                    let sizes = HashMap::from([(r.id, (1920, 1080))]);
+                    let pool = std::slice::from_ref(&r);
+                    let mut sectioned = Signals::default();
+                    sectioned.judge_fill(pool, &sizes, fit, PORTRAIT, Some(&focus));
+                    let mut slot = plan_sections(&SectionPlan {
+                        spans: &spans(1, 2.0),
+                        section: &[0],
+                        pools: &[pool],
+                        prefs: &[prefs(Lean::Any, Transition::Cut)],
+                        priority: &[],
+                        library_dir: &lib(),
+                        scenes: &HashMap::new(),
+                        focus: &focus,
+                        signals: &Signals::default(),
+                        by_time: false,
+                    })
+                    .remove(0);
+                    slot.geometry = Some(geometry((1920, 1080)));
+                    assert_eq!(
+                        fills_frame(&slot, fit, PORTRAIT),
+                        Some(!sectioned.is_misfit(r.id)),
+                        "sectioned {:?} faced={faced}",
+                        slot.kind
+                    );
+
+                    let mut plain = Signals::default();
+                    plain.judge_fill(pool, &sizes, fit, PORTRAIT, None);
+                    let mut slot =
+                        plan(pool, 30.0, &lib(), &HashMap::new(), &Signals::default()).remove(0);
+                    slot.geometry = Some(geometry((1920, 1080)));
+                    assert_eq!(
+                        fills_frame(&slot, fit, PORTRAIT),
+                        Some(!plain.is_misfit(r.id)),
+                        "plain {:?} faced={faced}",
+                        slot.kind
+                    );
+                }
+            }
+        }
+    }
+
+    fn sized_slot(size: (u32, u32), rotate: u16, focus_x: Option<f64>) -> Slot {
+        let mut slot = video_slot(&clip(0.3), 0.0, 2.0, focus_x);
+        slot.rotate = rotate;
+        slot.geometry = Some(Geometry {
+            width: size.0,
+            height: size.1,
+            rotation_cw: None,
+            rotation_applied: true,
+        });
+        slot
+    }
+
+    /// A portrait reel's plan note counts the slots that render letterboxed
+    /// (a landscape clip, and a portrait-encoded clip turned a quarter) and
+    /// each is marked; a faced landscape clip under auto, a portrait clip
+    /// and a slot of unknown size are not. A landscape reel under pad says
+    /// pillarboxed, between black bars.
+    #[test]
+    fn the_fill_note_and_marks_name_the_slots_that_do_not_fill() {
+        let mut unknown = sized_slot((1920, 1080), 0, None);
+        unknown.geometry = None;
+        let slots = vec![
+            sized_slot((1920, 1080), 0, None),
+            sized_slot((1080, 1920), 270, None),
+            sized_slot((1080, 1920), 0, None),
+            sized_slot((1920, 1080), 0, Some(0.4)),
+            unknown,
+        ];
+        assert_eq!(
+            fill_note(&slots, Fit::Auto, PORTRAIT).as_deref(),
+            Some(
+                "2 slot(s) are landscape shots in a portrait reel and render letterboxed: their \
+                 queries matched no other portrait shot the reel could use, apart from any in \
+                 doubt of being sideways (marked in the cut list)"
+            )
+        );
+        let marks: Vec<Option<String>> = slots
+            .iter()
+            .map(|s| fill_mark(s, Fit::Auto, PORTRAIT))
+            .collect();
+        let strip = Some("landscape shot letterboxed over a blurred fill".to_string());
+        assert_eq!(marks, vec![strip.clone(), strip, None, None, None]);
+        assert_eq!(fills_frame(&slots[4], Fit::Auto, PORTRAIT), None);
+
+        assert_eq!(fill_note(&slots[2..], Fit::Auto, PORTRAIT), None);
+        assert_eq!(fill_note(&slots, Fit::Cover, PORTRAIT), None);
+
+        let tall = [sized_slot((1080, 1920), 0, None)];
+        let note = fill_note(&tall, Fit::Pad, LANDSCAPE).unwrap();
+        assert!(
+            note.starts_with(
+                "1 slot(s) are portrait shots in a landscape reel and render pillarboxed"
+            ),
+            "{note}"
+        );
+        assert_eq!(
+            fill_mark(&tall[0], Fit::Pad, LANDSCAPE).as_deref(),
+            Some("portrait shot pillarboxed between black bars")
+        );
     }
 
     /// Repeats compare at the model's thresholds: under so400m two photos

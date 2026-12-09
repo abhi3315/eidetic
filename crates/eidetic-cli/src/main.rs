@@ -210,6 +210,17 @@ enum Command {
         /// Framing style: auto (on portrait output, faces → follow them with
         /// a cover-crop, scenic shots → fit over a blurred backdrop;
         /// landscape output pads), cover, blur, pad.
+        ///
+        /// Whatever the style, the planner prefers shots that fill the
+        /// frame: a shot that would render letterboxed or pillarboxed (a
+        /// landscape shot fitted into a portrait reel, or the reverse)
+        /// waits until no other unused shot that fills it is left, apart
+        /// from shots in doubt of being sideways, which come after it. The
+        /// cut list marks it. Voiceover reels do not apply this preference;
+        /// there the mark only reports framing. Only orientation counts.
+        /// Under cover only faceless photos in music and recipe reels,
+        /// which are always fitted over a blurred backdrop, can still
+        /// letterbox.
         #[arg(long, default_value = "auto")]
         frame: String,
 
