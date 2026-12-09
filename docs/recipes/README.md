@@ -106,12 +106,14 @@ without stays `1` and plans exactly as before.
 { "role": "opening", "queries": ["a person under open sky"], "faces": "prefer",
   "effect": { "use": "text-behind-subject", "text": "{place}", "kicker": "{region}" } },
 { "role": "drop", "queries": ["an outdoor adventure"], "kind": "video",
-  "effect": { "use": "shape-split" } }
+  "effect": { "use": "shape-split" } },
+{ "role": "closing", "queries": ["friends smiling together"], "faces": "prefer",
+  "effect": { "use": "punch-in", "every": 1 } }
 ```
 
 | Field | Meaning |
 |---|---|
-| `sections[].effect` | `{"use": "shape-split"}`, optionally with that effect's params (`shapes`, `stroke`, `stroke_colour`), or `{"use": "text-behind-subject", "text": …}`, optionally with `kicker` and `colour`. The params are the effect's own (MCP `list_effects` lists them; [`schema.json`](schema.json) has them under `SectionEffect`), checked the same way, and an unknown one is refused. |
+| `sections[].effect` | `{"use": "shape-split"}`, optionally with that effect's params (`shapes`, `stroke`, `stroke_colour`); `{"use": "text-behind-subject", "text": …}`, optionally with `kicker` and `colour`; or `{"use": "punch-in"}`, optionally with `style`, `scale` and `every`. The params are the effect's own (MCP `list_effects` lists them; [`schema.json`](schema.json) has them under `SectionEffect`), checked the same way, and an unknown one is refused. |
 
 `text` and `kicker` are templates over the recipe's params plus `{place}`, the
 place name of the shot the text lands on (the library's `assets.place`, filled
@@ -128,6 +130,17 @@ renders:
   one more slot than `shapes` when it is given) and in which no slot repeats
   another. The run is as long as those limits allow. The joints inside it
   become cuts, as a covering effect needs; the joint into it stays as planned.
+- **punch-in**: every stretch of the section's slots, not only the first (a
+  calm section often comes back around a drop), each getting one punch-in over
+  its longest prefix within the effect's limits (1 to 16 slots, at most 30 s in
+  all); the slots after that prefix are noted as not covered. A slot that
+  already carries another effect ends the stretch, and the next one starts
+  after it. Hits are counted as the render counts them, on the reel's beat
+  grid: a stretch whose slots get no hit at all is skipped with the reason,
+  and a slot without a hit inside a placed stretch plays as filmed. No joint
+  changes. It needs music: a reel planned without a beat grid gets none. With
+  `every` 2 (the default) a two-beat slot gets no hit, so a section of short
+  slots (often the closing) wants `"every": 1`.
 - **text-behind-subject**: the section's slots in order. When the text shows
   `{place}`, only slots whose shot has a place name are candidates. A slot
   whose filled text the effect refuses (a place name over 16 characters, say),
@@ -138,6 +151,11 @@ renders:
   checked. Each check costs about a third of a second per frame on a CPU: a
   2 s shot is about 20 s, a 6 s shot about a minute, so one text can add up
   to 3 minutes per variation (much less on CUDA).
+
+They are placed in that order: shape-splits first (they turn the joints
+inside them into cuts), then punch-ins (they change no joint and skip the
+slots the splits took), then text-behind-subjects, whose frame checks see the
+final joints.
 
 Effects are placed only when the effects engine is installed (`eidetic engine
 install`) and the render's engine is `auto` or `hyperframes`. Otherwise nothing
@@ -150,10 +168,12 @@ it cannot be fetched, that effect is skipped and the reel is still planned.
 Every effect asked for gets one plan note, on stderr as `note: …` (`eidetic
 reel`, dry runs included) and in each project's `notes` (MCP `create_reel`). The
 note says where the effect went (`drop: shape-split placed on slots 9-13
-(4.6 s)`) or why it did not: no engine, a joint the effects engine cannot draw,
-no slot in the section, too few short slots in a row, every run repeats a shot,
-no shot with a place name, each checked shot's refusal, no matte model, or no
-ffmpeg to check a shot with. When a size given when planning overrode the
+(4.6 s)`; a punch-in names every range it got, `calm: punch-in placed on
+slots 2-5 (7.4 s, 4 hits) and 15-18 (6.0 s, 3 hits)`) or why it did not: no
+engine, a joint the effects engine cannot draw, no slot in the section, too few
+short slots in a row, every run repeats a shot, no shot with a place name, each
+checked shot's refusal, no matte model, no ffmpeg to check a shot with, no
+music (no beat grid for a punch-in), or no slot of a stretch getting a hit. When a size given when planning overrode the
 recipe's `orientation`, that note (`orientation: …`) comes first: it is often
 why a text-behind-subject found no cover-framed shot.
 
@@ -187,6 +207,11 @@ older than `orientation` refuses a recipe that uses it with ``unknown field
 `orientation` ``, so the recipe is never misread as landscape. A project
 planned from such a recipe still loads in that build: projects record the
 recipe as plain JSON.
+
+A new effect a section may `use` is a new allowed value, not a new field, so it
+stays in version 2: `{"use": "punch-in"}` is one. A version 2 build older than
+it refuses the recipe naming it (`unknown effect "punch-in"`), so the recipe is
+never misread.
 
 Recipes stay declarative: no expressions,
 conditions or code, ever. Logic belongs to the agent driving the edit

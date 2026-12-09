@@ -3459,9 +3459,9 @@ fn validate_recipe_and_create_reel_take_recipes_over_mcp() {
         effects,
         [
             &json!("text-behind-subject"),
-            &json!(null),
+            &json!("punch-in"),
             &json!("shape-split"),
-            &json!(null)
+            &json!("punch-in")
         ],
         "{out}"
     );
@@ -5892,7 +5892,7 @@ fn orientation_notes(stderr: &[u8]) -> Vec<String> {
 
 /// `eidetic reel --recipe recipes/postcard.json` without the effects
 /// engine: the reel renders with ffmpeg and its project is saved, no effect
-/// is placed, both uses are noted naming `eidetic engine install`, and the
+/// is placed, every use is noted naming `eidetic engine install`, and the
 /// cut list is the one the same recipe without its effects plans. Planned
 /// with no size, the portrait recipe makes a 1080x1920 reel.
 #[test]
@@ -5943,7 +5943,9 @@ fn a_recipe_with_effects_renders_without_the_engine_and_says_why() {
     assert_eq!(counted, want, "{stderr}");
     for want in [
         "note: opening: text-behind-subject not placed: ",
+        "note: calm: punch-in not placed: ",
         "note: drop: shape-split not placed: ",
+        "note: closing: punch-in not placed: ",
     ] {
         let line = stderr
             .lines()

@@ -292,19 +292,26 @@ slot's accent, so hits land on the beats after it.
   leave the range with no hit is refused.
 - **Joints are untouched.** Transitions into, out of and inside the range
   play as without it; a `punch` that ends a slot zoomed in stays zoomed
-  through a crossfade out of it. Recipes do not place it; add it by hand.
+  through a crossfade out of it.
+- **Recipes can place it**: see [Recipes that place
+  effects](#recipes-that-place-effects).
 
 ### Recipes that place effects
 
-A recipe section can ask for a shape-split or a text-behind-subject
-(`"effect"`, format 2: [docs/recipes](recipes/README.md#format-version-2-effects)).
-`create_reel` then places each one where the footage fits it. The starter
+A recipe section can ask for a shape-split, a text-behind-subject or a
+punch-in (`"effect"`, format 2:
+[docs/recipes](recipes/README.md#format-version-2-effects)). `create_reel`
+then places each one where the footage fits it. The starter
 `recipes/postcard.json` puts the shot's place name behind a person in the
-opening and a shape-split on the drop.
+opening, a shape-split on the drop, and punch-ins on the calm and closing
+parts, which zoom on the beats (the closing on every beat, since its slots
+are often two beats long). A punch-in goes on every stretch of its section,
+so a calm part on each side of a drop gets one each.
 
 - **When to pick postcard.** A portrait reel of a trip, with a person
   against open sky early on, music that has a drop, and the effects engine
-  installed. Without music there is no drop, so only the text can land.
+  installed. Without music there is no drop and no beat to zoom on, so only
+  the text can land.
   Postcard is a portrait recipe, so `create_reel` plans it at 1080x1920
   without `portrait`. Portrait recipes are where text-behind-subject fits:
   auto framing gives faces a cover crop there. On a landscape reel
@@ -345,6 +352,15 @@ opening and a shape-split on the drop.
     Check the network; the next plan or `add_effect` fetches it again.
   - **ffmpeg was not found**: no shot could be checked. Ask the human to
     install ffmpeg (or set `EIDETIC_FFMPEG_PATH`), then plan again.
+  - **No music** (a punch-in's `… this reel has no beat grid …`): plan
+    again with a track that has a steady beat.
+  - **No slot gets a hit** (a punch-in's stretch, with each slot's count
+    of beats): its slots are too short for `every`. `retime` them longer,
+    or `add_effect` the punch-in by hand with `every: 1`.
+- **A placed punch-in is rechecked by every edit.** A recipe can put one
+  on a single slot with one hit; a later `retime` or `swap` that leaves
+  its range with no hit is refused. Remove the effect first
+  (`remove_effect`), or retime the slot longer instead.
 - **A placed text was checked on every frame**, framed and sized as the
   full-size render, so that render of the planned project accepts it. Each
   checked shot costs about a third of a second per frame on a CPU (a 2 s

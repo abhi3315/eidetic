@@ -20,7 +20,9 @@
 use crate::reel::{self, Slot, Transition};
 use anyhow::Result;
 use eidetic_render::effects::text_behind::FrameBand;
-use eidetic_render::effects::{Effect, EffectKind, EffectUse, ShapeSplitParams, TextBehindParams};
+use eidetic_render::effects::{
+    Effect, EffectKind, EffectUse, PunchInParams, ShapeSplitParams, TextBehindParams, punch_in,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -190,8 +192,8 @@ pub struct Section {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition: Option<String>,
     /// An effect to place in this section where its footage fits it
-    /// (format 2): shape-split or text-behind-subject, with that effect's
-    /// params beside `use`.
+    /// (format 2): shape-split, text-behind-subject or punch-in, with that
+    /// effect's params beside `use`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect: Option<SectionEffect>,
 }
@@ -207,7 +209,11 @@ pub struct SectionEffect {
 }
 
 /// The effects a recipe section may ask for.
-const PLACEABLE: [EffectKind; 2] = [EffectKind::ShapeSplit, EffectKind::TextBehindSubject];
+const PLACEABLE: [EffectKind; 3] = [
+    EffectKind::ShapeSplit,
+    EffectKind::TextBehindSubject,
+    EffectKind::PunchIn,
+];
 
 /// The fields of a text-behind-subject that are templates in a recipe.
 const TEXT_FIELDS: [&str; 2] = ["text", "kicker"];
@@ -228,7 +234,11 @@ impl JsonSchema for SectionEffect {
         for kind in PLACEABLE {
             let mut schema = match kind {
                 EffectKind::ShapeSplit => ShapeSplitParams::json_schema(generator),
-                _ => TextBehindParams::json_schema(generator),
+                EffectKind::TextBehindSubject => TextBehindParams::json_schema(generator),
+                EffectKind::PunchIn => PunchInParams::json_schema(generator),
+                EffectKind::Title | EffectKind::SubjectPop => {
+                    unreachable!("{kind} is not in PLACEABLE")
+                }
             };
             let obj = schema
                 .as_object_mut()
@@ -344,6 +354,7 @@ pub struct Planned {
 pub enum EffectAsk {
     ShapeSplit(ShapeSplitParams),
     TextBehind(TextAsk),
+    PunchIn(PunchInParams),
 }
 
 impl EffectAsk {
@@ -351,6 +362,7 @@ impl EffectAsk {
         match self {
             EffectAsk::ShapeSplit(_) => EffectKind::ShapeSplit,
             EffectAsk::TextBehind(_) => EffectKind::TextBehindSubject,
+            EffectAsk::PunchIn(_) => EffectKind::PunchIn,
         }
     }
 }
@@ -585,7 +597,7 @@ fn check_effect(
         errors.push(format!(
             "{path}.use: unknown effect {:?}; a recipe places {}",
             e.kind,
-            PLACEABLE.map(EffectKind::id).join(" or ")
+            list(&PLACEABLE.map(EffectKind::id), "or")
         ));
         return;
     };
@@ -749,6 +761,7 @@ fn effect_ask(e: &SectionEffect, values: &BTreeMap<String, String>) -> Result<Ef
     }
     match Effect::new(EffectKind::parse(&e.kind)?, Value::Object(e.params.clone()))? {
         Effect::ShapeSplit(p) => Ok(EffectAsk::ShapeSplit(p)),
+        Effect::PunchIn(p) => Ok(EffectAsk::PunchIn(p)),
         other => anyhow::bail!("a recipe cannot place the effect {}", other.kind()),
     }
 }
@@ -1002,6 +1015,124 @@ fn shape_split_run(
     ))
 }
 
+/// `a`, `a <word> b`, `a, b <word> c`.
+fn list<S: AsRef<str>>(items: &[S], word: &str) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.as_ref().to_string(),
+        [rest @ .., last] => {
+            let rest: Vec<&str> = rest.iter().map(AsRef::as_ref).collect();
+            format!("{} {word} {}", rest.join(", "), last.as_ref())
+        }
+    }
+}
+
+/// Put one punch-in on each run of section `k`'s consecutive slots that
+/// no use in `placed` covers (a slot carrying another effect ends a run and
+/// the next one starts after it): over the run's longest prefix within the
+/// effect's limits, when at least one of its slots gets a hit. Hits are
+/// [`punch_in::hits`] over `beats`, the reel's grid on the reel's timeline,
+/// each slot starting where the slots before it end, as the render and
+/// [`eidetic_render::effects::check_beats`] count them; a slot without a hit
+/// plays as filmed. Joints are left as planned.
+pub fn place_punch_in(
+    slots: &[Slot],
+    section_of: &[usize],
+    placed: &[EffectUse],
+    beats: Option<&[f64]>,
+    k: usize,
+    label: &str,
+    p: &PunchInParams,
+) -> (Vec<EffectUse>, String) {
+    let kind = EffectKind::PunchIn;
+    let lim = kind.limits();
+    let not = |why: String| (Vec::new(), format!("{label}: {kind} not placed: {why}"));
+    let Some(beats) = beats else {
+        return not(punch_in::NO_GRID.into());
+    };
+    let n = slots.len().min(section_of.len());
+    let taken = |i: usize| placed.iter().any(|u| (u.first - 1..u.last).contains(&i));
+    let mut any = false;
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    for i in slots_of(section_of, n, k) {
+        any = true;
+        if taken(i) {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(run) if run.last().is_some_and(|&j| j + 1 == i) => run.push(i),
+            _ => runs.push(vec![i]),
+        }
+    }
+    if !any {
+        return not("no slot of the reel is in this section".into());
+    }
+    if runs.is_empty() {
+        return not("every slot of this section already carries another effect".into());
+    }
+    let starts: Vec<f64> = slots
+        .iter()
+        .scan(0.0, |at, s| {
+            let start = *at;
+            *at += s.duration;
+            Some(start)
+        })
+        .collect();
+    let hits = |i: usize, every| punch_in::hits(beats, starts[i], slots[i].duration, every).len();
+    let mut uses = Vec::new();
+    let mut parts = Vec::new();
+    let mut reasons = Vec::new();
+    for run in runs {
+        // The longest prefix within the limits: every slot is shorter than
+        // the effect's total, so the total alone bounds each slot too.
+        let mut total = 0.0;
+        let mut take = 0;
+        for &i in &run {
+            if take == *lim.slots.end() || total + slots[i].duration > lim.total_secs.end() + 1e-6 {
+                break;
+            }
+            total += slots[i].duration;
+            take += 1;
+        }
+        if take < run.len() {
+            reasons.push(format!(
+                "slots {} not covered: one {kind} covers at most {} slots and {} s",
+                slot_range(run[take], run[run.len() - 1]),
+                lim.slots.end(),
+                lim.total_secs.end()
+            ));
+        }
+        let Some((&first, &last)) = run[..take].first().zip(run[..take].last()) else {
+            continue;
+        };
+        let got: usize = (first..=last).map(|i| hits(i, p.every)).sum();
+        if got == 0 {
+            let beats_in: Vec<usize> = (first..=last).map(|i| hits(i, 1)).collect();
+            reasons.push(punch_in::no_hits(first + 1, last + 1, p.every, &beats_in));
+            continue;
+        }
+        uses.push(EffectUse {
+            effect: Effect::PunchIn(p.clone()),
+            first: first + 1,
+            last: last + 1,
+            seed: 0,
+        });
+        let plural = if got == 1 { "" } else { "s" };
+        parts.push(format!(
+            "{} ({total:.1} s, {got} hit{plural})",
+            slot_range(first, last)
+        ));
+    }
+    if uses.is_empty() {
+        return not(reasons.join("; "));
+    }
+    let mut note = format!("{label}: {kind} placed on slots {}", list(&parts, "and"));
+    if !reasons.is_empty() {
+        note = format!("{note}; {}", reasons.join("; "));
+    }
+    (uses, note)
+}
+
 /// Put section `k`'s text-behind-subject on the first of its slots, in
 /// order, that passes `check` (every visible frame, as the render checks;
 /// see [`check_candidate`]). When the
@@ -1124,11 +1255,16 @@ pub fn undrawable_joint(slots: &[Slot]) -> Option<String> {
     })
 }
 
-/// Place every effect `sections` ask for over a planned cut list, shape-
-/// splits first, then text-behind-subjects (whose `check`, every visible
-/// frame as the render checks, sees the final joints). With `off` (why effects cannot be placed at all) or a joint the
-/// effects engine cannot draw, nothing is placed and nothing is touched.
-/// Returns the uses in slot order and one note per use asked for.
+/// Place every effect `sections` ask for over a planned cut list, in this
+/// order: shape-splits first (they turn the joints inside them into cuts),
+/// then punch-ins (they change no joint and only skip the slots the splits
+/// took; their hits come from `beats`, the reel's grid on the reel's
+/// timeline), then text-behind-subjects (whose `check`, every visible frame
+/// as the render checks, sees the final joints). With `off` (why effects
+/// cannot be placed at all) or a joint the effects engine cannot draw,
+/// nothing is placed and nothing is touched. Returns the uses in slot order
+/// and one note per use asked for.
+#[allow(clippy::too_many_arguments)]
 pub fn place_effects(
     slots: &mut [Slot],
     section_of: &[usize],
@@ -1136,6 +1272,7 @@ pub fn place_effects(
     places: &[Option<String>],
     fit: reel::Fit,
     off: Option<&str>,
+    beats: Option<&[f64]>,
     mut check: impl FnMut(&[Slot], usize, &TextBehindParams) -> std::result::Result<(), Refusal>,
 ) -> (Vec<EffectUse>, Vec<String>) {
     let asks: Vec<(usize, &EffectAsk)> = sections
@@ -1164,6 +1301,13 @@ pub fn place_effects(
     for (m, &(k, ask)) in asks.iter().enumerate() {
         if let EffectAsk::ShapeSplit(p) = ask {
             let (u, note) = place_shape_split(slots, section_of, k, label(k), p);
+            placed.extend(u);
+            notes[m] = note;
+        }
+    }
+    for (m, &(k, ask)) in asks.iter().enumerate() {
+        if let EffectAsk::PunchIn(p) = ask {
+            let (u, note) = place_punch_in(slots, section_of, &placed, beats, k, label(k), p);
             placed.extend(u);
             notes[m] = note;
         }
@@ -1502,7 +1646,8 @@ mod tests {
                  "effect": {"use": "text-behind-subject", "text": "{place}", "kicker": "{region} trip"}},
                 {"role": "drop", "queries": ["people jumping"], "kind": "video",
                  "effect": {"use": "shape-split", "stroke_colour": "#ffd166"}},
-                {"role": "closing", "queries": ["friends smiling"]}
+                {"role": "closing", "queries": ["friends smiling"],
+                 "effect": {"use": "punch-in"}}
             ]
         })
     }
@@ -1524,7 +1669,16 @@ mod tests {
             Some(EffectAsk::ShapeSplit(s)) => assert_eq!(s.stroke_colour, "#ffd166"),
             other => panic!("the drop asks for a shape-split: {other:?}"),
         }
-        assert_eq!(p[2].effect, None);
+        // A bare punch-in takes the effect's defaults.
+        match &p[2].effect {
+            Some(EffectAsk::PunchIn(p)) => assert_eq!(
+                (p.style, p.scale, p.every),
+                (eidetic_render::effects::Style::Pulse, 1.12, 2)
+            ),
+            other => panic!("the closing asks for a punch-in: {other:?}"),
+        }
+        let closing = &serde_json::to_value(&r).unwrap()["sections"][2]["effect"];
+        assert_eq!(closing, &json!({"use": "punch-in"}), "stored as written");
 
         // A version 2 recipe without an effect is read as well.
         let mut v = minimal();
@@ -1546,8 +1700,25 @@ mod tests {
         );
         refused(
             &|v| v["sections"][1]["effect"]["use"] = json!("sparkle"),
-            "sections[1].effect.use: unknown effect \"sparkle\"; a recipe places shape-split or \
-             text-behind-subject",
+            "sections[1].effect.use: unknown effect \"sparkle\"; a recipe places shape-split, \
+             text-behind-subject or punch-in",
+        );
+        // A punch-in's params are checked as add_effect checks them.
+        refused(
+            &|v| v["sections"][2]["effect"]["scale"] = json!(1.5),
+            "sections[2].effect: punch-in: scale 1.5 is outside 1.04 to 1.30",
+        );
+        refused(
+            &|v| v["sections"][2]["effect"]["style"] = json!("bounce"),
+            "sections[2].effect: punch-in: params: style: unknown variant `bounce`",
+        );
+        refused(
+            &|v| v["sections"][2]["effect"]["every"] = json!(3),
+            "sections[2].effect: punch-in: every 3 is not 1, 2 or 4",
+        );
+        refused(
+            &|v| v["sections"][2]["effect"]["zoom"] = json!(1.2),
+            "sections[2].effect: punch-in: params: unknown field `zoom`",
         );
         refused(
             &|v| v["sections"][1]["effect"]["use"] = json!("title"),
@@ -1640,8 +1811,18 @@ mod tests {
             .collect();
         assert_eq!(
             kinds,
-            [EffectKind::TextBehindSubject, EffectKind::ShapeSplit]
+            [
+                EffectKind::TextBehindSubject,
+                EffectKind::PunchIn,
+                EffectKind::ShapeSplit,
+                EffectKind::PunchIn
+            ]
         );
+        // The closing's two-beat slots need a hit on every beat.
+        match &a[3].effect {
+            Some(EffectAsk::PunchIn(p)) => assert_eq!(p.every, 1),
+            other => panic!("the closing asks for a punch-in: {other:?}"),
+        }
         for s in &mut a {
             s.effect = None;
         }
@@ -1678,11 +1859,16 @@ mod tests {
             .iter()
             .map(|b| b["properties"]["use"]["const"].as_str().unwrap())
             .collect();
-        assert_eq!(uses, ["shape-split", "text-behind-subject"]);
+        assert_eq!(uses, ["shape-split", "text-behind-subject", "punch-in"]);
         for b in branches {
             assert_eq!(b["additionalProperties"], json!(false));
             assert_eq!(b["required"][0], json!("use"));
         }
+        let punch = &branches[2]["properties"];
+        for field in ["style", "scale", "every"] {
+            assert!(punch.get(field).is_some(), "{field} in {punch}");
+        }
+        assert_eq!(punch["every"]["enum"], json!([1, 2, 4]));
         let text = branches[1]["properties"]["text"]["description"]
             .as_str()
             .unwrap();
@@ -2135,6 +2321,7 @@ mod tests {
         let section_of = [0, 0, 1, 1, 1, 1, 2];
         let fresh = slots(&[2.0, 2.0, 1.0, 1.0, 1.0, 1.0, 2.0]);
         let at = places(&[Some("Goa"); 7]);
+        let grid = beat_grid(0.5, 20.0);
         let mut s = fresh.clone();
         let (placed, notes) = place_effects(
             &mut s,
@@ -2143,6 +2330,7 @@ mod tests {
             &at,
             reel::Fit::Auto,
             Some("no engine"),
+            Some(&grid),
             |_, _, _| panic!("nothing is checked when effects are off"),
         );
         assert!(placed.is_empty());
@@ -2150,7 +2338,8 @@ mod tests {
             notes,
             [
                 "opening: text-behind-subject not placed: no engine",
-                "drop: shape-split not placed: no engine"
+                "drop: shape-split not placed: no engine",
+                "closing: punch-in not placed: no engine"
             ]
         );
         assert_eq!(joints(&s), joints(&fresh));
@@ -2166,15 +2355,19 @@ mod tests {
             &at,
             reel::Fit::Auto,
             None,
+            Some(&grid),
             |_, _, _| panic!("nothing is checked"),
         );
         assert!(placed.is_empty());
-        assert!(
-            notes[1].ends_with("the 0.70 s joint into slot 7 outlasts its 0.60 s, which the effects engine cannot draw"),
-            "{notes:?}"
-        );
+        for note in &notes {
+            assert!(
+                note.ends_with("the 0.70 s joint into slot 7 outlasts its 0.60 s, which the effects engine cannot draw"),
+                "{notes:?}"
+            );
+        }
+        assert_eq!(notes.len(), 3);
 
-        // Both placed, in slot order, the text checked on the final joints.
+        // All placed, in slot order, the text checked on the final joints.
         let mut s = fresh.clone();
         let (placed, notes) = place_effects(
             &mut s,
@@ -2183,6 +2376,7 @@ mod tests {
             &at,
             reel::Fit::Auto,
             None,
+            Some(&grid),
             |slots, i, _| {
                 assert!(
                     slots[3].transition_in == Transition::Cut,
@@ -2200,9 +2394,273 @@ mod tests {
             ranges,
             [
                 (EffectKind::TextBehindSubject, 1, 1),
-                (EffectKind::ShapeSplit, 3, 6)
+                (EffectKind::ShapeSplit, 3, 6),
+                (EffectKind::PunchIn, 7, 7)
             ]
         );
-        assert_eq!(notes.len(), 2);
+        assert_eq!(notes.len(), 3);
+    }
+
+    // ---- Punch-in placement ----
+
+    fn punch(every: u32) -> PunchInParams {
+        match Effect::new(EffectKind::PunchIn, json!({ "every": every })).unwrap() {
+            Effect::PunchIn(p) => p,
+            _ => unreachable!(),
+        }
+    }
+
+    /// A beat every `step` s from 0 to `until`, on the reel's timeline.
+    fn beat_grid(step: f64, until: f64) -> Vec<f64> {
+        (0..)
+            .map(|i| f64::from(i) * step)
+            .take_while(|&b| b <= until + 1e-9)
+            .collect()
+    }
+
+    fn ranges(uses: &[EffectUse]) -> Vec<(usize, usize)> {
+        uses.iter().map(|u| (u.first, u.last)).collect()
+    }
+
+    /// Place section 0's punch-in with nothing placed before it, checking
+    /// that no joint moved.
+    fn punch_calm(secs: &[f64], section_of: &[usize], every: u32) -> (Vec<(usize, usize)>, String) {
+        let s = slots(secs);
+        let grid = beat_grid(0.5, 60.0);
+        let before = joints(&s);
+        let (uses, note) =
+            place_punch_in(&s, section_of, &[], Some(&grid), 0, "calm", &punch(every));
+        assert_eq!(joints(&s), before);
+        assert!(
+            uses.iter()
+                .all(|u| u.effect == Effect::PunchIn(punch(every)))
+        );
+        (ranges(&uses), note)
+    }
+
+    #[test]
+    fn a_punch_in_goes_on_every_stretch_of_its_section() {
+        // Calm, then a drop slot, then calm again: 2 s slots, a beat every
+        // 0.5 s, so each slot gets one hit with every 2.
+        let (r, note) = punch_calm(&[2.0; 5], &[0, 0, 1, 0, 0], 2);
+        assert_eq!(r, [(1, 2), (4, 5)]);
+        assert_eq!(
+            note,
+            "calm: punch-in placed on slots 1-2 (4.0 s, 2 hits) and 4-5 (4.0 s, 2 hits)"
+        );
+    }
+
+    #[test]
+    fn a_long_stretch_gets_its_longest_prefix_within_the_limits() {
+        // Twenty 1 s slots: sixteen is the most one punch-in covers.
+        let (r, note) = punch_calm(&[1.0; 20], &[0; 20], 1);
+        assert_eq!(r, [(1, 16)]);
+        assert_eq!(
+            note,
+            "calm: punch-in placed on slots 1-16 (16.0 s, 16 hits); slots 17-20 not covered: \
+             one punch-in covers at most 16 slots and 30 s"
+        );
+        // Twelve 3 s slots: ten make the 30 s it covers at most.
+        let (r, note) = punch_calm(&[3.0; 12], &[0; 12], 2);
+        assert_eq!(r, [(1, 10)]);
+        assert_eq!(
+            note,
+            "calm: punch-in placed on slots 1-10 (30.0 s, 20 hits); slots 11-12 not covered: \
+             one punch-in covers at most 16 slots and 30 s"
+        );
+    }
+
+    #[test]
+    fn a_stretch_without_a_hit_is_skipped_and_one_with_some_is_placed() {
+        // Stretch 1-2 is two 0.4 s slots: no beat lands every 2nd from their
+        // cuts. Stretch 4-5 gets two hits a slot.
+        let (r, note) = punch_calm(&[0.4, 0.4, 2.0, 2.0, 2.0], &[0, 0, 1, 0, 0], 2);
+        assert_eq!(r, [(4, 5)]);
+        assert_eq!(
+            note,
+            format!(
+                "calm: punch-in placed on slots 4-5 (4.0 s, 4 hits); {}",
+                punch_in::no_hits(1, 2, 2, &[0, 1])
+            )
+        );
+        // Alone, that stretch places nothing, and the note says why.
+        let (r, note) = punch_calm(&[0.4, 0.4], &[0, 0], 2);
+        assert!(r.is_empty());
+        assert_eq!(
+            note,
+            format!(
+                "calm: punch-in not placed: {}",
+                punch_in::no_hits(1, 2, 2, &[0, 1])
+            )
+        );
+        // A stretch where only its first slot gets a hit is placed whole;
+        // the render plays the other as filmed.
+        let (r, note) = punch_calm(&[2.0, 0.4], &[0, 0], 2);
+        assert_eq!(r, [(1, 2)]);
+        assert_eq!(note, "calm: punch-in placed on slots 1-2 (2.4 s, 1 hit)");
+    }
+
+    #[test]
+    fn a_punch_in_never_covers_a_slot_carrying_another_effect() {
+        // Slots 4-6 carry a shape-split, its inner joints cuts.
+        let mut s = slots(&[1.0; 10]);
+        s[4].transition_in = Transition::Cut;
+        s[5].transition_in = Transition::Cut;
+        let grid = beat_grid(0.5, 20.0);
+        let split = EffectUse {
+            effect: Effect::ShapeSplit(split()),
+            first: 4,
+            last: 6,
+            seed: 0,
+        };
+        let placed = [split];
+        let (uses, note) = place_punch_in(&s, &[0; 10], &placed, Some(&grid), 0, "calm", &punch(1));
+        assert_eq!(ranges(&uses), [(1, 3), (7, 10)]);
+        assert_eq!(
+            note,
+            "calm: punch-in placed on slots 1-3 (3.0 s, 3 hits) and 7-10 (4.0 s, 4 hits)"
+        );
+        let mut all = uses.clone();
+        all.extend(placed.iter().cloned());
+        let spans = reel::effect_spans(&s);
+        eidetic_render::effects::check(&all, &spans).unwrap();
+        eidetic_render::effects::check_beats(&all, Some(&grid), &spans).unwrap();
+        for i in 1..=10 {
+            let n = all
+                .iter()
+                .filter(|u| (u.first..=u.last).contains(&i))
+                .count();
+            assert!(n <= 1, "slot {i} carries {n} effects");
+        }
+
+        // A section whose every slot is taken gets none.
+        let (uses, note) = place_punch_in(
+            &s,
+            &[1, 1, 1, 0, 0, 0, 1],
+            &placed,
+            Some(&grid),
+            0,
+            "drop",
+            &punch(1),
+        );
+        assert!(uses.is_empty());
+        assert_eq!(
+            note,
+            "drop: punch-in not placed: every slot of this section already carries another effect"
+        );
+    }
+
+    #[test]
+    fn without_music_a_punch_in_is_not_placed() {
+        let s = slots(&[2.0; 4]);
+        let (uses, note) = place_punch_in(&s, &[0; 4], &[], None, 0, "calm", &punch(2));
+        assert!(uses.is_empty());
+        assert_eq!(
+            note,
+            format!("calm: punch-in not placed: {}", punch_in::NO_GRID)
+        );
+        assert!(note.contains("music"), "{note}");
+        let (uses, note) = place_punch_in(&s, &[1; 4], &[], Some(&[1.0]), 0, "calm", &punch(2));
+        assert!(uses.is_empty());
+        assert_eq!(
+            note,
+            "calm: punch-in not placed: no slot of the reel is in this section"
+        );
+    }
+
+    /// The postcard starter's sections, as planning fills them.
+    fn postcard() -> Vec<Planned> {
+        let bytes = std::fs::read(repo_root().join("recipes/postcard.json")).unwrap();
+        plan(&parse(&bytes).unwrap(), &BTreeMap::new()).unwrap()
+    }
+
+    #[test]
+    fn the_postcard_places_its_split_punch_ins_and_text_in_slot_order() {
+        let sections = postcard();
+        // Opening, calm, the drop's short shots, calm again, a closing of
+        // two-beat slots; a beat every 0.5 s.
+        let section_of = [0, 1, 1, 2, 2, 2, 2, 1, 1, 3, 3];
+        let fresh = slots(&[2.0, 2.0, 2.0, 0.8, 0.8, 0.8, 0.8, 2.0, 2.0, 1.0, 1.0]);
+        let at = places(&[Some("Goa"); 11]);
+        let grid = beat_grid(0.5, 30.0);
+        let mut s = fresh.clone();
+        let (placed, notes) = place_effects(
+            &mut s,
+            &section_of,
+            &sections,
+            &at,
+            reel::Fit::Auto,
+            None,
+            Some(&grid),
+            |_, _, _| Ok(()),
+        );
+        let got: Vec<_> = placed
+            .iter()
+            .map(|u| (u.effect.kind(), u.first, u.last))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (EffectKind::TextBehindSubject, 1, 1),
+                (EffectKind::PunchIn, 2, 3),
+                (EffectKind::ShapeSplit, 4, 7),
+                (EffectKind::PunchIn, 8, 9),
+                (EffectKind::PunchIn, 10, 11),
+            ]
+        );
+        assert_eq!(
+            notes,
+            [
+                "opening: text-behind-subject \"Goa\" placed on slot 1 (Goa)",
+                "calm: punch-in placed on slots 2-3 (4.0 s, 2 hits) and 8-9 (4.0 s, 4 hits)",
+                "drop: shape-split placed on slots 4-7 (3.2 s); 3 joint(s) inside it became cuts",
+                "closing: punch-in placed on slots 10-11 (2.0 s, 4 hits)",
+            ]
+        );
+        // What add_effect checks accepts them, and no slot carries two.
+        let spans = reel::effect_spans(&s);
+        eidetic_render::effects::check(&placed, &spans).unwrap();
+        eidetic_render::effects::check_beats(&placed, Some(&grid), &spans).unwrap();
+        for i in 1..=s.len() {
+            let n = placed
+                .iter()
+                .filter(|u| (u.first..=u.last).contains(&i))
+                .count();
+            assert_eq!(n, 1, "slot {i} carries {n} effects");
+        }
+        // Only the split's inner joints changed.
+        let (was, now) = (joints(&fresh), joints(&s));
+        for i in 0..s.len() {
+            assert_eq!(
+                now[i],
+                was[i] || (4..=6).contains(&i),
+                "joint into slot {}",
+                i + 1
+            );
+        }
+
+        // With effects off, nothing is placed, and each ask says why.
+        let mut s = fresh.clone();
+        let (placed, notes) = place_effects(
+            &mut s,
+            &section_of,
+            &sections,
+            &at,
+            reel::Fit::Auto,
+            Some("no engine"),
+            Some(&grid),
+            |_, _, _| panic!("nothing is checked when effects are off"),
+        );
+        assert!(placed.is_empty());
+        assert_eq!(
+            notes,
+            [
+                "opening: text-behind-subject not placed: no engine",
+                "calm: punch-in not placed: no engine",
+                "drop: shape-split not placed: no engine",
+                "closing: punch-in not placed: no engine",
+            ]
+        );
+        assert_eq!(joints(&s), joints(&fresh));
     }
 }
