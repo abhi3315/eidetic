@@ -472,7 +472,8 @@ impl Signals {
     /// Would render letterboxed or pillarboxed: its picture's orientation
     /// differs from the frame's and the slot it would become is fitted
     /// inside (blur or pad), not cover-cropped. Choosers take it after
-    /// every shot that fills the frame, short of a repeat.
+    /// every sure shot that fills the frame, ahead of a shot whose
+    /// orientation is in doubt and of a repeat.
     pub fn is_misfit(&self, asset: AssetId) -> bool {
         self.misfits.contains(&asset)
     }
@@ -2095,7 +2096,8 @@ pub fn fill_note(slots: &[Slot], fit: Fit, frame: (u32, u32)) -> Option<String> 
     };
     Some(format!(
         "{n} slot(s) are {shots} shots in a {reel} reel and render {boxed}: their queries \
-         matched no other {reel} shot the reel could use (marked in the cut list)"
+         matched no other {reel} shot the reel could use, apart from any in doubt of being \
+         sideways (marked in the cut list)"
     ))
 }
 
@@ -3040,10 +3042,11 @@ fn order_by_time(hits: &mut [Option<&SearchResult>], spans: &[Span], keep: &[usi
 /// filled from its section's pool (after [`strong_prefix`]), valued by rank
 /// plus the section's motion and face leanings, with one diversity rule
 /// across the whole reel ([`pick`]: no moment twice, repeats only under
-/// scarcity, a shot that would not fill the frame only when the section's
-/// own pool has no other unused shot). A section whose pool runs dry takes
-/// the best unused shot of any pool. The reel stops early only when the pools together hold fewer
-/// distinct moments than there are spans.
+/// scarcity, a shot that would not fill the frame only once the section's
+/// own pool has no other unused sure shot that fills it). A section whose
+/// pool runs dry takes the best unused shot of any pool. The reel stops
+/// early only when the pools together hold fewer distinct moments than
+/// there are spans.
 pub fn plan_sections(p: &SectionPlan<'_>) -> Vec<Slot> {
     let strong: Vec<&[SearchResult]> = p.pools.iter().map(|r| strong_prefix(r)).collect();
     let base: Vec<Vec<f64>> = strong.iter().map(|s| rank_values(s)).collect();
@@ -4274,7 +4277,8 @@ mod tests {
             fill_note(&slots, Fit::Auto, PORTRAIT).as_deref(),
             Some(
                 "2 slot(s) are landscape shots in a portrait reel and render letterboxed: their \
-                 queries matched no other portrait shot the reel could use (marked in the cut list)"
+                 queries matched no other portrait shot the reel could use, apart from any in \
+                 doubt of being sideways (marked in the cut list)"
             )
         );
         let marks: Vec<Option<String>> = slots

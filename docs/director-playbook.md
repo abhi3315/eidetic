@@ -323,11 +323,12 @@ opening and a shape-split on the drop.
   cover-cropped on a face renders letterboxed, as a strip over a blurred
   copy of itself (or between black bars under `pad`); a portrait shot in a
   landscape reel renders pillarboxed. The planner prefers shots that fill
-  the frame: such a shot is taken only when its section's pool (the
-  prompt's hits, for a prompt reel) has no other unused shot, after shots
-  whose orientation is in doubt and before repeats. Whatever is left is
-  marked in the cut list (`[landscape shot letterboxed over a blurred
-  fill]`, `fills_frame: false`) and counted in one plan note: the queries
+  the frame: such a shot is taken only once its section's pool (the
+  prompt's hits, for a prompt reel) has no other unused shot that fills
+  it, apart from shots whose orientation is in doubt, which come after it,
+  as do repeats. Whatever is left is marked in the cut list (`[landscape
+  shot letterboxed over a blurred fill]`, `fills_frame: false`) and
+  counted in one plan note: the queries
   found nothing better, so swap with a query that names a portrait
   subject, or accept the strip. Under `cover` only faceless photos in music
   and recipe reels (`photo_scenic`, always blur-filled) can still
