@@ -2969,7 +2969,9 @@ async fn check_cutouts(
                         Ok(fractions)
                     })
                 }
-                other => unreachable!("{} draws no cutout", other.kind()),
+                Effect::Title(_) | Effect::ShapeSplit(_) => {
+                    unreachable!("cutout_uses holds only effects that draw a cutout")
+                }
             };
             checked.map_err(|e| {
                 anyhow::anyhow!("{op}: {}: {e:#}; nothing was changed", fx[k].name(k + 1))

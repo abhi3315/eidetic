@@ -109,7 +109,8 @@ impl EffectKind {
 
     /// Whether the effect draws its slot's person cutout: its slot must be
     /// cover-framed, its footage is matted, and its segment carries a
-    /// foreground clip.
+    /// foreground clip. A cutout effect covers exactly one slot
+    /// ([`EffectKind::limits`]), which [`cutout_uses`] relies on.
     pub fn cutout(self) -> bool {
         match self {
             EffectKind::TextBehindSubject | EffectKind::SubjectPop => true,

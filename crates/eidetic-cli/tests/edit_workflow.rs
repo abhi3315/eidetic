@@ -5611,15 +5611,67 @@ fn subject_pop_treats_the_background_and_keeps_the_person_identically_twice() {
             }
         }
     }
-    // In slot 1 the frame is the shot's.
-    let (a, b7) = (frame_rgb(&dim, 7), frame_rgb(&plain, 7));
-    let off = a
-        .iter()
-        .zip(&b7)
-        .map(|(x, y)| f64::from(x.abs_diff(*y)))
-        .sum::<f64>()
-        / a.len() as f64;
-    assert!(off < 3.0, "frame 7 differs from the shot by {off:.2}");
+    // In slot 1, before the treated copy fades in, and in slot 3, after it
+    // has, the frame is the shot's.
+    for n in [7, 70] {
+        let (a, b) = (frame_rgb(&dim, n), frame_rgb(&plain, n));
+        let off = a
+            .iter()
+            .zip(&b)
+            .map(|(x, y)| f64::from(x.abs_diff(*y)))
+            .sum::<f64>()
+            / a.len() as f64;
+        assert!(off < 3.0, "frame {n} differs from the shot by {off:.2}");
+    }
+}
+
+/// club-busy.mp4 holds almost no person, so the render refuses a
+/// subject-pop over it with the frame's time and writes no reel. The
+/// project is written directly, so no edit's sampled check stands in front
+/// of the render's.
+#[test]
+fn a_subject_pop_over_no_person_is_refused_by_the_render() {
+    let Some(engine_dir) = test_engine() else {
+        return;
+    };
+    let Some((models, fixtures)) = matte_setup() else {
+        return;
+    };
+    let home = scratch();
+    let dir = home.path();
+    let club = fixtures.join("club-busy.mp4");
+    let project = write_project(
+        dir,
+        (1080, 1920),
+        "cover",
+        &[clip_slot(&club, 1.5, json!("cut"))],
+    );
+    let mut v = saved(&project);
+    v["version"] = json!(6);
+    v["effects"] = json!([{"effect": "subject-pop", "version": 1, "first": 1, "last": 1,
+                           "params": {"background": "dim"}}]);
+    std::fs::write(&project, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    let cache = engine_dir.parent().expect("an engine dir has a parent");
+    let mut mcp = Mcp::start_env(
+        dir,
+        &[],
+        &[
+            ("EIDETIC_CACHE_DIR", cache),
+            ("EIDETIC_MODELS_CACHE", &models),
+        ],
+    );
+    let err = mcp
+        .call(
+            "render",
+            json!({"project": project.to_str().unwrap(), "engine": "hyperframes"}),
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("effect 1 (subject-pop over slots 1-1): no person at "),
+        "{err}"
+    );
+    assert!(!dir.join("reel.mp4").exists(), "a reel was written");
+    assert!(render_litter(dir).is_empty(), "{:?}", render_litter(dir));
 }
 
 // -- planning from a recipe (needs ffmpeg and a cached SigLIP base) ----------

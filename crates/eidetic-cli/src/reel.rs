@@ -1322,16 +1322,26 @@ pub fn render(
             let size = (width, height);
             let (back, path, under) = match &fx[k].effect {
                 Effect::TextBehindSubject(p) => {
-                    let (back, path, head_top) =
-                        cutout(ffmpeg, seg, secs, &who, size, matte, band_of, |bands| {
+                    let (back, path, head_top) = cutout(
+                        ffmpeg,
+                        seg,
+                        secs,
+                        &who,
+                        size,
+                        matte,
+                        |_, frame, mask| ControlFlow::Continue(band_of(frame, mask)),
+                        |bands| {
                             text_behind::check_shot(bands, p, size)
                                 .map(|pl| pl.head_top)
                                 .map_err(|r| r.to_string())
-                        })?;
+                        },
+                    )?;
                     (back, path, compose::Under::Text { head_top })
                 }
                 Effect::SubjectPop(p) => {
-                    // The shot is checked before anything is treated.
+                    // The shot is checked before anything is treated; each
+                    // frame is judged alone, so the first refused one
+                    // refuses the shot and the rest need no matte.
                     let (back, path, ()) = cutout(
                         ffmpeg,
                         seg,
@@ -1339,14 +1349,22 @@ pub fn render(
                         &who,
                         size,
                         matte,
-                        |_, mask| subject_pop::person_fraction(mask.as_raw()),
+                        |at, _, mask| {
+                            let f = subject_pop::person_fraction(mask.as_raw());
+                            match subject_pop::check_frame(at, f) {
+                                Ok(()) => ControlFlow::Continue(f),
+                                Err(_) => ControlFlow::Break(f),
+                            }
+                        },
                         |fractions| subject_pop::check_shot(fractions).map_err(|r| r.to_string()),
                     )?;
                     let treated = treat_segment(ffmpeg, seg, p, size, secs.1)
                         .with_context(|| format!("{who}: ffmpeg could not treat the background"))?;
                     (back, path, compose::Under::Treated(treated))
                 }
-                other => unreachable!("{} draws no cutout", other.kind()),
+                Effect::Title(_) | Effect::ShapeSplit(_) => {
+                    unreachable!("cutout_uses holds only effects that draw a cutout")
+                }
             };
             matte = back;
             cutouts[i] = Some(compose::Foreground { path, under });
@@ -2524,12 +2542,13 @@ fn slot_frames<S: Send + 'static, T: Send + 'static>(
 /// The cutout of the person over the prepared segment `seg` (`secs`: the
 /// slot's visible seconds and the segment's rendered ones), for the use
 /// `who`: decode every frame, matte it (into a mask dir beside the
-/// segment) and `measure` the visible ones with their mattes; `judge` the
-/// shot over all of them (seconds into the slot and measure); then encode
-/// the segment's own colour with the matte as alpha into `seg_NNN-fg.webm`
-/// (VP9, yuva420p, BT.709) and remove the masks. Hands the model back with
-/// the cutout's path and what `judge` returned. Refusals name the slot, the
-/// use and the reason.
+/// segment) and `measure` the visible ones (seconds into the slot, frame,
+/// matte); `judge` the shot over all of them (seconds and measure); then
+/// encode the segment's own colour with the matte as alpha into
+/// `seg_NNN-fg.webm` (VP9, yuva420p, BT.709) and remove the masks. A
+/// measure that breaks stops the matting there: it marks a frame `judge`
+/// must refuse. Hands the model back with the cutout's path and what
+/// `judge` returned. Refusals name the slot, the use and the reason.
 #[allow(clippy::too_many_arguments)]
 fn cutout<M: Send + 'static, R>(
     ffmpeg: &Path,
@@ -2538,7 +2557,9 @@ fn cutout<M: Send + 'static, R>(
     who: &str,
     size: (u32, u32),
     matte: PersonMatte,
-    mut measure: impl FnMut(&image::RgbImage, &image::GrayImage) -> M + Send + 'static,
+    mut measure: impl FnMut(f64, &image::RgbImage, &image::GrayImage) -> ControlFlow<M, M>
+    + Send
+    + 'static,
     judge: impl FnOnce(&[(f64, M)]) -> std::result::Result<R, String>,
 ) -> Result<(PersonMatte, PathBuf, R)> {
     let masks = seg.with_extension("mask");
@@ -2562,12 +2583,13 @@ fn cutout<M: Send + 'static, R>(
             let mut matte = matte;
             let mut buf = vec![0u8; (w * h * 3) as usize];
             let mut measures = Vec::new();
-            // A matting failure stops the matting, not the read: the
-            // decoder is drained so it ends cleanly and the error is ours.
+            // A matting failure or a break stops the matting, not the read:
+            // the decoder is drained so it ends cleanly and any error is ours.
             let mut failed: Option<(usize, String)> = None;
+            let mut stopped = false;
             let mut n = 0;
             while read_frame(&mut out, &mut buf)? {
-                if failed.is_none() {
+                if !stopped {
                     let frame = image::RgbImage::from_raw(w, h, buf.clone())
                         .expect("a frame buffer holds w*h*3 bytes");
                     let saved = matte
@@ -2580,19 +2602,29 @@ fn cutout<M: Send + 'static, R>(
                         });
                     match saved {
                         Ok(mask) if n < visible => {
-                            measures.push((n as f64 / 30.0, measure(&frame, &mask)))
+                            let at = n as f64 / 30.0;
+                            match measure(at, &frame, &mask) {
+                                ControlFlow::Continue(m) => measures.push((at, m)),
+                                ControlFlow::Break(m) => {
+                                    measures.push((at, m));
+                                    stopped = true;
+                                }
+                            }
                         }
                         Ok(_) => {}
-                        Err(e) => failed = Some((n, e)),
+                        Err(e) => {
+                            failed = Some((n, e));
+                            stopped = true;
+                        }
                     }
                 }
                 n += 1;
             }
-            Ok((matte, measures, failed))
+            Ok((matte, measures, failed, stopped))
         },
     )
     .with_context(|| format!("{who}: ffmpeg could not decode {}", seg.display()))?;
-    let (matte, measures, failed) = decoded.stdout;
+    let (matte, measures, failed, stopped) = decoded.stdout;
     if let Some((n, e)) = failed {
         bail!("{who}: matting frame {n} of {}: {e}", seg.display());
     }
@@ -2602,6 +2634,11 @@ fn cutout<M: Send + 'static, R>(
         seg.display()
     );
     let judged = judge(&measures).map_err(|r| anyhow::anyhow!("{who}: {r}"))?;
+    // The masks after a break were never made.
+    anyhow::ensure!(
+        !stopped,
+        "{who}: the matting stopped at a frame the shot check passed"
+    );
     let cutout = encode_cutout(ffmpeg, seg, &masks, rendered)
         .with_context(|| format!("{who}: ffmpeg could not encode the cutout"))?;
     std::fs::remove_dir_all(&masks).with_context(|| format!("remove {}", masks.display()))?;

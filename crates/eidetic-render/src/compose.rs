@@ -297,11 +297,14 @@ fn validate(t: &Timeline) -> Result<()> {
                     ));
                 }
             }
-            _ => {
+            (effects::Effect::TextBehindSubject(_) | effects::Effect::SubjectPop(_), _) => {
                 return invalid(format!(
                     "segment {n} is under {name}, but its foreground clip was made for another \
                      effect"
                 ));
+            }
+            (effects::Effect::Title(_) | effects::Effect::ShapeSplit(_), _) => {
+                unreachable!("cutout_uses holds only effects that draw a cutout")
             }
         }
     }
@@ -518,26 +521,29 @@ fn effect_parts(t: &Timeline) -> EffectParts {
                 "height": t.height,
                 "safe": safe,
             });
-            if let effects::Effect::ShapeSplit(p) = &u.effect {
-                let (extra, markup) = shape_split_parts(t, &starts, k, u, p, &mut notes);
-                for (key, value) in extra {
-                    v[key] = value;
+            match &u.effect {
+                effects::Effect::Title(_) => {}
+                effects::Effect::ShapeSplit(p) => {
+                    let (extra, markup) = shape_split_parts(t, &starts, k, u, p, &mut notes);
+                    for (key, value) in extra {
+                        v[key] = value;
+                    }
+                    groups.push((k, markup));
                 }
-                groups.push((k, markup));
-            }
-            if let effects::Effect::TextBehindSubject(p) = &u.effect {
-                let i = u.first - 1;
-                let (extra, markup) = text_behind_parts(t, k, p, &t.segments[i]);
-                for (key, value) in extra {
-                    v[key] = value;
+                effects::Effect::TextBehindSubject(p) => {
+                    let i = u.first - 1;
+                    let (extra, markup) = text_behind_parts(t, k, p, &t.segments[i]);
+                    for (key, value) in extra {
+                        v[key] = value;
+                    }
+                    inside.push((i, markup));
                 }
-                inside.push((i, markup));
-            }
-            if let effects::Effect::SubjectPop(_) = &u.effect {
-                let i = u.first - 1;
-                v["fade_at"] = serde_json::json!(effects::subject_pop::FADE_AT);
-                v["fade_secs"] = serde_json::json!(effects::subject_pop::FADE_SECS);
-                inside.push((i, subject_pop_host(k, i, starts[i], &t.segments[i])));
+                effects::Effect::SubjectPop(_) => {
+                    let i = u.first - 1;
+                    v["fade_at"] = serde_json::json!(effects::subject_pop::FADE_AT);
+                    v["fade_secs"] = serde_json::json!(effects::subject_pop::FADE_SECS);
+                    inside.push((i, subject_pop_host(k, i, starts[i], &t.segments[i])));
+                }
             }
             v
         })

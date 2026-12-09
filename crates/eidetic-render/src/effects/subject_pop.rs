@@ -168,14 +168,13 @@ pub fn person_fraction(matte: &[u8]) -> f64 {
 /// The least share of the frame the person must cover. club-busy.mp4 reads
 /// about 0.06% under its stage light (the matte finds almost no one), a
 /// speck that would pop nothing; 2% is a small figure in a wide shot.
-/// selfie-sky.mp4's share is to be measured with the gated
-/// `the_subject_pop_check_accepts_the_selfie_on_every_frame` test, which
-/// prints it.
+/// selfie-sky.mp4 reads 14.8-35.1% over its frames (printed by the gated
+/// `the_subject_pop_check_accepts_the_selfie_on_every_frame` test).
 pub const MIN_PERSON: f64 = 0.02;
 /// The most share of the frame the person may cover: past it too little
 /// background is left for the treatment to show. A synthetic 540x960
-/// person (head and shoulders to the frame's bottom) covers about 25%;
-/// selfie-sky.mp4's close selfie is to be measured with the same gated test.
+/// person (head and shoulders to the frame's bottom) covers about 25%, and
+/// selfie-sky.mp4's close selfie at most 35.1%.
 pub const MAX_PERSON: f64 = 0.85;
 
 /// Why a shot cannot take a subject-pop.
