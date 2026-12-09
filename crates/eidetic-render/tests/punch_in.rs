@@ -1,7 +1,7 @@
 //! A punch-in through the real engine: a three-slot reel of a high-contrast
 //! test pattern, rendered without the effect and twice with a punch-in over
-//! slot 2. The frames before its hit and every frame outside slot 2 match
-//! the render without it, a frame just after the hit is the pattern zoomed
+//! slot 2. The frames before its hit match the render without it to the
+//! bit, slot 3 matches it within the encoder's noise, a frame just after the hit is the pattern zoomed
 //! about the slot's face, and the two renders are frame-identical.
 //!
 //! Its own test binary: `tests/engine.rs` SIGKILLs every engine process
@@ -125,7 +125,8 @@ fn a_punch_in_zooms_slot_two_about_its_face_and_leaves_every_other_frame_alone()
             .unwrap_or_else(|e| panic!("render {name}: {e}"));
         out
     };
-    let without = framemd5(ffmpeg, &render(&plain, "plain"));
+    let plain_out = render(&plain, "plain");
+    let without = framemd5(ffmpeg, &plain_out);
     let first = render(&punched, "punched-1");
     let with = framemd5(ffmpeg, &first);
     assert_eq!(with.len(), 4 * FPS as usize, "{with:?}");
@@ -134,22 +135,37 @@ fn a_punch_in_zooms_slot_two_about_its_face_and_leaves_every_other_frame_alone()
         framemd5(ffmpeg, &render(&punched, "punched-2")),
         "two renders of the same punch-in differ"
     );
-    // Slot 1, slot 2 before its hit (frame 60 is the hit's instant, still
-    // 1x), and slot 3: the footage as it plays without the effect.
-    for n in (0..60).chain(90..with.len()) {
+    // Slot 1 and slot 2 before its hit (frame 60 is the hit's instant, still
+    // 1x): the footage as it plays without the effect, to the bit.
+    for n in 0..60 {
         assert_eq!(
             md5(&with[n]),
             md5(&without[n]),
             "frame {n} differs from the render without the effect"
         );
     }
+    // Slot 3 is the same picture too, but not the same bits: the encoder
+    // codes it after a different slot 2, so it may land a level or two off.
+    let (plain_gray, punched_gray) = (gray_frames(ffmpeg, &plain_out), gray_frames(ffmpeg, &first));
+    for n in 90..with.len() {
+        let off = plain_gray[n]
+            .iter()
+            .zip(&punched_gray[n])
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            off <= 4,
+            "frame {n} is {off} levels off the render without the effect"
+        );
+    }
     // 0.1 s after the hit, past its 0.08 s snap: every mark has moved
     // outward from the origin by the scale.
     let (ox, oy) = (FOCUS * f64::from(W), FACE_Y / 100.0 * f64::from(H));
-    let frame = gray_frame(ffmpeg, &first, 63);
+    let frame = &punched_gray[63];
     for (x, y) in MARKS {
         let want = (ox + SCALE * (x - ox), oy + SCALE * (y - oy));
-        let got = centroid(&frame, want, MARK)
+        let got = centroid(frame, want, MARK)
             .unwrap_or_else(|| panic!("no mark near {want:?} (was at {x}, {y})"));
         assert!(
             (got.0 - want.0).abs() <= 2.0 && (got.1 - want.1).abs() <= 2.0,
@@ -217,16 +233,21 @@ fn md5(line: &str) -> &str {
     line.rsplit(',').next().unwrap_or(line).trim()
 }
 
-/// Frame `n` of `video` as 8-bit gray, `W`x`H`.
-fn gray_frame(ffmpeg: &Path, video: &Path, n: u32) -> Vec<u8> {
+/// Every frame of `video` as 8-bit gray, `W`x`H`.
+fn gray_frames(ffmpeg: &Path, video: &Path) -> Vec<Vec<u8>> {
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-v", "error", "-i"])
         .arg(video)
-        .args(["-vf", &format!("select=eq(n\\,{n})"), "-frames:v", "1"])
         .args(["-f", "rawvideo", "-pix_fmt", "gray", "-"]);
     let out = subprocess::run(&mut cmd, video, TOOL_DEADLINE).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(out.stdout.len(), (W * H) as usize, "frame {n}");
-    out.stdout
+    let size = (W * H) as usize;
+    assert_eq!(
+        out.stdout.len() % size,
+        0,
+        "{} bytes of gray",
+        out.stdout.len()
+    );
+    out.stdout.chunks(size).map(<[u8]>::to_vec).collect()
 }
 
 /// The centroid of the bright pixels within `reach` px of `near`, if any.
