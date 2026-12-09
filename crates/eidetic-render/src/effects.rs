@@ -111,9 +111,7 @@ impl EffectKind {
         }
     }
 
-    /// A punch-in is an overlay: it zooms each slot's own footage inside its
-    /// panel and composes nothing, so its joints stay free and its slots
-    /// need no holds.
+    /// How the effect relates to the slots it covers.
     pub fn role(self) -> Role {
         match self {
             EffectKind::Title

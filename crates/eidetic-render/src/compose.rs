@@ -88,8 +88,7 @@ pub struct Segment {
     /// cut, as in the ffmpeg engine.
     pub joint: Joint,
     /// Where the subject sits across the prepared frame (0..1 of its
-    /// width), for effects that place faces ([`EffectKind::places_faces`]:
-    /// a shape-split keeps it inside a shape, a punch-in zooms about it);
+    /// width), for effects that place faces ([`EffectKind::places_faces`]);
     /// None = unknown.
     pub focus: Option<f64>,
     /// The cutout of the person over this segment, for an effect over it

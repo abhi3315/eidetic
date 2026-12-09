@@ -1191,13 +1191,16 @@ pub fn effect_spans<'a>(
 /// effects-engine render keeps its `comp-*` composition under
 /// `<cache_dir>/render/`, named in the error and safe to delete. There the
 /// slots of a covering effect's range are prepared to play until the effect
-/// covers them, the faces in them are placed for the effect, and the
-/// music's tail fade is drawn in the composition.
+/// covers them, the faces in the slots of an effect that places them
+/// ([`panel_focus`]) are found, and the music's tail fade is drawn in the
+/// composition. `audio`'s beat grid ([`Music::beats`]) is what a punch-in
+/// zooms on: without one, a punch-in is refused before any segment is
+/// encoded.
 ///
 /// Returns notes on what the effects could not do as asked (a face a
-/// shape-split could not keep inside its shape) and, with `audio`, one
-/// giving the music's measured level and whether, and in which loudnorm
-/// mode, it was normalised.
+/// shape-split could not keep inside its shape, a punch-in's slot with no
+/// hit) and, with `audio`, one giving the music's measured level and
+/// whether, and in which loudnorm mode, it was normalised.
 ///
 /// A text-behind-subject's or subject-pop's slot must be cover-framed
 /// ([`require_cover`]); its segment is matted frame by frame with the
@@ -2105,10 +2108,9 @@ fn picture_size(
 
 /// Where each slot's face lands across a `size` frame (see
 /// [`frame_focus`]), for the slots of an effect in `fx` that places faces
-/// ([`EffectKind::places_faces`](eidetic_render::effects::EffectKind::places_faces):
-/// a shape-split keeps them inside its shapes, a punch-in zooms about
-/// them); None elsewhere. `probes` are the slots' probes, for a picture
-/// size no recorded geometry gives.
+/// ([`EffectKind::places_faces`](eidetic_render::effects::EffectKind::places_faces));
+/// None elsewhere. `probes` are the slots' probes, for a picture size no
+/// recorded geometry gives.
 fn panel_focus(
     slots: &[Slot],
     probes: &[Option<eidetic_ingest::video::VideoProbe>],

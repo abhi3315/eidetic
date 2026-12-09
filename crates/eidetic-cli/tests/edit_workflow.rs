@@ -4510,6 +4510,73 @@ fn an_effects_render_holds_each_covered_slot_and_fades_in_the_composition() {
     std::fs::remove_dir_all(&kept).unwrap();
 }
 
+/// A punch-in render hands the engine the hits of the project's stored
+/// grid as is (already on the reel's timeline, the music starting 1.1 s
+/// into the track), and one without a grid is refused before any segment
+/// is encoded. The failing stub keeps the composition to read.
+#[test]
+fn a_punch_in_render_zooms_on_the_stored_grid_and_needs_one() {
+    if eidetic_ingest::video::ffmpeg().is_none() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let home = scratch();
+    let dir = home.path();
+    let clips = solid_clips(dir);
+    let slots: Vec<SlotSpec> = (0..4)
+        .map(|i| clip_slot(&clips[i], 1.0, json!("cut")))
+        .collect();
+    let project = write_project(dir, (320, 180), "pad", &slots);
+    let track = dir.join("track.wav");
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=44100:duration=8",
+        track.to_str().unwrap(),
+    ]);
+    let mut v = saved(&project);
+    v["version"] = json!(7);
+    v["audio"] = json!(track);
+    v["audio_start"] = json!(1.1);
+    v["grid"] = json!({"bpm": 120.0, "beats": [0.25, 0.75, 1.25, 1.75, 2.25, 2.75, 3.25, 3.75],
+                       "downbeats": [], "high_energy": []});
+    v["effects"] = json!([{"effect": "punch-in", "version": 1, "first": 2, "last": 3,
+                           "params": {"every": 1}}]);
+    std::fs::write(&project, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    stub_engine(dir, "process.exit(3);\n");
+
+    let mut mcp = Mcp::start(dir);
+    let render = |mcp: &mut Mcp| {
+        mcp.call(
+            "render",
+            json!({"project": project.to_str().unwrap(), "engine": "hyperframes"}),
+        )
+        .unwrap_err()
+    };
+    let err = render(&mut mcp);
+    let kept = kept_composition(&err);
+    let html = std::fs::read_to_string(kept.join("index.html")).unwrap();
+    let at = html.find("const FX=").expect("no FX in the page") + "const FX=".len();
+    let end = at + html[at..].find(";\nconst FXS=").unwrap();
+    let fx: Value = serde_json::from_str(&html[at..end]).unwrap();
+    let hits: Vec<&Value> = fx[0]["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| &s["hits"])
+        .collect();
+    // Slots 2 and 3 play at reel 1-2 s and 2-3 s: every beat after each cut.
+    assert_eq!(hits, [&json!([1.25, 1.75]), &json!([2.25, 2.75])], "{html}");
+    std::fs::remove_dir_all(&kept).unwrap();
+
+    v["grid"] = Value::Null;
+    std::fs::write(&project, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    let err = render(&mut mcp);
+    assert!(err.contains("this reel has no beat grid"), "{err}");
+    assert_eq!(render_dir_listing(dir), Vec::<String>::new());
+}
+
 #[cfg(unix)]
 #[test]
 fn ctrl_c_kills_an_effects_render_and_publishes_nothing() {

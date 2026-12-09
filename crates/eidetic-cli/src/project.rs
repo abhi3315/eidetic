@@ -2698,11 +2698,11 @@ pub async fn apply_ops(
     }
 
     // Effects, in original slot numbers, then carried through the drops and
-    // the reorder. Every length is final here (swaps keep them), so the
-    // effects are checked against the edited cut list before a swap loads
-    // anything: the ranges first, which is all the carrying needs, then the
-    // limits on the result, so a drop in the same batch can bring a range
-    // back inside them.
+    // the reorder. They are checked against the edited cut list before a
+    // swap loads anything: the ranges first, which is all the carrying
+    // needs, then the limits on the result, so a drop in the same batch can
+    // bring a range back inside them. A swap to a shorter clip shortens its
+    // slot, so the final cut list is checked again below.
     // Each effect with the op that set or added it in this edit: those
     // uses keep their params where anchoring would fit them, and their
     // footage is sampled below.
@@ -2836,7 +2836,8 @@ pub async fn apply_ops(
                 &focus,
             );
             // A swap replaces the footage, not the edit decision: the
-            // slot keeps its joint (and its length, above).
+            // slot keeps its joint (and its length, above, unless the clip
+            // is shorter).
             slot.transition_in = old.transition_in;
             let mut geometry_for = std::collections::HashMap::new();
             geometry_for.insert(hit.id, hit.storage_path.clone());
@@ -2883,13 +2884,15 @@ pub async fn apply_ops(
     if let Some(look) = look {
         proj.look = look;
     }
-    // On the final cut list, every edit: a retime anywhere moves the later
-    // slots against the beats, and a swap to a shorter clip shortens its
-    // slot.
+    // On the final cut list, every edit: a swap to a shorter clip shortens
+    // its slot, and a retime anywhere moves the later slots against the
+    // beats.
+    let spans = reel::effect_spans(&proj.slots);
+    effects::check(&proj.effects, &spans).map_err(refused)?;
     effects::check_beats(
         &proj.effects,
         proj.grid.as_ref().map(|g| g.beats.as_slice()),
-        &reel::effect_spans(&proj.slots),
+        &spans,
     )
     .map_err(|e| anyhow::anyhow!("{e}; nothing was changed"))?;
     check_cutouts(proj, config, &order, sampled).await?;
