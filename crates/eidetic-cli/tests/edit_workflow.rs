@@ -713,6 +713,97 @@ fn edit_reel_refuses_a_text_behind_subject_it_cannot_place() {
 }
 
 #[test]
+fn list_effects_offers_subject_pop() {
+    let home = scratch();
+    let mut mcp = Mcp::start(home.path());
+    let out = mcp.call("list_effects", json!({})).unwrap();
+    let pop = out["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == "subject-pop")
+        .unwrap_or_else(|| panic!("no subject-pop in {out}"))
+        .clone();
+    assert_eq!(pop["version"], 1);
+    assert_eq!(pop["kind"], "overlay");
+    assert_eq!(
+        (pop["slots"]["min"].clone(), pop["slots"]["max"].clone()),
+        (json!(1), json!(1))
+    );
+    assert_eq!(
+        (
+            pop["slot_secs"]["min"].clone(),
+            pop["slot_secs"]["max"].clone()
+        ),
+        (json!(1.0), json!(8.0))
+    );
+    let schema = &pop["params_schema"];
+    for field in ["background", "amount"] {
+        assert!(schema["properties"][field].is_object(), "{field}: {schema}");
+    }
+    assert_eq!(schema["additionalProperties"], json!(false), "{schema}");
+    let note = out["note"].as_str().unwrap();
+    assert!(note.contains("subject-pop"), "{note}");
+}
+
+/// add_effect subject-pop refusals over MCP: each names the field or the
+/// limit, the project file stays byte for byte as it was, and no model is
+/// loaded (the framing and params are refused before any footage is
+/// sampled).
+#[test]
+fn edit_reel_refuses_a_subject_pop_it_cannot_place() {
+    let home = scratch();
+    let dir = home.path();
+    let clip = dir.join("clip.mp4");
+    let slots: Vec<SlotSpec> = [2.0, 0.5, 3.0]
+        .iter()
+        .map(|&secs| clip_slot(&clip, secs, json!("cut")))
+        .collect();
+    // Landscape and auto: video slots are padded.
+    let project = write_project(dir, (1920, 1080), "auto", &slots);
+    let mut mcp = Mcp::start(dir);
+    let before = std::fs::read(&project).unwrap();
+    let add = |first: usize, last: usize, params: Value| {
+        json!([{"op": "add_effect", "effect": "subject-pop", "first": first,
+                "last": last, "params": params}])
+    };
+    for (ops, want) in [
+        (
+            add(1, 1, json!({})),
+            "effect 1 (subject-pop over slots 1-1): it needs a cover-framed slot, and slot 1 is \
+             framed pad",
+        ),
+        (
+            add(1, 2, json!({})),
+            "covers 2 slots (1-2); a subject-pop covers 1 to 1",
+        ),
+        (
+            add(2, 2, json!({})),
+            "slot 2 runs 0.50 s; a subject-pop's slots run 1 to 8 s",
+        ),
+        (
+            add(3, 3, json!({"amount": 2})),
+            "amount 2 is outside 0 to 1",
+        ),
+        (add(3, 3, json!({"halo": 1})), "unknown field `halo`"),
+        (
+            add(3, 3, json!({"background": "sepia"})),
+            "background: unknown variant `sepia`",
+        ),
+    ] {
+        let err = mcp
+            .call(
+                "edit_reel",
+                json!({"project": project.to_str().unwrap(), "ops": ops}),
+            )
+            .unwrap_err();
+        assert!(err.contains(want), "{ops}: {err}");
+        assert_eq!(std::fs::read(&project).unwrap(), before, "{ops} wrote");
+    }
+    assert_no_model_touched(dir);
+}
+
+#[test]
 fn edit_reel_adds_a_shape_split_and_keeps_its_inner_joints_cuts() {
     let home = scratch();
     let dir = home.path();
@@ -5174,7 +5265,8 @@ fn matte_setup() -> Option<(PathBuf, PathBuf)> {
     let model = eidetic_ml::matte::model_path(&models);
     if !model.is_file() {
         return skip(format!(
-            "no person-matte model at {} (adding a text-behind-subject fetches it)",
+            "no person-matte model at {} (adding a text-behind-subject or subject-pop fetches \
+             it)",
             model.display()
         ));
     }
@@ -5334,6 +5426,200 @@ fn text_behind_subject_puts_the_person_over_the_text_identically_twice() {
             "frame {n} has {extra} text pixels outside the slot"
         );
     }
+}
+
+/// Per pixel of a `w`x`h` mask, how many of `on`'s pixels lie in the
+/// square of side `2 r + 1` around it (clipped at the frame's edges).
+fn box_counts(on: &[bool], w: usize, h: usize, r: usize) -> Vec<usize> {
+    // A summed-area table, one row and column of zeros in front.
+    let mut sat = vec![0usize; (w + 1) * (h + 1)];
+    for y in 0..h {
+        for x in 0..w {
+            sat[(y + 1) * (w + 1) + x + 1] =
+                usize::from(on[y * w + x]) + sat[y * (w + 1) + x + 1] + sat[(y + 1) * (w + 1) + x]
+                    - sat[y * (w + 1) + x];
+        }
+    }
+    (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            let (x0, y0) = (x.saturating_sub(r), y.saturating_sub(r));
+            let (x1, y1) = ((x + r + 1).min(w), (y + r + 1).min(h));
+            sat[y1 * (w + 1) + x1] + sat[y0 * (w + 1) + x0]
+                - sat[y0 * (w + 1) + x1]
+                - sat[y1 * (w + 1) + x0]
+        })
+        .collect()
+}
+
+/// Three slots of selfie-sky.mp4, the middle one (0.5-2.1 s of the reel,
+/// from 0.4 s into the clip) under a subject-pop: two renders give the same
+/// frames; once the treated copy has faded in, the background well away
+/// from the person changes the way each mode says (dim darker, mono
+/// greyer, blur smoother) while the person's core stays as filmed; outside
+/// the slot the frame is the shot's.
+#[test]
+fn subject_pop_treats_the_background_and_keeps_the_person_identically_twice() {
+    let Some(engine_dir) = test_engine() else {
+        return;
+    };
+    let Some((models, fixtures)) = matte_setup() else {
+        return;
+    };
+    let home = scratch();
+    let dir = home.path();
+    let selfie = fixtures.join("selfie-sky.mp4");
+    let project = write_project(
+        dir,
+        (1080, 1920),
+        "cover",
+        &[
+            clip_slot(&selfie, 0.5, json!("cut")),
+            SlotSpec {
+                start: 0.4,
+                ..clip_slot(&selfie, 1.6, json!("cut"))
+            },
+            clip_slot(&selfie, 0.5, json!("cut")),
+        ],
+    );
+    let mut v = saved(&project);
+    v["version"] = json!(6);
+    let with = |v: &mut Value, effects: Value| {
+        v["effects"] = effects;
+        std::fs::write(&project, serde_json::to_vec_pretty(v).unwrap()).unwrap();
+    };
+    let pop = |background: &str| {
+        json!([{"effect": "subject-pop", "version": 1, "first": 2, "last": 2,
+                "params": {"background": background}}])
+    };
+    let cache = engine_dir.parent().expect("an engine dir has a parent");
+    let mut mcp = Mcp::start_env(
+        dir,
+        &[],
+        &[
+            ("EIDETIC_CACHE_DIR", cache),
+            ("EIDETIC_MODELS_CACHE", &models),
+        ],
+    );
+    with(&mut v, pop("dim"));
+    let dim = render_aside(&mut mcp, &project, "hyperframes", false, "dim");
+    let again = render_aside(&mut mcp, &project, "hyperframes", false, "again");
+    assert_eq!(framemd5(&dim), framemd5(&again), "two renders differ");
+    with(&mut v, pop("mono"));
+    let mono = render_aside(&mut mcp, &project, "hyperframes", false, "mono");
+    with(&mut v, pop("blur"));
+    let blur = render_aside(&mut mcp, &project, "hyperframes", false, "blur");
+    with(&mut v, json!([]));
+    let plain = render_aside(&mut mcp, &project, "hyperframes", false, "plain");
+
+    let (w, h) = (1080usize, 1920usize);
+    // 1.0 s into the slot: the fade (0.2-0.6 s in) is over.
+    let n = 45;
+    let b = frame_rgb(&plain, n);
+    let shot = image::RgbImage::from_raw(w as u32, h as u32, b.clone()).unwrap();
+    let mask = eidetic_ml::matte::PersonMatte::load(&models, eidetic_ml::Fetch::CachedOnly)
+        .unwrap()
+        .matte(&shot)
+        .unwrap();
+    let m = mask.as_raw();
+    // The background: no person within 24 px. The core: the person
+    // everywhere within 8 px.
+    let near = box_counts(&m.iter().map(|&a| a >= 10).collect::<Vec<_>>(), w, h, 24);
+    let background: Vec<usize> = (0..w * h).filter(|&i| near[i] == 0).collect();
+    let solid = box_counts(&m.iter().map(|&a| a >= 240).collect::<Vec<_>>(), w, h, 8);
+    let core: Vec<usize> = (0..w * h).filter(|&i| solid[i] == 17 * 17).collect();
+    eprintln!(
+        "frame {n}: {} background px, {} core px",
+        background.len(),
+        core.len()
+    );
+    assert!(
+        background.len() > 50_000,
+        "{} background px",
+        background.len()
+    );
+    assert!(core.len() > 20_000, "{} core px", core.len());
+
+    let luma = |f: &[u8], i: usize| {
+        0.2126 * f64::from(f[3 * i])
+            + 0.7152 * f64::from(f[3 * i + 1])
+            + 0.0722 * f64::from(f[3 * i + 2])
+    };
+    let mean = |px: &[usize], g: &dyn Fn(usize) -> f64| {
+        px.iter().map(|&i| g(i)).sum::<f64>() / px.len() as f64
+    };
+    let chroma = |f: &[u8], i: usize| {
+        let [r, g, bl] = [f[3 * i], f[3 * i + 1], f[3 * i + 2]].map(f64::from);
+        (r - g).abs() + (g - bl).abs()
+    };
+    // The luma step to the right and below, where both neighbours are in
+    // the frame.
+    let gradient = |f: &[u8], i: usize| {
+        let (x, y) = (i % w, i / w);
+        if x + 1 >= w || y + 1 >= h {
+            return 0.0;
+        }
+        (luma(f, i + 1) - luma(f, i)).abs() + (luma(f, i + w) - luma(f, i)).abs()
+    };
+    let diff = |a: &[u8], px: &[usize]| {
+        mean(px, &|i| {
+            (0..3)
+                .map(|c| f64::from(a[3 * i + c].abs_diff(b[3 * i + c])))
+                .sum::<f64>()
+                / 3.0
+        })
+    };
+    for (name, video) in [("dim", &dim), ("mono", &mono), ("blur", &blur)] {
+        let a = frame_rgb(video, n);
+        let core_diff = diff(&a, &core);
+        let changed = diff(&a, &background);
+        eprintln!("{name}: background differs by {changed:.1}, the core by {core_diff:.1}");
+        assert!(
+            changed > 2.0,
+            "{name}: the background is unchanged ({changed:.1})"
+        );
+        assert!(
+            core_diff < 12.0,
+            "{name}: the person differs by {core_diff:.1}"
+        );
+        match name {
+            "dim" => {
+                let (was, now) = (
+                    mean(&background, &|i| luma(&b, i)),
+                    mean(&background, &|i| luma(&a, i)),
+                );
+                eprintln!("dim: background luma {was:.1} -> {now:.1}");
+                assert!(now < 0.85 * was, "dim: luma {was:.1} -> {now:.1}");
+            }
+            "mono" => {
+                let (was, now) = (
+                    mean(&background, &|i| chroma(&b, i)),
+                    mean(&background, &|i| chroma(&a, i)),
+                );
+                eprintln!("mono: background chroma {was:.1} -> {now:.1}");
+                assert!(now < 0.5 * was, "mono: chroma {was:.1} -> {now:.1}");
+            }
+            _ => {
+                // How much smoother depends on the sky's texture; the
+                // synthetic edge test measures the blur's strength.
+                let (was, now) = (
+                    mean(&background, &|i| gradient(&b, i)),
+                    mean(&background, &|i| gradient(&a, i)),
+                );
+                eprintln!("blur: background gradient {was:.2} -> {now:.2}");
+                assert!(now < was, "blur: gradient {was:.2} -> {now:.2}");
+            }
+        }
+    }
+    // In slot 1 the frame is the shot's.
+    let (a, b7) = (frame_rgb(&dim, 7), frame_rgb(&plain, 7));
+    let off = a
+        .iter()
+        .zip(&b7)
+        .map(|(x, y)| f64::from(x.abs_diff(*y)))
+        .sum::<f64>()
+        / a.len() as f64;
+    assert!(off < 3.0, "frame 7 differs from the shot by {off:.2}");
 }
 
 // -- planning from a recipe (needs ffmpeg and a cached SigLIP base) ----------

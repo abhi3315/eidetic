@@ -30,6 +30,12 @@
 //! its own track with the footage's window. Joints act on the panel, so they
 //! move picture, text and cutout together.
 //!
+//! A subject-pop draws inside its slot's panel the same way: the footage,
+//! then the effect's host holding the segment's treated copy
+//! ([`Under::Treated`], `assets/NNN-bg.<ext>`, blurred, grey or dimmed by
+//! ffmpeg), which the effect fades in by opacity, then the cutout, both
+//! clips on their own tracks with the footage's window.
+//!
 //! A timeline without effects and without a tail fade writes exactly what
 //! it did before effects existed.
 
@@ -74,20 +80,31 @@ pub struct Segment {
     /// Where the subject sits across the prepared frame (0..1 of its
     /// width), for effects that keep it inside a shape; None = unknown.
     pub focus: Option<f64>,
-    /// The cutout of the person over this segment, for a text-behind-subject
-    /// over it (and only then).
+    /// The cutout of the person over this segment, for an effect over it
+    /// that draws one ([`EffectKind::cutout`]), and only then.
     pub foreground: Option<Foreground>,
 }
 
 /// A segment's person cutout: the segment's own frames with the matte as
-/// alpha, drawn above the effect's text inside the segment's panel.
+/// alpha, drawn inside the segment's panel above what its effect puts
+/// between it and the footage.
 #[derive(Debug, Clone)]
 pub struct Foreground {
     /// A VP9 WebM with alpha, as long as the segment.
     pub path: PathBuf,
-    /// The highest head top over the shot (y, frame pixels), which places
-    /// the text.
-    pub head_top: f64,
+    /// What the cutout sits over, which says the effect it was made for.
+    pub under: Under,
+}
+
+/// What a cutout sits over.
+#[derive(Debug, Clone)]
+pub enum Under {
+    /// A text-behind-subject's text, placed from the highest head top over
+    /// the shot (y, frame pixels).
+    Text { head_top: f64 },
+    /// A subject-pop's treated copy of the segment: the same codec, size,
+    /// frame count and colour tags, its background treated.
+    Treated(PathBuf),
 }
 
 /// A joint between two segments.
@@ -224,49 +241,67 @@ fn validate(t: &Timeline) -> Result<()> {
             }
         }
     }
-    // A text-behind-subject needs its segment's cutout and room for its
-    // text; a cutout needs a text-behind-subject over it.
-    let behind = effects::text_behind::uses(&t.effects);
+    // An effect that draws a cutout needs its segment's cutout, made for
+    // it; a cutout needs such an effect over it.
+    let cutouts = effects::cutout_uses(&t.effects);
     for (i, s) in t.segments.iter().enumerate() {
         let n = i + 1;
-        let under = behind.iter().find(|(_, j, _)| *j == i);
-        match (&s.foreground, under) {
-            (None, None) => {}
+        let over = cutouts.iter().find(|&&(_, j)| j == i).map(|&(k, _)| k);
+        let (fg, k) = match (&s.foreground, over) {
+            (None, None) => continue,
             (Some(_), None) => {
                 return invalid(format!(
-                    "segment {n} has a foreground clip, but no text-behind-subject is over it"
+                    "segment {n} has a foreground clip, but no text-behind-subject or \
+                     subject-pop is over it"
                 ));
             }
-            (None, Some(&(k, ..))) => {
+            (None, Some(k)) => {
                 return invalid(format!(
                     "segment {n} is under {} but has no foreground clip",
                     t.effects[k].name(k + 1)
                 ));
             }
-            (Some(fg), Some(&(k, _, p))) => {
-                if !(fg.head_top.is_finite() && (0.0..f64::from(t.height)).contains(&fg.head_top)) {
+            (Some(fg), Some(k)) => (fg, k),
+        };
+        let name = t.effects[k].name(k + 1);
+        if asset_ext(&fg.path) != Some("webm") {
+            return invalid(format!(
+                "segment {n}'s foreground clip ({}) is not a .webm",
+                fg.path.display()
+            ));
+        }
+        match (&t.effects[k].effect, &fg.under) {
+            (effects::Effect::TextBehindSubject(p), &Under::Text { head_top }) => {
+                if !(head_top.is_finite() && (0.0..f64::from(t.height)).contains(&head_top)) {
                     return invalid(format!(
-                        "segment {n}'s head top {} is outside the frame's 0..{}",
-                        fg.head_top, t.height
+                        "segment {n}'s head top {head_top} is outside the frame's 0..{}",
+                        t.height
                     ));
                 }
-                if asset_ext(&fg.path) != Some("webm") {
-                    return invalid(format!(
-                        "segment {n}'s foreground clip ({}) is not a .webm",
-                        fg.path.display()
-                    ));
-                }
-                if effects::text_behind::layout(p, fg.head_top, (t.width, t.height)).is_none() {
+                if effects::text_behind::layout(p, head_top, (t.width, t.height)).is_none() {
                     return Err(Error::InvalidEffect {
                         reason: format!(
-                            "{}: the head top at y {:.0} leaves less than the {:.0} px the text \
-                             needs below the safe zone's top",
-                            t.effects[k].name(k + 1),
-                            fg.head_top,
+                            "{name}: the head top at y {head_top:.0} leaves less than the {:.0} \
+                             px the text needs below the safe zone's top",
                             effects::text_behind::need(p, (t.width, t.height))
                         ),
                     });
                 }
+            }
+            (effects::Effect::SubjectPop(_), Under::Treated(treated)) => {
+                let ext = asset_ext(&s.path).expect("checked above");
+                if asset_ext(treated) != Some(ext) {
+                    return invalid(format!(
+                        "segment {n}'s treated copy ({}) is not a .{ext} like its segment",
+                        treated.display()
+                    ));
+                }
+            }
+            _ => {
+                return invalid(format!(
+                    "segment {n} is under {name}, but its foreground clip was made for another \
+                     effect"
+                ));
             }
         }
     }
@@ -367,6 +402,9 @@ pub fn write(t: &Timeline, dir: &Path) -> Result<Vec<String>> {
         link(&s.path, &name)?;
         if let Some(fg) = &s.foreground {
             link(&fg.path, &foreground_name(i))?;
+            if let Under::Treated(treated) = &fg.under {
+                link(treated, &treated_name(i, ext))?;
+            }
         }
         names.push(name);
     }
@@ -412,15 +450,30 @@ fn foreground_name(i: usize) -> String {
     format!("{i:03}-fg.webm")
 }
 
+/// The asset name of segment `i`'s treated copy, `ext` being the segment's.
+fn treated_name(i: usize, ext: &str) -> String {
+    format!("{i:03}-bg.{ext}")
+}
+
+// Tracks: videos that overlap in time sit on different tracks. Plain panels
+// alternate on 0 and 1, a covering range's panels take 2..22 (one each),
+// and the clips inside a cutout effect's panel alternate on their own pair,
+// so two neighbouring panels' clips never share a track either.
+/// The first of the cutouts' two tracks.
+const CUTOUT_TRACK: usize = 22;
+/// The first of the treated copies' two tracks.
+const TREATED_TRACK: usize = 24;
+
 /// What a composition with effects adds to the page: the `@font-face`
 /// rule, the effects layer (outside `#stage`, so the dip's filter never
 /// reaches it) holding one host per use, the scripts to load before the
 /// inline one, and the inline script's `FX` (the uses) and `FXS` (the
 /// mounted effects). Without effects everything is empty but `FXS`.
 /// `groups` holds, per covering use, what its group draws above its panels
-/// (a shape-split's strokes); `inside`, per segment under a
-/// text-behind-subject, its host, drawn inside the segment's panel between
-/// the footage and the cutout; `notes` what the effects could not do.
+/// (a shape-split's strokes); `inside`, per segment under a cutout effect,
+/// what sits inside the segment's panel between the footage and the cutout
+/// (the effect's host: a text-behind-subject's text, a subject-pop's
+/// treated copy); `notes` what the effects could not do.
 struct EffectParts {
     style: String,
     layer: String,
@@ -480,19 +533,25 @@ fn effect_parts(t: &Timeline) -> EffectParts {
                 }
                 inside.push((i, markup));
             }
+            if let effects::Effect::SubjectPop(_) = &u.effect {
+                let i = u.first - 1;
+                v["fade_at"] = serde_json::json!(effects::subject_pop::FADE_AT);
+                v["fade_secs"] = serde_json::json!(effects::subject_pop::FADE_SECS);
+                inside.push((i, subject_pop_host(k, i, starts[i], &t.segments[i])));
+            }
             v
         })
         .collect();
-    // A text-behind-subject's host is inside its slot's panel instead.
+    // A cutout effect's host is inside its slot's panel instead.
     let hosts: String = (0..t.effects.len())
-        .filter(|&k| t.effects[k].effect.kind() != EffectKind::TextBehindSubject)
+        .filter(|&k| !t.effects[k].effect.kind().cutout())
         .map(|k| format!(r#"<div id="fx{k}" class="fx"></div>"#))
         .collect();
-    let behind_style = if inside.is_empty() {
-        ""
-    } else {
+    let behind_style = if kinds(t).contains(&EffectKind::TextBehindSubject) {
         r#"
 .tbs text{font-family:"Eidetic Inter";font-synthesis:none;font-kerning:none;font-feature-settings:"kern" 0}.tbs .t{font-weight:900;font-variation-settings:"wght" 900,"opsz" 32}.tbs .k{font-weight:400;font-variation-settings:"wght" 400,"opsz" 14}"#
+    } else {
+        ""
     };
     let scripts: String = kinds(t)
         .iter()
@@ -518,6 +577,22 @@ fn effect_parts(t: &Timeline) -> EffectParts {
     }
 }
 
+/// The host of a subject-pop use `k` over segment `i`, which starts at
+/// `start`: a layer the effect fades in by opacity, holding the segment's
+/// treated copy on its own track with the footage's window. The opacity is
+/// the host's, not the clip's, so it never meets the engine's own handling
+/// of clip elements.
+fn subject_pop_host(k: usize, i: usize, start: f64, segment: &Segment) -> String {
+    let ext = asset_ext(&segment.path).expect("validated: a plain extension");
+    format!(
+        r#"<div id="fx{k}" class="fx sp" style="position:absolute;inset:0;opacity:0"><video id="b{i}" class="clip" src="assets/{bg}" muted playsinline data-start="{start}" data-duration="{len}" data-track-index="{track}"></video></div>"#,
+        bg = treated_name(i, ext),
+        start = secs(start),
+        len = secs(segment.visible + segment.extra),
+        track = TREATED_TRACK + i % 2,
+    )
+}
+
 /// What a text-behind-subject use `k` over `segment` adds to its `FX`
 /// entry (the letter and kicker ids and characters, the scrim, the rise,
 /// the motion and the placement) and its host's markup: a scrim and one
@@ -531,11 +606,13 @@ fn text_behind_parts(
 ) -> (Vec<(&'static str, serde_json::Value)>, String) {
     use effects::text_behind;
     let (w, h) = (t.width, t.height);
-    let head_top = segment
-        .foreground
-        .as_ref()
-        .expect("validated: a text-behind segment has a foreground")
-        .head_top;
+    let Some(Foreground {
+        under: Under::Text { head_top },
+        ..
+    }) = segment.foreground
+    else {
+        unreachable!("validated: a text-behind segment has a cutout over its text")
+    };
     let pl = text_behind::layout(p, head_top, (w, h)).expect("validated: the text has room");
     let m = text_behind::motion(segment.visible, pl.letters.len(), pl.kicker.is_some());
     let s = (f64::from(w) / 1080.0).min(f64::from(h) / 1920.0);
@@ -771,23 +848,23 @@ fn index_html(t: &Timeline, names: &[String]) -> (String, Vec<String>) {
             )
             .expect("writing to a String");
         }
-        // Panels that overlap in time sit on different tracks: a covering
-        // range's all overlap until it ends, so each gets its own, clear of
-        // the 0/1 the other panels alternate on and of the next range's.
+        // A covering range's panels all overlap until it ends, so each gets
+        // its own track (see CUTOUT_TRACK for the layout).
         let track = match group {
             Some(_) => 2 + i % 20,
             None => i % 2,
         };
-        // Under a text-behind-subject the panel stacks, in paint order, the
-        // footage, the text and the cutout of the person, which plays on its
-        // own track exactly as long as the footage.
+        // Under a cutout effect the panel stacks, in paint order, the
+        // footage, the effect's host (a text-behind-subject's text, a
+        // subject-pop's treated copy) and the cutout of the person, which
+        // plays on its own track exactly as long as the footage.
         let behind = match fx.inside.iter().find(|(j, _)| *j == i) {
             Some((_, host)) => format!(
                 r#"{host}<video id="f{i}" class="clip" src="assets/{fg}" muted playsinline data-start="{start}" data-duration="{len}" data-track-index="{track}"></video>"#,
                 fg = foreground_name(i),
                 start = secs(start),
                 len = secs(len),
-                track = 22 + i % 2,
+                track = CUTOUT_TRACK + i % 2,
             ),
             None => String::new(),
         };
@@ -2017,7 +2094,7 @@ console.log(JSON.stringify(out));
         segments[slot - 1].visible = 2.0;
         segments[slot - 1].foreground = Some(Foreground {
             path: fg,
-            head_top: 900.0,
+            under: Under::Text { head_top: 900.0 },
         });
         Timeline {
             width: 1080,
@@ -2189,7 +2266,12 @@ console.log(JSON.stringify(out));
         };
         let stray = Foreground {
             path: src.path().join("seg_001-fg.webm"),
-            head_top: 900.0,
+            under: Under::Text { head_top: 900.0 },
+        };
+        let head_top = |y: f64| {
+            move |t: &mut Timeline| {
+                t.segments[1].foreground.as_mut().unwrap().under = Under::Text { head_top: y }
+            }
         };
         for (n, (t, want)) in [
             (
@@ -2198,18 +2280,15 @@ console.log(JSON.stringify(out));
             ),
             (
                 with(&|t| t.segments[0].foreground = Some(stray.clone())),
-                "segment 1 has a foreground clip, but no text-behind-subject is over it",
+                "segment 1 has a foreground clip, but no text-behind-subject or subject-pop is over it",
             ),
-            (
-                with(&|t| t.segments[1].foreground.as_mut().unwrap().head_top = f64::NAN),
-                "segment 2's head top NaN",
-            ),
+            (with(&head_top(f64::NAN)), "segment 2's head top NaN"),
             (
                 with(&|t| t.segments[1].foreground.as_mut().unwrap().path = src.path().join("fg.mov")),
                 "is not a .webm",
             ),
             (
-                with(&|t| t.segments[1].foreground.as_mut().unwrap().head_top = 300.0),
+                with(&head_top(300.0)),
                 "the head top at y 300 leaves less than",
             ),
         ]
@@ -2361,5 +2440,226 @@ console.log(JSON.stringify(out));
         assert!(y(5, 0, 0) < 0.0 && y(5, 0, 0) > -110.0, "{out}");
         assert!(y(6, 0, 0) < y(5, 0, 0), "{out}");
         assert!(at(5)["scrim"].as_f64().unwrap() < 1.0);
+    }
+
+    /// `n` 1080x1920 `.mov` segments in `dir` joined by cuts, segment `slot`
+    /// (1-based) 2 s long under a subject-pop with `params`, with its cutout
+    /// and its treated copy; the others 1 s.
+    fn pop(dir: &Path, n: usize, slot: usize, params: serde_json::Value) -> Timeline {
+        let p = dir.join("seg.mov");
+        std::fs::write(&p, b"x").unwrap();
+        let fg = dir.join(format!("seg_{:03}-fg.webm", slot - 1));
+        std::fs::write(&fg, b"cutout").unwrap();
+        let bg = dir.join(format!("seg_{:03}-bg.mov", slot - 1));
+        std::fs::write(&bg, b"treated").unwrap();
+        let mut segments: Vec<Segment> =
+            (0..n).map(|_| segment(&p, 1.0, 0.0, Joint::Cut)).collect();
+        segments[slot - 1].visible = 2.0;
+        segments[slot - 1].foreground = Some(Foreground {
+            path: fg,
+            under: Under::Treated(bg),
+        });
+        Timeline {
+            width: 1080,
+            height: 1920,
+            fps: 30,
+            segments,
+            effects: vec![EffectUse {
+                effect: crate::effects::Effect::new(EffectKind::SubjectPop, params).unwrap(),
+                first: slot,
+                last: slot,
+                seed: 0,
+            }],
+            fade_out: 0.0,
+        }
+    }
+
+    #[test]
+    fn subject_pop_stacks_panel_treated_copy_and_cutout_inside_its_slot() {
+        let src = tempfile::tempdir().unwrap();
+        let comp = tempfile::tempdir().unwrap();
+        let t = pop(src.path(), 3, 2, serde_json::json!({"background": "blur"}));
+        write(&t, comp.path()).unwrap();
+        let html = read(&comp.path().join("index.html"));
+        let p = panel_markup(&html, 1);
+        let (v, host, b, f) = (
+            p.find("<video id=\"v1\"").expect("footage"),
+            p.find("<div id=\"fx0\" class=\"fx sp\"")
+                .expect("the host in the panel"),
+            p.find("<video id=\"b1\"").expect("treated copy"),
+            p.find("<video id=\"f1\"").expect("cutout"),
+        );
+        assert!(v < host && host < b && b < f, "{p}");
+        let tags = videos(&html);
+        let tag = |id: &str| {
+            *tags
+                .iter()
+                .find(|t| t.contains(&format!("id=\"{id}\"")))
+                .unwrap_or_else(|| panic!("no {id}"))
+        };
+        let (footage, treated, cutout) = (tag("v1"), tag("b1"), tag("f1"));
+        for a in ["data-start", "data-duration"] {
+            assert_eq!(attr(footage, a), attr(treated, a), "{a}");
+            assert_eq!(attr(footage, a), attr(cutout, a), "{a}");
+        }
+        assert_eq!(
+            (attr(footage, "data-start"), attr(footage, "data-duration")),
+            ("1", "2")
+        );
+        assert_eq!(attr(treated, "src"), "assets/001-bg.mov");
+        assert_eq!(attr(cutout, "src"), "assets/001-fg.webm");
+        for clip in [treated, cutout] {
+            assert!(clip.contains(" muted playsinline "), "{clip}");
+            let track = attr(clip, "data-track-index");
+            assert_eq!(
+                tags.iter()
+                    .filter(|t| attr(t, "data-track-index") == track)
+                    .count(),
+                1,
+                "{tags:?}"
+            );
+        }
+        // Both clips are linked beside the segments.
+        assert_eq!(read(&comp.path().join("assets/001-bg.mov")), "treated");
+        assert_eq!(read(&comp.path().join("assets/001-fg.webm")), "cutout");
+        // Every asset by relative path, and no URL anywhere.
+        for (at, _) in html.match_indices(" src=\"") {
+            let rel = &html[at + 6..];
+            assert!(
+                ["assets/", "effects/", "runtime.js", "fonts/"]
+                    .iter()
+                    .any(|p| rel.starts_with(p)),
+                "{}",
+                &rel[..rel.find('"').unwrap()]
+            );
+        }
+        let runtime = read(&comp.path().join("runtime.js"));
+        let module = read(&comp.path().join("effects/subject-pop.js"));
+        assert_eq!(module, EffectKind::SubjectPop.module());
+        for (name, text) in [
+            ("index.html", &html),
+            ("runtime.js", &runtime),
+            ("module", &module),
+        ] {
+            assert!(
+                !text.contains("http://") && !text.contains("https://"),
+                "{name} names a URL"
+            );
+        }
+        // Not in the effects layer.
+        let layer = &html[html.find("<div id=\"effects\"").unwrap()..];
+        let layer = &layer[..layer.find("</div>\n").unwrap()];
+        assert!(!layer.contains("fx0"), "{layer}");
+        // The effect's CSS (its host, the page's style, its module) blurs
+        // and filters nothing: ffmpeg made the treated copy.
+        let style = &html[html.find("<style>").unwrap()..html.find("</style>").unwrap()];
+        for (name, text) in [("host", &p[host..f]), ("style", style), ("module", &module)] {
+            for banned in ["filter", "blur", "text-shadow", "textShadow"] {
+                assert!(!text.contains(banned), "the {name} uses {banned}: {text}");
+            }
+        }
+        assert!(!style.contains(".tbs"), "{style}");
+        let u = &fx(&html)[0];
+        assert_eq!(u["id"], "subject-pop");
+        assert_eq!(
+            (u["start"].clone(), u["end"].clone()),
+            (1.0.into(), 3.0.into())
+        );
+        assert_eq!(
+            (u["fade_at"].clone(), u["fade_secs"].clone()),
+            (0.2.into(), 0.4.into())
+        );
+        assert_eq!(
+            u["params"],
+            serde_json::json!({"background": "blur", "amount": 0.6})
+        );
+    }
+
+    #[test]
+    fn a_foreground_clip_goes_with_either_cutout_effect() {
+        let src = tempfile::tempdir().unwrap();
+        let behind = behind(src.path(), 3, 2, serde_json::json!({"text": "SKY"}));
+        let popped = pop(src.path(), 3, 2, serde_json::json!({"background": "dim"}));
+        for (n, t) in [&behind, &popped].into_iter().enumerate() {
+            write(t, &src.path().join(format!("ok-{n}"))).unwrap();
+        }
+        let with = |good: &Timeline, f: &dyn Fn(&mut Timeline)| {
+            let mut t = good.clone();
+            f(&mut t);
+            t
+        };
+        let treated = |t: &Timeline| t.segments[1].foreground.clone().unwrap();
+        let under = |u: Under| {
+            move |t: &mut Timeline| t.segments[1].foreground.as_mut().unwrap().under = u.clone()
+        };
+        for (n, (t, want)) in [
+            (
+                with(&popped, &|t| t.segments[0].foreground = Some(treated(t))),
+                "segment 1 has a foreground clip, but no text-behind-subject or subject-pop is over it",
+            ),
+            (
+                with(&popped, &|t| t.segments[1].foreground = None),
+                "segment 2 is under effect 1 (subject-pop over slots 2-2) but has no foreground clip",
+            ),
+            (
+                with(&popped, &under(Under::Text { head_top: 900.0 })),
+                "segment 2 is under effect 1 (subject-pop over slots 2-2), but its foreground clip \
+                 was made for another effect",
+            ),
+            (
+                with(&behind, &under(Under::Treated(src.path().join("seg_001-bg.mov")))),
+                "segment 2 is under effect 1 (text-behind-subject over slots 2-2), but its \
+                 foreground clip was made for another effect",
+            ),
+            (
+                with(&popped, &under(Under::Treated(src.path().join("seg_001-bg.mp4")))),
+                "seg_001-bg.mp4) is not a .mov like its segment",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let comp = src.path().join(format!("comp-{n}"));
+            let err = write(&t, &comp).unwrap_err();
+            assert!(err.to_string().contains(want), "{n}: {err}");
+            assert!(!comp.exists(), "{n}: wrote {comp:?}");
+        }
+    }
+
+    #[test]
+    fn subject_pop_fades_its_treated_copy_in_just_after_the_slot_opens() {
+        let src = tempfile::tempdir().unwrap();
+        let comp = tempfile::tempdir().unwrap();
+        // Slot 2 of 3: reel 1 to 3 s.
+        let t = pop(src.path(), 3, 2, serde_json::json!({"background": "mono"}));
+        write(&t, comp.path()).unwrap();
+        let times = [
+            0.5,
+            1.0,
+            1.15,
+            1.25,
+            1.4,
+            1.5,
+            1.6,
+            2.0,
+            3.0 - 1.0 / 30.0,
+            3.5,
+        ];
+        let Some(out) = run_page(comp.path(), 3, &times, "Number(hosts.fx0.style.opacity)") else {
+            return;
+        };
+        let o: Vec<f64> = out
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        // As filmed before the slot, at its start and 0.15 s in.
+        assert_eq!(&o[..3], [0.0, 0.0, 0.0], "{o:?}");
+        // Fading in from 0.2 s, by 0.6 s fully in, and staying in.
+        assert!(o[3] > 0.0 && o[3] < 1.0, "{o:?}");
+        assert!(o[4] > 0.0 && o[4] < 1.0, "{o:?}");
+        assert_eq!(&o[6..], [1.0, 1.0, 1.0, 1.0], "{o:?}");
+        assert!(o.windows(2).all(|w| w[0] <= w[1]), "{o:?}");
     }
 }

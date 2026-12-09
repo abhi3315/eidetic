@@ -389,13 +389,17 @@ enum ReelAction {
 
         /// Put a built-in effect over slots FIRST to LAST with its params
         /// as a JSON object: --add-effect title 2 3 '{"text":"Kashmir",
-        /// "subtitle":"2026"}', --add-effect shape-split 4 8 '{}', or
-        /// --add-effect text-behind-subject 5 5 '{"text":"Ladakh"}'.
+        /// "subtitle":"2026"}', --add-effect shape-split 4 8 '{}',
+        /// --add-effect text-behind-subject 5 5 '{"text":"Ladakh"}', or
+        /// --add-effect subject-pop 5 5 '{"background":"mono"}'.
         /// Effects: title, shape-split (a covering effect: the slots after
         /// its first must join with cuts), text-behind-subject (one
         /// cover-framed slot with a person in it; its footage is checked
-        /// for room above the head before the edit is saved). At most one
-        /// effect per slot; the effects engine renders them. Repeatable.
+        /// for room above the head before the edit is saved), subject-pop
+        /// (one cover-framed slot whose background blurs, greys or dims
+        /// behind the person; its footage is checked for one person who
+        /// does not fill the frame). At most one effect per slot; the
+        /// effects engine renders them. Repeatable.
         #[arg(long, num_args = 4, value_names = ["EFFECT", "FIRST", "LAST", "PARAMS"])]
         add_effect: Vec<String>,
 

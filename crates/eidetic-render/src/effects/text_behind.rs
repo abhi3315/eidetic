@@ -26,18 +26,6 @@ pub const MAX_TEXT: usize = 16;
 /// The longest kicker, in characters.
 pub const MAX_KICKER: usize = 30;
 
-/// The text-behind-subject uses in `fx`: `(use index, 0-based slot,
-/// params)`.
-pub fn uses(fx: &[super::EffectUse]) -> Vec<(usize, usize, &TextBehindParams)> {
-    fx.iter()
-        .enumerate()
-        .filter_map(|(k, u)| match &u.effect {
-            super::Effect::TextBehindSubject(p) => Some((k, u.first - 1, p)),
-            _ => None,
-        })
-        .collect()
-}
-
 /// The `text-behind-subject` effect's params.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

@@ -22,7 +22,7 @@ use eidetic_ingest::beats::BeatGrid;
 use eidetic_ingest::subprocess::{self, Budget};
 use eidetic_ml::matte::PersonMatte;
 use eidetic_render::effects::text_behind::{self, FrameBand};
-use eidetic_render::effects::{EffectUse, TextBehindParams};
+use eidetic_render::effects::{Effect, EffectUse, SubjectPopParams, TextBehindParams, subject_pop};
 use eidetic_render::{compose, engine};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -1126,6 +1126,9 @@ const MUX_BUDGET: Budget = Budget::new(Duration::from_secs(120), 5.0);
 /// The effects engine's whole render: a headless browser draws every frame
 /// and ffmpeg encodes them.
 const ENGINE_BUDGET: Budget = Budget::new(Duration::from_secs(600), 60.0);
+/// A subject-pop's treated copy: one segment decoded, filtered (a wide blur
+/// at full size is the slow case) and encoded again as ProRes.
+const TREAT_BUDGET: Budget = Budget::new(Duration::from_secs(300), 60.0);
 
 /// Integrated loudness every reel's music is normalised to (LUFS): where
 /// phone and streaming players normalise, so a reel plays as loud as what
@@ -1196,11 +1199,13 @@ pub fn effect_spans<'a>(
 /// giving the music's measured level and whether, and in which loudnorm
 /// mode, it was normalised.
 ///
-/// A text-behind-subject's slot must be cover-framed ([`require_cover`]);
-/// its segment is matted frame by frame with the person-matte model from
-/// `models_dir` (fetched once if missing), every frame's band is checked,
-/// and the cutout ([`foreground`]) is laid over the text in the
-/// composition.
+/// A text-behind-subject's or subject-pop's slot must be cover-framed
+/// ([`require_cover`]); its segment is matted frame by frame with the
+/// person-matte model from `models_dir` (fetched once if missing), every
+/// frame is checked (a text-behind-subject's band, a subject-pop's person
+/// share), and the cutout ([`cutout`]) is laid over the effect in the
+/// composition: over the text, or over the segment's treated copy
+/// ([`treat_segment`]).
 #[allow(clippy::too_many_arguments)]
 pub fn render(
     slots: &[Slot],
@@ -1226,7 +1231,7 @@ pub fn render(
     }
     let effects = engine == Engine::Hyperframes;
     let secs: Vec<f64> = slots.iter().map(|s| s.duration).collect();
-    let behind = text_behind::uses(fx);
+    let cutouts_over = eidetic_render::effects::cutout_uses(fx);
     // Once per video slot, for the holds, the face placement and the
     // segments alike: each probe is an ffprobe run.
     let probes: Vec<_> = slots.iter().map(probe_video).collect();
@@ -1304,25 +1309,47 @@ pub fn render(
         )?);
     }
 
-    // The cutouts, by slot, with the head top that places the text.
+    // The cutouts, by slot, with what each sits over.
     let mut cutouts: Vec<Option<compose::Foreground>> = vec![None; slots.len()];
-    if effects && !behind.is_empty() {
+    if effects && !cutouts_over.is_empty() {
         let mut matte = PersonMatte::load(models_dir, eidetic_ml::Fetch::Download)
             .context("load the person-matte model")?;
-        for &(k, i, p) in &behind {
+        for &(k, i) in &cutouts_over {
             let (seg, extra) = &seg_paths[i];
-            let (back, path, head_top) = foreground(
-                ffmpeg,
-                seg,
-                (slots[i].duration, slots[i].duration + extra),
-                p,
-                // Names the slot too: `effect K (text-behind-subject over slots N-N)`.
-                &fx[k].name(k + 1),
-                (width, height),
-                matte,
-            )?;
+            let secs = (slots[i].duration, slots[i].duration + extra);
+            // Names the slot too: `effect K (subject-pop over slots N-N)`.
+            let who = fx[k].name(k + 1);
+            let size = (width, height);
+            let (back, path, under) = match &fx[k].effect {
+                Effect::TextBehindSubject(p) => {
+                    let (back, path, head_top) =
+                        cutout(ffmpeg, seg, secs, &who, size, matte, band_of, |bands| {
+                            text_behind::check_shot(bands, p, size)
+                                .map(|pl| pl.head_top)
+                                .map_err(|r| r.to_string())
+                        })?;
+                    (back, path, compose::Under::Text { head_top })
+                }
+                Effect::SubjectPop(p) => {
+                    // The shot is checked before anything is treated.
+                    let (back, path, ()) = cutout(
+                        ffmpeg,
+                        seg,
+                        secs,
+                        &who,
+                        size,
+                        matte,
+                        |_, mask| subject_pop::person_fraction(mask.as_raw()),
+                        |fractions| subject_pop::check_shot(fractions).map_err(|r| r.to_string()),
+                    )?;
+                    let treated = treat_segment(ffmpeg, seg, p, size, secs.1)
+                        .with_context(|| format!("{who}: ffmpeg could not treat the background"))?;
+                    (back, path, compose::Under::Treated(treated))
+                }
+                other => unreachable!("{} draws no cutout", other.kind()),
+            };
             matte = back;
-            cutouts[i] = Some(compose::Foreground { path, head_top });
+            cutouts[i] = Some(compose::Foreground { path, under });
         }
     }
 
@@ -1556,15 +1583,72 @@ fn segment_command(
             dir.join(format!("seg_{i:03}.mp4"))
         }
         SegmentCodec::ProRes => {
-            cmd.args(["-c:v", "prores_ks", "-profile:v", "3", "-vendor", "apl0"])
-                .args(["-pix_fmt", "yuv422p10le"])
-                .args(["-color_primaries", "bt709", "-color_trc", "bt709"])
-                .args(["-colorspace", "bt709", "-color_range", "tv"]);
+            cmd.args(PRORES_ARGS);
             dir.join(format!("seg_{i:03}.mov"))
         }
     };
     cmd.arg(&seg_path);
     (cmd, seg_path, extra)
+}
+
+/// The encoder of a ProRes segment and of its treated copy: ProRes 422 HQ,
+/// 10-bit 4:2:2, tagged BT.709 limited range.
+const PRORES_ARGS: [&str; 16] = [
+    "-c:v",
+    "prores_ks",
+    "-profile:v",
+    "3",
+    "-vendor",
+    "apl0",
+    "-pix_fmt",
+    "yuv422p10le",
+    "-color_primaries",
+    "bt709",
+    "-color_trc",
+    "bt709",
+    "-colorspace",
+    "bt709",
+    "-color_range",
+    "tv",
+];
+
+/// The tags a ProRes segment's frames end with: prores_ks writes the
+/// frame's own colour properties, not the `-color_*` flags.
+const PRORES_TAGS: &str =
+    "setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv";
+
+/// Treat the prepared ProRes segment `seg` (`rendered` seconds, `size`
+/// frames) as the subject-pop `p` asks, into `seg_NNN-bg.mov` beside it:
+/// the same codec, size, frame count and colour tags, its picture blurred,
+/// grey or dimmed ([`subject_pop::filter`]). It lives in the render's work
+/// dir with the segments.
+fn treat_segment(
+    ffmpeg: &Path,
+    seg: &Path,
+    p: &SubjectPopParams,
+    size: (u32, u32),
+    rendered: f64,
+) -> Result<PathBuf> {
+    let treated = seg.with_file_name(format!(
+        "{}-bg.mov",
+        seg.file_stem().and_then(|s| s.to_str()).unwrap_or("seg")
+    ));
+    let done = subprocess::run(
+        Command::new(ffmpeg)
+            .args(["-y", "-v", "error", "-i"])
+            .arg(seg)
+            .args([
+                "-vf",
+                &format!("{},{PRORES_TAGS}", subject_pop::filter(p, size)),
+            ])
+            .arg("-an")
+            .args(PRORES_ARGS)
+            .arg(&treated),
+        seg,
+        TREAT_BUDGET.deadline(Some(rendered)),
+    )?;
+    note_stderr("treated copy", &done.stderr);
+    Ok(treated)
 }
 
 /// The input of slot `slot`'s segment, `rendered` seconds of it: from its
@@ -1679,7 +1763,8 @@ fn segment_filter(
     // an HLG source came out tagged HLG/BT.2020. This only tags: the tone
     // map converts HDR sources to BT.709, the scale above SDR ones.
     if codec == SegmentCodec::ProRes {
-        vf.push_str(",setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv");
+        vf.push(',');
+        vf.push_str(PRORES_TAGS);
     }
     (vf, extra)
 }
@@ -2101,11 +2186,13 @@ pub fn fill_note(slots: &[Slot], fit: Fit, frame: (u32, u32)) -> Option<String> 
     ))
 }
 
-/// Refuse a text-behind-subject in `fx` over a slot that is not
-/// cover-framed under `fit`: its cutout and text need the person at full
-/// frame, which pad and blur framing shrink. Names the cause and the fix.
+/// Refuse an effect in `fx` that draws a cutout (a text-behind-subject, a
+/// subject-pop) over a slot that is not cover-framed under `fit`: its
+/// cutout needs the person at full frame, which pad and blur framing
+/// shrink, and a blur or pad fill is already a treated background. Names
+/// the cause and the fix.
 pub(crate) fn require_cover(slots: &[Slot], fx: &[EffectUse], fit: Fit) -> Result<()> {
-    for (k, i, _) in text_behind::uses(fx) {
+    for (k, i) in eidetic_render::effects::cutout_uses(fx) {
         if let Some(why) = cover_refusal(&slots[i], i + 1, fit) {
             bail!(
                 "{}: it needs a cover-framed slot, and {why}",
@@ -2156,7 +2243,8 @@ pub(crate) fn visible_frames(secs: f64) -> usize {
     ((secs * 30.0).round() as usize).max(1)
 }
 
-/// Which of a slot's visible frames a text-behind-subject check mattes.
+/// Which of a slot's visible frames a text-behind-subject's or a
+/// subject-pop's check mattes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Frames {
     /// Every visible frame: the frames the render checks, and the plan's
@@ -2185,23 +2273,16 @@ impl Frames {
     }
 }
 
-/// One frame's measures for the text band: matte it at its own size, then
-/// measure it and its matte on the analysis grid. Returns the full-size
-/// matte too. The checks and the render all go through here.
-fn frame_band(
-    matte: &mut PersonMatte,
-    frame: &image::RgbImage,
-) -> eidetic_ml::Result<(FrameBand, image::GrayImage)> {
+/// One frame's measures for the text band from the frame and its
+/// full-size matte `mask`: both measured on the analysis grid. The checks
+/// and the render all go through here.
+fn band_of(frame: &image::RgbImage, mask: &image::GrayImage) -> FrameBand {
     use image::imageops::{FilterType, resize};
-    let mask = matte.matte(frame)?;
     let (w, h) = frame.dimensions();
     let (aw, ah) = text_behind::analysis_size(w, h);
     let small = resize(frame, aw, ah, FilterType::Triangle);
-    let small_mask = resize(&mask, aw, ah, FilterType::Triangle);
-    Ok((
-        text_behind::measure(small.as_raw(), small_mask.as_raw(), aw, ah),
-        mask,
-    ))
+    let small_mask = resize(mask, aw, ah, FilterType::Triangle);
+    text_behind::measure(small.as_raw(), small_mask.as_raw(), aw, ah)
 }
 
 /// Fill `buf` from `r`; `Ok(false)` at a clean end of the stream.
@@ -2279,13 +2360,70 @@ pub(crate) fn matte_bands(
         picks,
         matte,
         move |m, n, frame| {
-            let (band, _) = frame_band(m, frame).map_err(|e| e.to_string())?;
+            let band = band_of(frame, &m.matte(frame).map_err(|e| e.to_string())?);
             Ok(
                 match text_behind::frame_head_top(n as f64 / 30.0, &band, &p, size) {
                     Ok(_) => ControlFlow::Continue(band),
                     Err(_) => ControlFlow::Break(band),
                 },
             )
+        },
+    )
+}
+
+/// Check, before anything is rendered, that a slot of `secs` can take a
+/// subject-pop: `fractions` gives the person's share of the slot's `frames`
+/// picks (given ascending; in that order, fewer when the footage ends early
+/// or when it stops at a frame [`subject_pop::check_frame`] refuses), and
+/// [`subject_pop::check_shot`] judges them, so a refusal names the frame's
+/// time as the render's does.
+pub(crate) fn check_subject_pop(
+    secs: f64,
+    frames: Frames,
+    fractions: impl FnOnce(&[usize]) -> Result<Vec<f64>>,
+) -> Result<()> {
+    let picks = frames.picks(secs);
+    let fractions = fractions(&picks)?;
+    anyhow::ensure!(!fractions.is_empty(), "ffmpeg gave no frames to check");
+    let frames: Vec<(f64, f64)> = picks
+        .iter()
+        .zip(fractions)
+        .map(|(&n, f)| (n as f64 / 30.0, f))
+        .collect();
+    subject_pop::check_shot(&frames).map_err(|r| anyhow::anyhow!("{r}"))
+}
+
+/// The person's share of slot `i`'s frames `picks` (see [`slot_frames`]),
+/// each matted with `matte`, up to the first frame
+/// [`subject_pop::check_frame`] refuses: the rest are not matted. Hands
+/// the model back with them.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn matte_fractions(
+    ffmpeg: &Path,
+    slots: &[Slot],
+    i: usize,
+    fit: Fit,
+    look: Look,
+    size: (u32, u32),
+    picks: &[usize],
+    matte: PersonMatte,
+) -> Result<(PersonMatte, Vec<f64>)> {
+    slot_frames(
+        ffmpeg,
+        slots,
+        i,
+        fit,
+        look,
+        size,
+        picks,
+        matte,
+        |m, n, frame| {
+            let mask = m.matte(frame).map_err(|e| e.to_string())?;
+            let f = subject_pop::person_fraction(mask.as_raw());
+            Ok(match subject_pop::check_frame(n as f64 / 30.0, f) {
+                Ok(()) => ControlFlow::Continue(f),
+                Err(_) => ControlFlow::Break(f),
+            })
         },
     )
 }
@@ -2385,21 +2523,24 @@ fn slot_frames<S: Send + 'static, T: Send + 'static>(
 
 /// The cutout of the person over the prepared segment `seg` (`secs`: the
 /// slot's visible seconds and the segment's rendered ones), for the use
-/// `who` with params `p`: decode every frame, matte it (into a mask dir
-/// beside the segment) and measure the visible ones; check the shot over
-/// all of them; then encode the segment's own colour with the matte as
-/// alpha into `seg_NNN-fg.webm` (VP9, yuva420p, BT.709) and remove the
-/// masks. Hands the model back with the cutout's path and the head top
-/// that places the text. Refusals name the slot, the use and the reason.
-fn foreground(
+/// `who`: decode every frame, matte it (into a mask dir beside the
+/// segment) and `measure` the visible ones with their mattes; `judge` the
+/// shot over all of them (seconds into the slot and measure); then encode
+/// the segment's own colour with the matte as alpha into `seg_NNN-fg.webm`
+/// (VP9, yuva420p, BT.709) and remove the masks. Hands the model back with
+/// the cutout's path and what `judge` returned. Refusals name the slot, the
+/// use and the reason.
+#[allow(clippy::too_many_arguments)]
+fn cutout<M: Send + 'static, R>(
     ffmpeg: &Path,
     seg: &Path,
     (visible, rendered): (f64, f64),
-    p: &TextBehindParams,
     who: &str,
     size: (u32, u32),
     matte: PersonMatte,
-) -> Result<(PersonMatte, PathBuf, f64)> {
+    mut measure: impl FnMut(&image::RgbImage, &image::GrayImage) -> M + Send + 'static,
+    judge: impl FnOnce(&[(f64, M)]) -> std::result::Result<R, String>,
+) -> Result<(PersonMatte, PathBuf, R)> {
     let masks = seg.with_extension("mask");
     std::fs::create_dir_all(&masks).with_context(|| format!("create {}", masks.display()))?;
     let (w, h) = size;
@@ -2420,7 +2561,7 @@ fn foreground(
         move |mut out| {
             let mut matte = matte;
             let mut buf = vec![0u8; (w * h * 3) as usize];
-            let mut bands = Vec::new();
+            let mut measures = Vec::new();
             // A matting failure stops the matting, not the read: the
             // decoder is drained so it ends cleanly and the error is ours.
             let mut failed: Option<(usize, String)> = None;
@@ -2429,36 +2570,42 @@ fn foreground(
                 if failed.is_none() {
                     let frame = image::RgbImage::from_raw(w, h, buf.clone())
                         .expect("a frame buffer holds w*h*3 bytes");
-                    let saved = frame_band(&mut matte, &frame)
+                    let saved = matte
+                        .matte(&frame)
                         .map_err(|e| e.to_string())
-                        .and_then(|(band, mask)| {
+                        .and_then(|mask| {
                             mask.save(dir.join(format!("{n:05}.png")))
                                 .map_err(|e| e.to_string())?;
-                            Ok(band)
+                            Ok(mask)
                         });
                     match saved {
-                        Ok(band) if n < visible => bands.push((n as f64 / 30.0, band)),
+                        Ok(mask) if n < visible => {
+                            measures.push((n as f64 / 30.0, measure(&frame, &mask)))
+                        }
                         Ok(_) => {}
                         Err(e) => failed = Some((n, e)),
                     }
                 }
                 n += 1;
             }
-            Ok((matte, bands, failed))
+            Ok((matte, measures, failed))
         },
     )
     .with_context(|| format!("{who}: ffmpeg could not decode {}", seg.display()))?;
-    let (matte, bands, failed) = decoded.stdout;
+    let (matte, measures, failed) = decoded.stdout;
     if let Some((n, e)) = failed {
         bail!("{who}: matting frame {n} of {}: {e}", seg.display());
     }
-    anyhow::ensure!(!bands.is_empty(), "{who}: {} has no frames", seg.display());
-    let placement =
-        text_behind::check_shot(&bands, p, size).map_err(|r| anyhow::anyhow!("{who}: {r}"))?;
+    anyhow::ensure!(
+        !measures.is_empty(),
+        "{who}: {} has no frames",
+        seg.display()
+    );
+    let judged = judge(&measures).map_err(|r| anyhow::anyhow!("{who}: {r}"))?;
     let cutout = encode_cutout(ffmpeg, seg, &masks, rendered)
         .with_context(|| format!("{who}: ffmpeg could not encode the cutout"))?;
     std::fs::remove_dir_all(&masks).with_context(|| format!("remove {}", masks.display()))?;
-    Ok((matte, cutout, placement.head_top))
+    Ok((matte, cutout, judged))
 }
 
 /// Encode the segment `seg` with the matte frames in `masks`
@@ -6670,8 +6817,152 @@ mod tests {
         assert!(rgba_frames(ffmpeg, &cutout) == rgba, "two encodes differ");
     }
 
+    /// Every frame of `video` as 8-bit planar YUV 4:4:4.
+    fn yuv444_frames(ffmpeg: &Path, video: &Path) -> Vec<u8> {
+        subprocess::run(
+            Command::new(ffmpeg)
+                .args(["-v", "error", "-i"])
+                .arg(video)
+                .args(["-f", "rawvideo", "-pix_fmt", "yuv444p", "-"]),
+            video,
+            Duration::from_secs(60),
+        )
+        .unwrap()
+        .stdout
+    }
+
+    /// A treated copy is its segment again (ProRes, the same size, frame
+    /// count and BT.709 tags) with the picture treated as its mode says:
+    /// mono flattens the chroma, dim lowers the luma, blur softens a sharp
+    /// edge; and two runs treat the same.
+    #[test]
+    fn a_treated_copy_matches_its_segment_and_treats_each_mode() {
+        let (Some(ffmpeg), Some(_)) = (
+            eidetic_ingest::video::ffmpeg(),
+            eidetic_ingest::video::ffprobe(),
+        ) else {
+            eprintln!("skipping: ffmpeg/ffprobe not installed");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let seg = dir.path().join("seg_001.mov");
+        let (w, h) = (96usize, 160usize);
+        // The left half black, the right half a strong red, prepared as
+        // the render prepares a ProRes segment.
+        subprocess::run(
+            Command::new(ffmpeg)
+                .args(["-y", "-v", "error", "-filter_complex"])
+                .arg(format!(
+                    "color=c=black:s={}x{h}:r=30:d=1[a];color=c=0xc04020:s={}x{h}:r=30:d=1[b];\
+                     [a][b]hstack,scale=out_range=tv:out_color_matrix=bt709,format=yuv422p10le,\
+                     {PRORES_TAGS}",
+                    w / 2,
+                    w / 2
+                ))
+                .args(PRORES_ARGS)
+                .arg(&seg),
+            &seg,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let source = segment_info(&seg);
+        assert_bt709_prores(&source, "the segment");
+        let src = yuv444_frames(ffmpeg, &seg);
+        let plane = w * h;
+        let frame = 3 * plane;
+        assert_eq!(src.len(), 30 * frame);
+        let mean_y = |f: &[u8]| {
+            f.chunks(frame)
+                .map(|fr| fr[..plane].iter().map(|&v| f64::from(v)).sum::<f64>())
+                .sum::<f64>()
+                / (f.len() / 3) as f64
+        };
+        // The largest luma step between neighbouring columns of the middle
+        // row, over every frame.
+        let edge = |f: &[u8]| {
+            f.chunks(frame)
+                .flat_map(|fr| {
+                    let row = &fr[(h / 2) * w..(h / 2 + 1) * w];
+                    row.windows(2)
+                        .map(|p| p[0].abs_diff(p[1]))
+                        .collect::<Vec<_>>()
+                })
+                .max()
+                .unwrap()
+        };
+        for (bg, amount) in [("mono", 1.0), ("dim", 0.6), ("blur", 0.6)] {
+            let p: SubjectPopParams =
+                serde_json::from_value(serde_json::json!({"background": bg, "amount": amount}))
+                    .unwrap();
+            let copy = treat_segment(ffmpeg, &seg, &p, (w as u32, h as u32), 1.0).unwrap();
+            assert_eq!(copy, dir.path().join("seg_001-bg.mov"));
+            let info = segment_info(&copy);
+            assert_bt709_prores(&info, bg);
+            assert_eq!(info.size, source.size, "{bg}");
+            let out = yuv444_frames(ffmpeg, &copy);
+            assert_eq!(out.len(), src.len(), "{bg}: the segment's frame count");
+            match bg {
+                "mono" => {
+                    let off = out
+                        .chunks(frame)
+                        .flat_map(|fr| fr[plane..].iter())
+                        .map(|&c| c.abs_diff(128))
+                        .max()
+                        .unwrap();
+                    assert!(off <= 2, "mono: chroma {off} off flat");
+                }
+                "dim" => {
+                    let (was, now) = (mean_y(&src), mean_y(&out));
+                    assert!(now < was - 5.0, "dim: mean luma {was:.1} -> {now:.1}");
+                }
+                _ => {
+                    let (was, now) = (edge(&src), edge(&out));
+                    assert!(2 * now < was, "blur: the edge steps {was} -> {now}");
+                }
+            }
+            // Nothing in the treatment is random.
+            let first = out;
+            treat_segment(ffmpeg, &seg, &p, (w as u32, h as u32), 1.0).unwrap();
+            assert!(
+                yuv444_frames(ffmpeg, &copy) == first,
+                "{bg}: two runs differ"
+            );
+        }
+    }
+
+    /// The edit's subject-pop check judges the frames it is given at their
+    /// own times: a refusal names the picked frame's time, the measured
+    /// share and the limit.
+    #[test]
+    fn the_subject_pop_check_names_the_frame_it_refuses() {
+        // A 1 s slot's five samples are frames 3, 9, 15, 21 and 27.
+        check_subject_pop(1.0, Frames::Sample, |picks| {
+            assert_eq!(picks, [3, 9, 15, 21, 27]);
+            Ok(vec![0.3; picks.len()])
+        })
+        .unwrap();
+        for (fractions, want) in [
+            (
+                vec![0.3, 0.3, 0.001],
+                "no person at 0.50 s: person pixels cover 0.1% of the frame; subject-pop needs at \
+                 least 2.0%",
+            ),
+            (
+                vec![0.3, 0.93],
+                "the person fills the frame at 0.30 s: person pixels cover 93.0% of the frame; at \
+                 most 85.0% leaves background to treat",
+            ),
+            (vec![], "ffmpeg gave no frames to check"),
+        ] {
+            let err = check_subject_pop(1.0, Frames::Sample, |_| Ok(fractions.clone()))
+                .unwrap_err()
+                .to_string();
+            assert_eq!(err, want, "{fractions:?}");
+        }
+    }
+
     /// The plan checks the frames the render checks (`n <
-    /// visible_frames(secs)` in `foreground`), every one of them; an edit
+    /// visible_frames(secs)` in `cutout`), every one of them; an edit
     /// checks 5 spread over the slot.
     #[test]
     fn the_planner_checks_every_frame_the_render_checks() {
@@ -6833,7 +7124,8 @@ mod tests {
         let model = eidetic_ml::matte::model_path(&models);
         if !model.is_file() {
             return skip_matte(&format!(
-                "no person-matte model at {} (adding a text-behind-subject fetches it)",
+                "no person-matte model at {} (adding a text-behind-subject or subject-pop \
+                 fetches it)",
                 model.display()
             ));
         }
@@ -6992,8 +7284,8 @@ mod tests {
             &picks,
             matte,
             |m, _, frame| {
-                frame_band(m, frame)
-                    .map(|(band, mask)| ControlFlow::Continue((band, mask, frame.clone())))
+                m.matte(frame)
+                    .map(|mask| ControlFlow::Continue((band_of(frame, &mask), mask, frame.clone())))
                     .map_err(|e| e.to_string())
             },
         )
@@ -7136,5 +7428,74 @@ mod tests {
             err.contains(&format!("the limit is {:.1}", text_behind::BUSY_LIMIT)),
             "{err}"
         );
+    }
+
+    /// The subject-pop check accepts the selfie on every visible frame of
+    /// its 3 s, and prints the person's share of each frame: the measures
+    /// [`subject_pop::MIN_PERSON`] and [`subject_pop::MAX_PERSON`] are set
+    /// against.
+    #[test]
+    fn the_subject_pop_check_accepts_the_selfie_on_every_frame() {
+        let Some((models, clip, ffmpeg)) = matte_fixture("selfie-sky.mp4") else {
+            return;
+        };
+        let slots = fixture_slot(&clip);
+        let matte = PersonMatte::load(&models, eidetic_ml::Fetch::CachedOnly).unwrap();
+        let picks = Frames::Every.picks(slots[0].duration);
+        // Every frame measured, whatever it reads, so the print is whole.
+        let (_, fractions) = slot_frames(
+            ffmpeg,
+            &slots,
+            0,
+            Fit::Cover,
+            Look::Natural,
+            (1080, 1920),
+            &picks,
+            matte,
+            |m, _, frame| {
+                m.matte(frame)
+                    .map(|mask| ControlFlow::Continue(subject_pop::person_fraction(mask.as_raw())))
+                    .map_err(|e| e.to_string())
+            },
+        )
+        .unwrap();
+        let low = fractions.iter().copied().fold(f64::INFINITY, f64::min);
+        let high = fractions.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        eprintln!(
+            "selfie-sky: person {:.1}% to {:.1}% of the frame over {} frames",
+            100.0 * low,
+            100.0 * high,
+            fractions.len()
+        );
+        check_subject_pop(slots[0].duration, Frames::Every, |_| Ok(fractions)).unwrap();
+    }
+
+    /// The club shot under its magenta stage light holds almost no person
+    /// pixels, so a subject-pop has no one to pop and is refused.
+    #[test]
+    fn the_club_shot_is_refused_by_subject_pop_as_no_person() {
+        let Some((models, clip, ffmpeg)) = matte_fixture("club-busy.mp4") else {
+            return;
+        };
+        let slots = fixture_slot(&clip);
+        let matte = PersonMatte::load(&models, eidetic_ml::Fetch::CachedOnly).unwrap();
+        let size = (1080, 1920);
+        let err = check_subject_pop(slots[0].duration, Frames::Sample, |picks| {
+            matte_fractions(
+                ffmpeg,
+                &slots,
+                0,
+                Fit::Cover,
+                Look::Natural,
+                size,
+                picks,
+                matte,
+            )
+            .map(|(_, f)| f)
+        })
+        .unwrap_err()
+        .to_string();
+        eprintln!("club-busy: {err}");
+        assert!(err.contains("no person at"), "{err}");
     }
 }

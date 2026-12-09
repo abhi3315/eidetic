@@ -57,7 +57,7 @@ impl PersonMatte {
             &MODEL,
             fetch,
             "person-matte model",
-            "add a text-behind-subject effect (or render one)",
+            "add a text-behind-subject or subject-pop effect (or render one)",
         )?;
         let session = crate::siglip::session_for_current_accelerator(&path, models_dir)?;
         let input = session
