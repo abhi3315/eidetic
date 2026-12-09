@@ -1027,18 +1027,15 @@ fn list<S: AsRef<str>>(items: &[S], word: &str) -> String {
     }
 }
 
-/// Put one punch-in on each run of section `k`'s consecutive slots that
-/// no use in `placed` covers (a slot carrying another effect ends a run and
-/// the next one starts after it): over the run's longest prefix within the
-/// effect's limits, when at least one of its slots gets a hit. Hits are
-/// [`punch_in::hits`] over `beats`, the reel's grid on the reel's timeline,
-/// each slot starting where the slots before it end, as the render and
+/// Put one punch-in on each run of section `k`'s consecutive slots: over
+/// the run's longest prefix within the effect's limits, when at least one
+/// of its slots gets a hit. Hits are [`punch_in::range_hits`] over `beats`,
+/// the reel's grid on the reel's timeline, as the render and
 /// [`eidetic_render::effects::check_beats`] count them; a slot without a hit
 /// plays as filmed. Joints are left as planned.
 pub fn place_punch_in(
     slots: &[Slot],
     section_of: &[usize],
-    placed: &[EffectUse],
     beats: Option<&[f64]>,
     k: usize,
     label: &str,
@@ -1051,34 +1048,17 @@ pub fn place_punch_in(
         return not(punch_in::NO_GRID.into());
     };
     let n = slots.len().min(section_of.len());
-    let taken = |i: usize| placed.iter().any(|u| (u.first - 1..u.last).contains(&i));
-    let mut any = false;
     let mut runs: Vec<Vec<usize>> = Vec::new();
     for i in slots_of(section_of, n, k) {
-        any = true;
-        if taken(i) {
-            continue;
-        }
         match runs.last_mut() {
             Some(run) if run.last().is_some_and(|&j| j + 1 == i) => run.push(i),
             _ => runs.push(vec![i]),
         }
     }
-    if !any {
+    if runs.is_empty() {
         return not("no slot of the reel is in this section".into());
     }
-    if runs.is_empty() {
-        return not("every slot of this section already carries another effect".into());
-    }
-    let starts: Vec<f64> = slots
-        .iter()
-        .scan(0.0, |at, s| {
-            let start = *at;
-            *at += s.duration;
-            Some(start)
-        })
-        .collect();
-    let hits = |i: usize, every| punch_in::hits(beats, starts[i], slots[i].duration, every).len();
+    let spans = reel::effect_spans(slots);
     let mut uses = Vec::new();
     let mut parts = Vec::new();
     let mut reasons = Vec::new();
@@ -1105,12 +1085,13 @@ pub fn place_punch_in(
         let Some((&first, &last)) = run[..take].first().zip(run[..take].last()) else {
             continue;
         };
-        let got: usize = (first..=last).map(|i| hits(i, p.every)).sum();
-        if got == 0 {
-            let beats_in: Vec<usize> = (first..=last).map(|i| hits(i, 1)).collect();
-            reasons.push(punch_in::no_hits(first + 1, last + 1, p.every, &beats_in));
-            continue;
-        }
+        let got = match punch_in::range_hits(beats, &spans, first + 1, last + 1, p.every) {
+            Ok(got) => got,
+            Err(why) => {
+                reasons.push(why);
+                continue;
+            }
+        };
         uses.push(EffectUse {
             effect: Effect::PunchIn(p.clone()),
             first: first + 1,
@@ -1257,10 +1238,9 @@ pub fn undrawable_joint(slots: &[Slot]) -> Option<String> {
 
 /// Place every effect `sections` ask for over a planned cut list, in this
 /// order: shape-splits first (they turn the joints inside them into cuts),
-/// then punch-ins (they change no joint and only skip the slots the splits
-/// took; their hits come from `beats`, the reel's grid on the reel's
-/// timeline), then text-behind-subjects (whose `check`, every visible frame
-/// as the render checks, sees the final joints). With `off` (why effects
+/// then punch-ins (their hits come from `beats`, the reel's grid on the
+/// reel's timeline), then text-behind-subjects (whose `check`, every visible
+/// frame as the render checks, sees the final joints). With `off` (why effects
 /// cannot be placed at all) or a joint the effects engine cannot draw,
 /// nothing is placed and nothing is touched. Returns the uses in slot order
 /// and one note per use asked for.
@@ -1307,7 +1287,7 @@ pub fn place_effects(
     }
     for (m, &(k, ask)) in asks.iter().enumerate() {
         if let EffectAsk::PunchIn(p) = ask {
-            let (u, note) = place_punch_in(slots, section_of, &placed, beats, k, label(k), p);
+            let (u, note) = place_punch_in(slots, section_of, beats, k, label(k), p);
             placed.extend(u);
             notes[m] = note;
         }
@@ -2422,14 +2402,12 @@ mod tests {
         uses.iter().map(|u| (u.first, u.last)).collect()
     }
 
-    /// Place section 0's punch-in with nothing placed before it, checking
-    /// that no joint moved.
+    /// Place section 0's punch-in, checking that no joint moved.
     fn punch_calm(secs: &[f64], section_of: &[usize], every: u32) -> (Vec<(usize, usize)>, String) {
         let s = slots(secs);
         let grid = beat_grid(0.5, 60.0);
         let before = joints(&s);
-        let (uses, note) =
-            place_punch_in(&s, section_of, &[], Some(&grid), 0, "calm", &punch(every));
+        let (uses, note) = place_punch_in(&s, section_of, Some(&grid), 0, "calm", &punch(every));
         assert_eq!(joints(&s), before);
         assert!(
             uses.iter()
@@ -2501,66 +2479,16 @@ mod tests {
     }
 
     #[test]
-    fn a_punch_in_never_covers_a_slot_carrying_another_effect() {
-        // Slots 4-6 carry a shape-split, its inner joints cuts.
-        let mut s = slots(&[1.0; 10]);
-        s[4].transition_in = Transition::Cut;
-        s[5].transition_in = Transition::Cut;
-        let grid = beat_grid(0.5, 20.0);
-        let split = EffectUse {
-            effect: Effect::ShapeSplit(split()),
-            first: 4,
-            last: 6,
-            seed: 0,
-        };
-        let placed = [split];
-        let (uses, note) = place_punch_in(&s, &[0; 10], &placed, Some(&grid), 0, "calm", &punch(1));
-        assert_eq!(ranges(&uses), [(1, 3), (7, 10)]);
-        assert_eq!(
-            note,
-            "calm: punch-in placed on slots 1-3 (3.0 s, 3 hits) and 7-10 (4.0 s, 4 hits)"
-        );
-        let mut all = uses.clone();
-        all.extend(placed.iter().cloned());
-        let spans = reel::effect_spans(&s);
-        eidetic_render::effects::check(&all, &spans).unwrap();
-        eidetic_render::effects::check_beats(&all, Some(&grid), &spans).unwrap();
-        for i in 1..=10 {
-            let n = all
-                .iter()
-                .filter(|u| (u.first..=u.last).contains(&i))
-                .count();
-            assert!(n <= 1, "slot {i} carries {n} effects");
-        }
-
-        // A section whose every slot is taken gets none.
-        let (uses, note) = place_punch_in(
-            &s,
-            &[1, 1, 1, 0, 0, 0, 1],
-            &placed,
-            Some(&grid),
-            0,
-            "drop",
-            &punch(1),
-        );
-        assert!(uses.is_empty());
-        assert_eq!(
-            note,
-            "drop: punch-in not placed: every slot of this section already carries another effect"
-        );
-    }
-
-    #[test]
     fn without_music_a_punch_in_is_not_placed() {
         let s = slots(&[2.0; 4]);
-        let (uses, note) = place_punch_in(&s, &[0; 4], &[], None, 0, "calm", &punch(2));
+        let (uses, note) = place_punch_in(&s, &[0; 4], None, 0, "calm", &punch(2));
         assert!(uses.is_empty());
         assert_eq!(
             note,
             format!("calm: punch-in not placed: {}", punch_in::NO_GRID)
         );
         assert!(note.contains("music"), "{note}");
-        let (uses, note) = place_punch_in(&s, &[1; 4], &[], Some(&[1.0]), 0, "calm", &punch(2));
+        let (uses, note) = place_punch_in(&s, &[1; 4], Some(&[1.0]), 0, "calm", &punch(2));
         assert!(uses.is_empty());
         assert_eq!(
             note,

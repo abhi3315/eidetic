@@ -7,7 +7,7 @@
 //! of 1 or more about a point inside the frame, so the picture always
 //! covers its panel: no edge of it ever shows.
 
-use super::named;
+use super::{SlotSpan, named};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -224,6 +224,31 @@ pub fn no_hits(first: usize, last: usize, every: u32, beats_in: &[usize]) -> Str
          or longer slots",
         nth(every)
     )
+}
+
+/// The hits a punch-in with `every` gets over the 1-based slots
+/// `first..=last` of a cut list of `slots`, each slot starting where the
+/// slots before it end, as the render counts them; or, when none of them
+/// gets one, why ([`no_hits`]). The range must lie inside `slots`.
+pub fn range_hits(
+    beats: &[f64],
+    slots: &[SlotSpan],
+    first: usize,
+    last: usize,
+    every: u32,
+) -> Result<usize, String> {
+    let mut start: f64 = slots[..first - 1].iter().map(|s| s.secs).sum();
+    let mut got = 0;
+    let mut beats_in = Vec::new();
+    for s in &slots[first - 1..last] {
+        got += hits(beats, start, s.secs, every).len();
+        beats_in.push(hits(beats, start, s.secs, 1).len());
+        start += s.secs;
+    }
+    if got == 0 {
+        return Err(no_hits(first, last, every, &beats_in));
+    }
+    Ok(got)
 }
 
 #[cfg(test)]

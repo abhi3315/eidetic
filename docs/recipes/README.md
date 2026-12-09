@@ -133,9 +133,8 @@ renders:
 - **punch-in**: every stretch of the section's slots, not only the first (a
   calm section often comes back around a drop), each getting one punch-in over
   its longest prefix within the effect's limits (1 to 16 slots, at most 30 s in
-  all); the slots after that prefix are noted as not covered. A slot that
-  already carries another effect ends the stretch, and the next one starts
-  after it. Hits are counted as the render counts them, on the reel's beat
+  all); the slots after that prefix are noted as not covered. Hits are
+  counted as the render counts them, on the reel's beat
   grid: a stretch whose slots get no hit at all is skipped with the reason,
   and a slot without a hit inside a placed stretch plays as filmed. No joint
   changes. It needs music: a reel planned without a beat grid gets none. With
@@ -152,10 +151,9 @@ renders:
   2 s shot is about 20 s, a 6 s shot about a minute, so one text can add up
   to 3 minutes per variation (much less on CUDA).
 
-They are placed in that order: shape-splits first (they turn the joints
-inside them into cuts), then punch-ins (they change no joint and skip the
-slots the splits took), then text-behind-subjects, whose frame checks see the
-final joints.
+A section holds one effect, so two effects never meet on a slot.
+Text-behind-subjects are placed last, after the shape-splits have turned
+their joints into cuts, so their frame checks see the final joints.
 
 Effects are placed only when the effects engine is installed (`eidetic engine
 install`) and the render's engine is `auto` or `hyperframes`. Otherwise nothing
