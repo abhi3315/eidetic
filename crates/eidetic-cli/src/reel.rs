@@ -1191,13 +1191,16 @@ pub fn effect_spans<'a>(
 /// effects-engine render keeps its `comp-*` composition under
 /// `<cache_dir>/render/`, named in the error and safe to delete. There the
 /// slots of a covering effect's range are prepared to play until the effect
-/// covers them, the faces in them are placed for the effect, and the
-/// music's tail fade is drawn in the composition.
+/// covers them, the faces in the slots of an effect that places them
+/// ([`panel_focus`]) are found, and the music's tail fade is drawn in the
+/// composition. `audio`'s beat grid ([`Music::beats`]) is what a punch-in
+/// zooms on: without one, a punch-in is refused before any segment is
+/// encoded.
 ///
 /// Returns notes on what the effects could not do as asked (a face a
-/// shape-split could not keep inside its shape) and, with `audio`, one
-/// giving the music's measured level and whether, and in which loudnorm
-/// mode, it was normalised.
+/// shape-split could not keep inside its shape, a punch-in's slot with no
+/// hit) and, with `audio`, one giving the music's measured level and
+/// whether, and in which loudnorm mode, it was normalised.
 ///
 /// A text-behind-subject's or subject-pop's slot must be cover-framed
 /// ([`require_cover`]); its segment is matted frame by frame with the
@@ -1235,8 +1238,10 @@ pub fn render(
     // Once per video slot, for the holds, the face placement and the
     // segments alike: each probe is an ffprobe run.
     let probes: Vec<_> = slots.iter().map(probe_video).collect();
+    let beats = audio.and_then(|m| m.beats);
     let holds = if effects {
         eidetic_render::effects::check(fx, &effect_spans(slots))?;
+        eidetic_render::effects::check_beats(fx, beats, &effect_spans(slots))?;
         refuse_nested_joints(slots).map_err(|e| joint_refusal(e, fx))?;
         require_cover(slots, fx, fit)?;
         // Only a covering range's last slot is asked for its overlap out.
@@ -1250,7 +1255,7 @@ pub fn render(
     // The music's fades and its level over the reel's span, measured before
     // any encode so a track ffmpeg cannot read fails the render at once.
     let music = audio
-        .map(|Music { track, start }| -> Result<_> {
+        .map(|Music { track, start, .. }| -> Result<_> {
             let fade_start = (total - 1.0).max(0.0);
             // Music cut in mid-track gets a 50 ms fade-in so it does not click.
             let fades = if start > 0.0 {
@@ -1362,7 +1367,7 @@ pub fn render(
                         .with_context(|| format!("{who}: ffmpeg could not treat the background"))?;
                     (back, path, compose::Under::Treated(treated))
                 }
-                Effect::Title(_) | Effect::ShapeSplit(_) => {
+                Effect::Title(_) | Effect::ShapeSplit(_) | Effect::PunchIn(_) => {
                     unreachable!("cutout_uses holds only effects that draw a cutout")
                 }
             };
@@ -1413,6 +1418,7 @@ pub fn render(
                 (Some(_), Some(last)) => tail_fade_secs(last),
                 _ => 0.0,
             },
+            beats: beats.map(<[f64]>::to_vec),
         };
         // The composition shares `render_root` with the segments, so they
         // are hard-linked into it, not copied.
@@ -1787,11 +1793,14 @@ fn segment_filter(
     (vf, extra)
 }
 
-/// The music under a render: the track, and where in it the reel starts.
+/// The music under a render: the track, where in it the reel starts, and
+/// its beats on the reel's timeline (a project's stored grid, already
+/// shifted by `start`), for effects that follow them.
 #[derive(Debug, Clone, Copy)]
 pub struct Music<'a> {
     pub track: &'a Path,
     pub start: f64,
+    pub beats: Option<&'a [f64]>,
 }
 
 /// Every encode in a render ends in 4:2:0, limited-range H.264 (High
@@ -2098,9 +2107,10 @@ fn picture_size(
 }
 
 /// Where each slot's face lands across a `size` frame (see
-/// [`frame_focus`]), for the slots a covering effect in `fx` keeps faces
-/// inside its shapes; None elsewhere. `probes` are the slots' probes, for
-/// a picture size no recorded geometry gives.
+/// [`frame_focus`]), for the slots of an effect in `fx` that places faces
+/// ([`EffectKind::places_faces`](eidetic_render::effects::EffectKind::places_faces));
+/// None elsewhere. `probes` are the slots' probes, for a picture size no
+/// recorded geometry gives.
 fn panel_focus(
     slots: &[Slot],
     probes: &[Option<eidetic_ingest::video::VideoProbe>],
@@ -2109,10 +2119,7 @@ fn panel_focus(
     size: (u32, u32),
 ) -> Vec<Option<f64>> {
     let mut focus = vec![None; slots.len()];
-    let covering = fx
-        .iter()
-        .filter(|u| u.effect.kind().role() == eidetic_render::effects::Role::Covering);
-    for u in covering {
+    for u in fx.iter().filter(|u| u.effect.kind().places_faces()) {
         for i in u.first - 1..u.last {
             let slot = &slots[i];
             if slot.kind == SlotKind::Video && slot.focus_x.is_some() {
@@ -5555,6 +5562,7 @@ mod tests {
             Some(Music {
                 track: &track,
                 start: 0.0,
+                beats: None,
             }),
             &untagged,
             cache.path(),
@@ -5592,6 +5600,7 @@ mod tests {
             Some(Music {
                 track: &tone,
                 start: 0.0,
+                beats: None,
             }),
             &untagged,
             cache.path(),
@@ -5713,6 +5722,7 @@ mod tests {
                 audio.map(|track| Music {
                     track: track.as_path(),
                     start: 0.0,
+                    beats: None,
                 }),
                 &tagged,
                 cache.path(),
@@ -6711,7 +6721,7 @@ mod tests {
     }
 
     #[test]
-    fn faces_are_placed_only_for_covering_ranges_from_the_recorded_geometry() {
+    fn faces_are_placed_only_for_effects_that_place_them_from_the_recorded_geometry() {
         use eidetic_render::effects::{Effect, EffectKind};
         let geometry = Geometry {
             width: 1920,
@@ -6738,12 +6748,20 @@ mod tests {
                 last: 5,
                 seed: 0,
             },
+            EffectUse {
+                effect: Effect::new(EffectKind::PunchIn, serde_json::json!({})).unwrap(),
+                first: 6,
+                last: 6,
+                seed: 0,
+            },
         ];
-        // Recorded geometry only: slot 4's picture size is unknown.
+        // Recorded geometry only: slot 4's picture size is unknown. The
+        // title's slot gets none; the shape-split's and the punch-in's do.
         let focus = panel_focus(&slots, &vec![None; 6], &fx, Fit::Cover, (1080, 1920));
         let placed: Vec<bool> = focus.iter().map(Option::is_some).collect();
-        assert_eq!(placed, [false, false, true, false, true, false]);
+        assert_eq!(placed, [false, false, true, false, true, true]);
         assert!((focus[2].unwrap() - 0.526).abs() < 1e-3);
+        assert_eq!(focus[5], focus[2]);
         // The recorded geometry comes before a probe.
         let probe = eidetic_ingest::video::VideoProbe {
             width: Some(640),

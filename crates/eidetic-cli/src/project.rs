@@ -17,14 +17,13 @@ use std::path::{Path, PathBuf};
 /// The newest project format this build reads; loaders refuse newer files.
 /// Version 2 adds `audio_start`, version 3 `effects` (the title), version 4
 /// the shape-split effect, version 5 the text-behind-subject, version 6 the
-/// subject-pop. A project is
-/// written
-/// as the oldest version that holds what it uses (the newest
+/// subject-pop, version 7 the punch-in. A project is written as the oldest
+/// version that holds what it uses (the newest
 /// [`format_for`] its effects, else 2 with a mid-track start, else 1), so
 /// older builds keep reading every project that means the same to them and
 /// refuse the ones they would mis-render. A new effect kind bumps it, so a build that does not know
 /// the kind says the project is newer rather than unreadable.
-const VERSION: u32 = 6;
+const VERSION: u32 = 7;
 
 /// The oldest project format that holds an effect of `kind`. The match is
 /// exhaustive so a new kind has to name its format here (a new one, with
@@ -35,6 +34,7 @@ fn format_for(kind: EffectKind) -> u32 {
         EffectKind::ShapeSplit => 4,
         EffectKind::TextBehindSubject => 5,
         EffectKind::SubjectPop => 6,
+        EffectKind::PunchIn => 7,
     }
 }
 
@@ -1844,6 +1844,8 @@ pub async fn render_project(
     let fx = proj.effects.clone();
     let output = target.path.clone();
     let (audio, audio_start, look) = (proj.audio.clone(), proj.audio_start, proj.look);
+    // Already on the reel's timeline (see `ReelProject::audio_start`).
+    let beats = proj.grid.as_ref().map(|g| g.beats.clone());
     let tag = proj.id.map(ProjectId::render_tag);
     let check = target.before_publish.clone();
     let cache_dir = cache_dir.to_path_buf();
@@ -1856,6 +1858,7 @@ pub async fn render_project(
         let music = audio.as_deref().map(|track| reel::Music {
             track,
             start: audio_start,
+            beats: beats.as_deref(),
         });
         reel::render(
             &slots,
@@ -2695,11 +2698,11 @@ pub async fn apply_ops(
     }
 
     // Effects, in original slot numbers, then carried through the drops and
-    // the reorder. Every length is final here (swaps keep them), so the
-    // effects are checked against the edited cut list before a swap loads
-    // anything: the ranges first, which is all the carrying needs, then the
-    // limits on the result, so a drop in the same batch can bring a range
-    // back inside them.
+    // the reorder. They are checked against the edited cut list before a
+    // swap loads anything: the ranges first, which is all the carrying
+    // needs, then the limits on the result, so a drop in the same batch can
+    // bring a range back inside them. A swap to a shorter clip shortens its
+    // slot, so the final cut list is checked again below.
     // Each effect with the op that set or added it in this edit: those
     // uses keep their params where anchoring would fit them, and their
     // footage is sampled below.
@@ -2833,7 +2836,8 @@ pub async fn apply_ops(
                 &focus,
             );
             // A swap replaces the footage, not the edit decision: the
-            // slot keeps its joint (and its length, above).
+            // slot keeps its joint (and its length, above, unless the clip
+            // is shorter).
             slot.transition_in = old.transition_in;
             let mut geometry_for = std::collections::HashMap::new();
             geometry_for.insert(hit.id, hit.storage_path.clone());
@@ -2880,6 +2884,17 @@ pub async fn apply_ops(
     if let Some(look) = look {
         proj.look = look;
     }
+    // On the final cut list, every edit: a swap to a shorter clip shortens
+    // its slot, and a retime anywhere moves the later slots against the
+    // beats.
+    let spans = reel::effect_spans(&proj.slots);
+    effects::check(&proj.effects, &spans).map_err(refused)?;
+    effects::check_beats(
+        &proj.effects,
+        proj.grid.as_ref().map(|g| g.beats.as_slice()),
+        &spans,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}; nothing was changed"))?;
     check_cutouts(proj, config, &order, sampled).await?;
     proj.modified = Utc::now();
     Ok(notes)
@@ -2969,7 +2984,7 @@ async fn check_cutouts(
                         Ok(fractions)
                     })
                 }
-                Effect::Title(_) | Effect::ShapeSplit(_) => {
+                Effect::Title(_) | Effect::ShapeSplit(_) | Effect::PunchIn(_) => {
                     unreachable!("cutout_uses holds only effects that draw a cutout")
                 }
             };
@@ -4360,9 +4375,10 @@ mod tests {
             title("x", 1, 2),
             title("y", 4, 4),
             split(5, 7, serde_json::json!({"shapes": ["wedge", "iris"]})),
+            punched(8, 9, serde_json::json!({"style": "punch"})),
         ];
         let (kept, notes) =
-            anchor_effects(fx.clone(), &[false; 3], 7, &[0, 1, 2, 3, 4, 5, 6]).unwrap();
+            anchor_effects(fx.clone(), &[false; 4], 9, &[0, 1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
         assert_eq!(kept, fx);
         assert!(notes.is_empty());
     }
@@ -5055,6 +5071,174 @@ mod tests {
             serde_json::json!({"background": "blur", "amount": 0.6})
         );
         assert_eq!(ReelProject::load(&path).unwrap().effects, p.effects);
+    }
+
+    fn punched(first: usize, last: usize, params: serde_json::Value) -> EffectUse {
+        EffectUse {
+            effect: Effect::new(EffectKind::PunchIn, params).unwrap(),
+            first,
+            last,
+            seed: 0,
+        }
+    }
+
+    /// A grid with `beats` (seconds) at 120 bpm.
+    fn beat_grid(beats: Vec<f64>) -> BeatGrid {
+        BeatGrid {
+            bpm: 120.0,
+            beats,
+            downbeats: vec![],
+            high_energy: vec![],
+            tracker: eidetic_ingest::beats::Tracker::Ellis,
+            model: None,
+            fallback: None,
+        }
+    }
+
+    /// [`four`] (slots of 2, 3, 4 and 5 s from reel 0, 2, 5 and 9 s) with a
+    /// beat every 0.5 s.
+    fn four_on_beats() -> ReelProject {
+        let mut p = four();
+        p.grid = Some(beat_grid((0..=40).map(|i| f64::from(i) * 0.5).collect()));
+        p
+    }
+
+    fn add_punch(first: usize, last: usize, params: serde_json::Value) -> serde_json::Value {
+        serde_json::json!([{"op": "add_effect", "effect": "punch-in", "first": first,
+                            "last": last, "params": params}])
+    }
+
+    /// A punch-in edit is refused, before any model is loaded, when its slot
+    /// already has an effect, when the reel has no beat grid, or when its
+    /// range gets no hit; one that fits is added.
+    #[tokio::test]
+    async fn punch_in_edits_need_a_slot_of_its_own_the_beat_grid_and_a_hit() {
+        for (setup, ops, want) in [
+            (
+                four_on_beats as fn() -> ReelProject,
+                add_punch(2, 3, serde_json::json!({})),
+                "effects 1 (title) and 2 (punch-in) both cover slot 2; at most one effect per slot",
+            ),
+            (
+                four,
+                add_punch(3, 4, serde_json::json!({})),
+                "effect 2 (punch-in over slots 3-4): punch-in zooms on the music's beats, and \
+                 this reel has no beat grid",
+            ),
+            (
+                four_on_beats,
+                add_punch(1, 1, serde_json::json!({"every": 4})),
+                "effect 2 (punch-in over slots 1-1): no slot gets a hit: a hit lands on every \
+                 4th beat after a slot's cut and at least 0.15 s before its end, and slots 1-1 \
+                 hold 3 such beat(s)",
+            ),
+            (
+                four_on_beats,
+                add_punch(3, 3, serde_json::json!({"every": 3})),
+                "every 3 is not 1, 2 or 4",
+            ),
+        ] {
+            let mut p = setup();
+            p.effects = vec![title("x", 2, 2)];
+            let err = apply_without_models(&mut p, ops.clone()).await;
+            assert!(err.contains(want), "{ops}: {err}");
+        }
+        let mut p = four_on_beats();
+        p.effects = vec![title("x", 2, 2)];
+        apply(
+            &mut p,
+            add_punch(3, 4, serde_json::json!({"style": "punch"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(effect_ranges(&p), [(2, 2), (3, 4)]);
+        assert_eq!(p.effects[1].effect.kind(), EffectKind::PunchIn);
+        p.validate().unwrap();
+    }
+
+    /// The hits are not stored: a retime keeps the effect on its slots and
+    /// moves them on the next render, and one that leaves the range without
+    /// a hit is refused.
+    #[tokio::test]
+    async fn a_retime_keeps_a_punch_in_on_its_slots_and_moves_its_hits() {
+        let hits = |p: &ReelProject| -> Vec<f64> {
+            let beats = &p.grid.as_ref().unwrap().beats;
+            let start: f64 = p.slots[..2].iter().map(|s| s.duration).sum();
+            effects::punch_in::hits(beats, start, p.slots[2].duration, 2)
+        };
+        let mut p = four_on_beats();
+        p.effects = vec![punched(3, 4, serde_json::json!({}))];
+        let before = hits(&p);
+        assert_eq!(before, [6.0, 7.0, 8.0]);
+        apply(
+            &mut p,
+            serde_json::json!([{"op": "retime", "slot": 1, "secs": 2.5}]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(effect_ranges(&p), [(3, 4)]);
+        let stored = serde_json::to_value(&p.effects[0]).unwrap();
+        assert_eq!(
+            stored["params"],
+            serde_json::json!({"style": "pulse", "scale": 1.12, "every": 2})
+        );
+        assert_eq!(hits(&p), [6.5, 7.5, 8.5]);
+
+        // Slot 1 (2 s, four beats) has one hit with every 2; cut to 0.9 s it
+        // has none, and neither has the range.
+        let mut p = four_on_beats();
+        p.effects = vec![punched(1, 1, serde_json::json!({}))];
+        let err = apply_without_models(
+            &mut p,
+            serde_json::json!([{"op": "retime", "slot": 1, "secs": 0.9}]),
+        )
+        .await;
+        assert!(
+            err.contains("effect 1 (punch-in over slots 1-1): no slot gets a hit"),
+            "{err}"
+        );
+        assert!(err.ends_with("; nothing was changed"), "{err}");
+    }
+
+    /// The stored grid is already on the reel's timeline: a reel whose
+    /// music starts 2 s into a track whose only beats are at 2.5-3.5 s has
+    /// hits at 0.5-1.5 s of its first slot, and the edit takes them as is.
+    #[tokio::test]
+    async fn a_mid_track_start_reads_the_stored_grid_on_the_reels_timeline() {
+        let mut p = four();
+        p.audio_start = 2.0;
+        p.grid = Some(beat_grid(vec![2.5, 3.0, 3.5]).starting_at(2.0));
+        apply(&mut p, add_punch(1, 1, serde_json::json!({"every": 1})))
+            .await
+            .unwrap();
+        let beats = &p.grid.as_ref().unwrap().beats;
+        assert_eq!(
+            effects::punch_in::hits(beats, 0.0, p.slots[0].duration, 1),
+            [0.5, 1.0, 1.5]
+        );
+    }
+
+    /// The punch-in needs format 7.
+    #[test]
+    fn a_punch_in_project_saves_as_version_7() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.json");
+        let mut p = four_on_beats();
+        p.effects = vec![
+            title("x", 1, 1),
+            punched(2, 4, serde_json::json!({"every": 1})),
+        ];
+        p.save(&path).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(v["version"], 7);
+        assert_eq!(v["effects"][1]["effect"], "punch-in");
+        assert_eq!(
+            v["effects"][1]["params"],
+            serde_json::json!({"style": "pulse", "scale": 1.12, "every": 1})
+        );
+        let back = ReelProject::load(&path).unwrap();
+        assert_eq!(back.effects, p.effects);
+        back.validate().unwrap();
     }
 
     /// The postcard starter's sections, as planning fills them.

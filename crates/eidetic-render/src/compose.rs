@@ -36,6 +36,12 @@
 //! ffmpeg), which the effect fades in by opacity, then the cutout, both
 //! clips on their own tracks with the footage's window.
 //!
+//! A punch-in draws nothing of its own: from the same `renderAt(t)` it
+//! scales each covered slot's footage (`v<i>`) inside its panel about the
+//! slot's face or the frame's centre, on the hits worked out from the
+//! timeline's beats ([`Timeline::beats`], [`effects::punch_in`]). Panels,
+//! their markup and the joints are untouched.
+//!
 //! A timeline without effects and without a tail fade writes exactly what
 //! it did before effects existed.
 
@@ -58,6 +64,10 @@ pub struct Timeline {
     /// Seconds over which the picture fades to black at the end of the
     /// reel (0 = no fade): linearly, as ffmpeg's `fade=t=out`.
     pub fade_out: f64,
+    /// The music's beat times on the reel's timeline (seconds, ascending),
+    /// for effects that follow them (a punch-in); None when the reel has no
+    /// beat grid.
+    pub beats: Option<Vec<f64>>,
 }
 
 /// One prepared segment on a [`Timeline`]. Its reel start is the sum of the
@@ -78,7 +88,8 @@ pub struct Segment {
     /// cut, as in the ffmpeg engine.
     pub joint: Joint,
     /// Where the subject sits across the prepared frame (0..1 of its
-    /// width), for effects that keep it inside a shape; None = unknown.
+    /// width), for effects that place faces ([`EffectKind::places_faces`]);
+    /// None = unknown.
     pub focus: Option<f64>,
     /// The cutout of the person over this segment, for an effect over it
     /// that draws one ([`EffectKind::cutout`]), and only then.
@@ -206,6 +217,16 @@ fn validate(t: &Timeline) -> Result<()> {
             t.fade_out
         ));
     }
+    if let Some(beats) = &t.beats
+        && let Some(n) =
+            (0..beats.len()).find(|&n| !beats[n].is_finite() || (n > 0 && beats[n] < beats[n - 1]))
+    {
+        return invalid(format!(
+            "beat {} at {} s is not a finite time after the beat before it",
+            n + 1,
+            beats[n]
+        ));
+    }
     // The effects first: inside a covering range a segment's extra is its
     // hold, which only the cut rule keeps from reading as a joint's length.
     let spans: Vec<SlotSpan> = t
@@ -217,6 +238,7 @@ fn validate(t: &Timeline) -> Result<()> {
         })
         .collect();
     effects::check(&t.effects, &spans)?;
+    effects::check_beats(&t.effects, t.beats.as_deref(), &spans)?;
     for (i, _, d) in t.joints() {
         check_joint(i + 1, d, t.segments[i].visible)?;
     }
@@ -303,7 +325,12 @@ fn validate(t: &Timeline) -> Result<()> {
                      effect"
                 ));
             }
-            (effects::Effect::Title(_) | effects::Effect::ShapeSplit(_), _) => {
+            (
+                effects::Effect::Title(_)
+                | effects::Effect::ShapeSplit(_)
+                | effects::Effect::PunchIn(_),
+                _,
+            ) => {
                 unreachable!("cutout_uses holds only effects that draw a cutout")
             }
         }
@@ -544,6 +571,9 @@ fn effect_parts(t: &Timeline) -> EffectParts {
                     v["fade_secs"] = serde_json::json!(effects::subject_pop::FADE_SECS);
                     inside.push((i, subject_pop_host(k, i, starts[i], &t.segments[i])));
                 }
+                effects::Effect::PunchIn(p) => {
+                    v["slots"] = punch_in_slots(t, &starts, k, u, p, &mut notes);
+                }
             }
             v
         })
@@ -581,6 +611,54 @@ fn effect_parts(t: &Timeline) -> EffectParts {
         inside,
         notes,
     }
+}
+
+/// What a punch-in use `k` adds to its `FX` entry: per covered segment its
+/// panel and footage ids, the zoom's origin (percent of the frame: the face
+/// at shape-split's face height, else the centre), its hits and their moves
+/// ([`effects::punch_in`]), and the window its footage plays in. Slots
+/// without a hit become a note.
+fn punch_in_slots(
+    t: &Timeline,
+    starts: &[f64],
+    k: usize,
+    u: &EffectUse,
+    p: &effects::PunchInParams,
+    notes: &mut Vec<String>,
+) -> serde_json::Value {
+    use effects::{punch_in, shape_split::FACE_Y};
+    let beats = t.beats.as_deref().expect("validated: a punch-in has beats");
+    let mut silent = Vec::new();
+    let slots: Vec<serde_json::Value> = (u.first - 1..u.last)
+        .map(|i| {
+            let s = &t.segments[i];
+            let hits = punch_in::hits(beats, starts[i], s.visible, p.every);
+            if hits.is_empty() {
+                silent.push((i + 1).to_string());
+            }
+            let moves = punch_in::moves(p, &hits, starts[i] + s.visible);
+            let origin = s.focus.map_or([50.0, 50.0], |x| [x * 100.0, FACE_Y]);
+            serde_json::json!({
+                "panel": format!("p{i}"),
+                "video": format!("v{i}"),
+                "origin": origin,
+                "hits": hits,
+                "moves": moves,
+                "start": starts[i],
+                "until": starts[i] + s.visible + s.extra,
+            })
+        })
+        .collect();
+    if !silent.is_empty() {
+        notes.push(format!(
+            "{}: slot(s) {} get no hit (no beat for it after the cut and before the slot's last \
+             {} s), so they play without a zoom",
+            u.name(k + 1),
+            silent.join(", "),
+            punch_in::END_MARGIN
+        ));
+    }
+    serde_json::Value::Array(slots)
 }
 
 /// The host of a subject-pop use `k` over segment `i`, which starts at
@@ -1098,6 +1176,7 @@ mod tests {
             ],
             effects: vec![],
             fade_out: 0.0,
+            beats: None,
         }
     }
 
@@ -1189,6 +1268,7 @@ mod tests {
             ],
             effects: vec![],
             fade_out: 0.0,
+            beats: None,
         };
         write(&t, comp.path()).unwrap();
         let html = std::fs::read_to_string(comp.path().join("index.html")).unwrap();
@@ -1427,6 +1507,7 @@ console.log(JSON.stringify(out));
             ],
             effects: vec![],
             fade_out: 0.0,
+            beats: None,
         };
         write(&t, comp.path()).unwrap();
         let times = [0.5, 1.2, 1.5, 2.2, 3.1, 3.9, 4.1, 4.7];
@@ -1699,6 +1780,7 @@ console.log(JSON.stringify(out));
                 .collect(),
             effects: vec![split_over(2, 6, params, seed)],
             fade_out: 0.0,
+            beats: None,
         }
     }
 
@@ -2114,6 +2196,7 @@ console.log(JSON.stringify(out));
                 seed: 0,
             }],
             fade_out: 0.0,
+            beats: None,
         }
     }
 
@@ -2477,6 +2560,7 @@ console.log(JSON.stringify(out));
                 seed: 0,
             }],
             fade_out: 0.0,
+            beats: None,
         }
     }
 
@@ -2667,5 +2751,297 @@ console.log(JSON.stringify(out));
         assert!(o[4] > 0.0 && o[4] < 1.0, "{o:?}");
         assert_eq!(&o[6..], [1.0, 1.0, 1.0, 1.0], "{o:?}");
         assert!(o.windows(2).all(|w| w[0] <= w[1]), "{o:?}");
+    }
+
+    /// Five 1080x1920 segments in `dir` of 1, 2, 2, 2 and 1 s (reel starts
+    /// 0, 1, 3, 5 and 7 s), a crossfade into slot 2 and a slide out of slot
+    /// 4, segment 3 with a face at x 0.3, a beat every 0.5 s, and a punch-in
+    /// with `params` over slots 2-4.
+    fn punched(dir: &Path, params: serde_json::Value) -> Timeline {
+        let p = dir.join("seg.mov");
+        std::fs::write(&p, b"x").unwrap();
+        let mut segments: Vec<Segment> = [1.0, 2.0, 2.0, 2.0, 1.0]
+            .iter()
+            .map(|&v| segment(&p, v, 0.0, Joint::Cut))
+            .collect();
+        segments[0].extra = 0.5;
+        segments[1].joint = Joint::Crossfade;
+        segments[3].extra = 0.4;
+        segments[4].joint = Joint::Slide;
+        segments[2].focus = Some(0.3);
+        Timeline {
+            width: 1080,
+            height: 1920,
+            fps: 30,
+            segments,
+            effects: vec![EffectUse {
+                effect: crate::effects::Effect::new(EffectKind::PunchIn, params).unwrap(),
+                first: 2,
+                last: 4,
+                seed: 0,
+            }],
+            fade_out: 0.0,
+            beats: Some((0..=16).map(|i| f64::from(i) * 0.5).collect()),
+        }
+    }
+
+    /// The line of `html` that starts with `prefix`.
+    fn line<'a>(html: &'a str, prefix: &str) -> &'a str {
+        html.lines()
+            .find(|l| l.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no {prefix} line"))
+    }
+
+    #[test]
+    fn a_punch_in_writes_its_hits_and_origins_as_data_and_leaves_the_markup_alone() {
+        let src = tempfile::tempdir().unwrap();
+        let comp = tempfile::tempdir().unwrap();
+        let t = punched(src.path(), serde_json::json!({}));
+        let notes = write(&t, comp.path()).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        let html = read(&comp.path().join("index.html"));
+        let plain_dir = tempfile::tempdir().unwrap();
+        let plain = Timeline {
+            effects: vec![],
+            ..t.clone()
+        };
+        write(&plain, plain_dir.path()).unwrap();
+        let without = read(&plain_dir.path().join("index.html"));
+        // Every panel, the windows and the joints as without the effect.
+        for i in 0..5 {
+            assert_eq!(panel_markup(&html, i), panel_markup(&without, i), "p{i}");
+        }
+        for prefix in ["const S=", "const J="] {
+            assert_eq!(line(&html, prefix), line(&without, prefix));
+        }
+        assert!(line(&html, "const J=").contains(r#"k:"fade""#), "{html}");
+        assert!(
+            line(&html, "const J=").contains(r#"k:"slideleft""#),
+            "{html}"
+        );
+
+        let u = &fx(&html)[0];
+        assert_eq!(u["id"], "punch-in");
+        assert_eq!(
+            (u["start"].clone(), u["end"].clone()),
+            (1.0.into(), 7.0.into())
+        );
+        let slots = u["slots"].as_array().unwrap();
+        let field = |key: &str| -> Vec<serde_json::Value> {
+            slots.iter().map(|s| s[key].clone()).collect()
+        };
+        // The zoom applies to the covered slots' own footage only.
+        assert_eq!(field("panel"), ["p1", "p2", "p3"]);
+        assert_eq!(field("video"), ["v1", "v2", "v3"]);
+        // Every other beat after each cut, never the cut's own.
+        assert_eq!(
+            field("hits"),
+            [
+                serde_json::json!([2.0]),
+                serde_json::json!([4.0]),
+                serde_json::json!([6.0])
+            ]
+        );
+        // About the face (its x, shape-split's face height) or the centre.
+        let y = crate::effects::shape_split::FACE_Y;
+        assert_eq!(
+            field("origin"),
+            [
+                serde_json::json!([50.0, 50.0]),
+                serde_json::json!([30.0, y]),
+                serde_json::json!([50.0, 50.0])
+            ]
+        );
+        // Each slot's footage window, the slide's overlap included.
+        assert_eq!(field("start"), [1.0, 3.0, 5.0]);
+        assert_eq!(field("until"), [3.0, 5.0, 7.4]);
+        // Pulse: each hit zooms in to 1.12 and back.
+        for s in slots {
+            let m = s["moves"].as_array().unwrap();
+            assert_eq!(m.len(), 2, "{s}");
+            assert_eq!(m[0]["at"], s["hits"][0], "{s}");
+            assert_eq!(
+                (m[0]["to"].clone(), m[0]["ease"].clone()),
+                (1.12.into(), "expoOut".into())
+            );
+            assert_eq!(
+                (m[1]["to"].clone(), m[1]["ease"].clone()),
+                (1.0.into(), "power3Out".into())
+            );
+        }
+
+        assert!(
+            html.contains("<script src=\"runtime.js\"></script>\n<script src=\"effects/punch-in.js\"></script>\n"),
+            "{html}"
+        );
+        let runtime = read(&comp.path().join("runtime.js"));
+        let module = read(&comp.path().join("effects/punch-in.js"));
+        assert_eq!(module, EffectKind::PunchIn.module());
+        for (name, text) in [
+            ("index.html", &html),
+            ("runtime.js", &runtime),
+            ("module", &module),
+        ] {
+            assert!(
+                !text.contains("http://") && !text.contains("https://"),
+                "{name} names a URL"
+            );
+        }
+        // A transform, not a CSS filter: nothing that changes between renders.
+        let style = &html[html.find("<style>").unwrap()..html.find("</style>").unwrap()];
+        for (name, text) in [("style", style), ("module", &module)] {
+            for banned in ["filter", "blur", "text-shadow", "textShadow"] {
+                assert!(!text.contains(banned), "the {name} uses {banned}");
+            }
+        }
+        // Its host sits in the effects layer and draws nothing.
+        assert!(
+            html.contains(r#"<div id="effects" style="position:absolute;inset:0;z-index:6;pointer-events:none"><div id="fx0" class="fx"></div></div>"#),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn a_punch_in_without_beats_or_hits_is_refused_and_a_hitless_slot_is_noted() {
+        let src = tempfile::tempdir().unwrap();
+        let good = punched(src.path(), serde_json::json!({}));
+        let with = |f: &dyn Fn(&mut Timeline)| {
+            let mut t = good.clone();
+            f(&mut t);
+            t
+        };
+        for (n, (t, want)) in [
+            (with(&|t| t.beats = None), "this reel has no beat grid"),
+            (
+                with(&|t| {
+                    t.effects[0] = EffectUse {
+                        effect: crate::effects::Effect::new(
+                            EffectKind::PunchIn,
+                            serde_json::json!({"every": 4}),
+                        )
+                        .unwrap(),
+                        ..t.effects[0].clone()
+                    }
+                }),
+                "effect 1 (punch-in over slots 2-4): no slot gets a hit",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let comp = src.path().join(format!("comp-{n}"));
+            let err = write(&t, &comp).unwrap_err();
+            assert!(matches!(err, Error::InvalidEffect { .. }), "{n}: {err}");
+            assert!(err.to_string().contains(want), "{n}: {err}");
+            assert!(!comp.exists(), "{n}: wrote {comp:?}");
+        }
+        let comp = src.path().join("unsorted");
+        let err = write(&with(&|t| t.beats = Some(vec![0.5, f64::NAN])), &comp).unwrap_err();
+        assert!(matches!(err, Error::InvalidTimeline { .. }), "{err}");
+        assert!(err.to_string().contains("beat 2 at NaN s"), "{err}");
+        let err = write(&with(&|t| t.beats = Some(vec![1.0, 0.5])), &comp).unwrap_err();
+        assert!(err.to_string().contains("beat 2 at 0.5 s"), "{err}");
+        assert!(!comp.exists());
+        // Slot 3 cut to 1 s holds one beat after its cut: no hit with every
+        // 2, which is fine, and said.
+        let comp = src.path().join("short");
+        let notes = write(&with(&|t| t.segments[2].visible = 1.0), &comp).unwrap();
+        assert_eq!(
+            notes,
+            [
+                "effect 1 (punch-in over slots 2-4): slot(s) 3 get no hit (no beat for it after the \
+              cut and before the slot's last 0.15 s), so they play without a zoom"
+            ]
+        );
+        let u = &fx(&read(&comp.join("index.html")))[0];
+        assert_eq!(u["slots"][1]["hits"], serde_json::json!([]));
+        assert_eq!(u["slots"][1]["moves"], serde_json::json!([]));
+    }
+
+    /// Per time: each footage's transform (null where the effect never
+    /// touched it), each panel's overflow and slot 3's transform origin.
+    const PUNCH: &str = "({v:[0,1,2,3,4].map(i=>hosts['v'+i]?.style.transform??null),\
+        o:hPanels.map(p=>p.style.overflow??null),org:hosts.v2.style.transformOrigin})";
+
+    fn scale_of(v: &serde_json::Value) -> f64 {
+        v.as_str()
+            .and_then(|s| s.strip_prefix("scale("))
+            .and_then(|s| s.strip_suffix(')'))
+            .unwrap_or_else(|| panic!("not a scale: {v}"))
+            .parse()
+            .unwrap()
+    }
+
+    #[test]
+    fn render_at_pulses_on_each_hit_and_leaves_the_footage_alone_between_them() {
+        let src = tempfile::tempdir().unwrap();
+        let comp = tempfile::tempdir().unwrap();
+        let t = punched(src.path(), serde_json::json!({"scale": 1.2}));
+        write(&t, comp.path()).unwrap();
+        // Slot 2's hit at 2 s: up by 2.06, back to 1 by 2.6 (60% of the gap
+        // to its end at 3 s). Slot 3's at 4 s, back by 4.6.
+        let times = [0.5, 1.2, 1.99, 2.03, 2.06, 2.3, 2.61, 2.65, 4.7, 8.0];
+        let Some(out) = run_page(comp.path(), 5, &times, PUNCH) else {
+            return;
+        };
+        let v = |i: usize, slot: usize| out[i]["v"][slot].clone();
+        let o = |i: usize, panel: usize| out[i]["o"][panel].clone();
+        assert_eq!(out[0]["org"], "30% 40%", "{out}");
+        // The slots outside the range are never touched.
+        for i in 0..times.len() {
+            assert_eq!(v(i, 0), serde_json::Value::Null, "{out}");
+            assert_eq!(v(i, 4), serde_json::Value::Null, "{out}");
+            assert_eq!(o(i, 0), serde_json::Value::Null, "{out}");
+        }
+        // Before the slot, and inside it before its first hit: as filmed.
+        for i in [0, 1, 2] {
+            assert_eq!(v(i, 1), "none", "{i}: {out}");
+            assert_eq!(o(i, 1), "", "{i}: {out}");
+        }
+        // Rising, at its peak, on the way back: zoomed and clipped.
+        let (rising, peak, back) = (scale_of(&v(3, 1)), scale_of(&v(4, 1)), scale_of(&v(5, 1)));
+        assert!(rising > 1.0 && rising < peak, "{out}");
+        assert!((peak - 1.2).abs() < 1e-9, "{out}");
+        assert!(back > 1.0 && back < peak, "{out}");
+        for i in [3, 4, 5] {
+            assert_eq!(o(i, 1), "hidden", "{i}: {out}");
+        }
+        // Back to its size by 60% of the gap, and left alone after.
+        for i in [6, 7] {
+            assert_eq!(v(i, 1), "none", "{i}: {out}");
+            assert_eq!(o(i, 1), "", "{i}: {out}");
+        }
+        // Between slot 3's hits and past the range.
+        assert_eq!(v(8, 2), "none", "{out}");
+        assert_eq!(v(9, 3), "none", "{out}");
+    }
+
+    #[test]
+    fn render_at_punches_in_holds_and_punches_back_out() {
+        let src = tempfile::tempdir().unwrap();
+        let comp = tempfile::tempdir().unwrap();
+        // Every beat: slot 2's hits at 1.5, 2 and 2.5 s; slot 4's at 5.5, 6
+        // and 6.5 s, the last one held through the slide out to 7.4 s.
+        let t = punched(
+            src.path(),
+            serde_json::json!({"style": "punch", "scale": 1.2, "every": 1}),
+        );
+        write(&t, comp.path()).unwrap();
+        let times = [1.45, 1.6, 1.9, 2.1, 2.45, 2.6, 2.99, 3.0, 7.2, 7.4];
+        let Some(out) = run_page(comp.path(), 5, &times, PUNCH) else {
+            return;
+        };
+        let v = |i: usize, slot: usize| out[i]["v"][slot].clone();
+        assert_eq!(v(0, 1), "none", "before the first hit: {out}");
+        assert_eq!(v(1, 1), "scale(1.2)", "snapped in: {out}");
+        assert_eq!(v(2, 1), "scale(1.2)", "held: {out}");
+        assert_eq!(v(3, 1), "none", "snapped back out: {out}");
+        assert_eq!(v(4, 1), "none", "held out: {out}");
+        assert_eq!(v(5, 1), "scale(1.2)", "in again: {out}");
+        assert_eq!(v(6, 1), "scale(1.2)", "to the slot's end: {out}");
+        assert_eq!(v(7, 1), "none", "its footage has stopped: {out}");
+        assert_eq!(out[5]["o"][1], "hidden", "{out}");
+        assert_eq!(v(8, 3), "scale(1.2)", "held through the slide: {out}");
+        assert_eq!(v(9, 3), "none", "past its window: {out}");
     }
 }

@@ -5,9 +5,11 @@
 //! plus one embedded JS module the composition writer mounts. Nothing is
 //! loaded from disk. An [`EffectUse`] anchors an effect to a contiguous
 //! range of base-track slots; [`check`] is the one rule set projects and
-//! timelines share. An overlay draws over its slots; a covering effect
-//! composes them itself, so its inner joints must be cuts and every slot in
-//! its range keeps playing until the effect covers it ([`holds`]).
+//! timelines share. An overlay leaves its slots' timing and joints alone
+//! (it draws over them or inside their panels); a covering effect composes
+//! them itself, so its inner joints must be cuts and every slot in its range
+//! keeps playing until the effect covers it ([`holds`]). [`check_beats`]
+//! holds the rule for effects that follow the music's beats.
 
 use crate::{Error, Result};
 use schemars::JsonSchema;
@@ -15,9 +17,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::ops::RangeInclusive;
 
+pub mod punch_in;
 pub mod shape_split;
 pub mod subject_pop;
 pub mod text_behind;
+pub use punch_in::{PunchInParams, Style};
 pub use shape_split::{Shape, ShapeSplitParams};
 pub use subject_pop::{Background, SubjectPopParams};
 pub use text_behind::TextBehindParams;
@@ -39,13 +43,18 @@ pub enum EffectKind {
     /// one shot.
     #[serde(rename = "subject-pop")]
     SubjectPop,
+    /// The footage of a run of slots zooms in on the music's beats.
+    #[serde(rename = "punch-in")]
+    PunchIn,
 }
 
 /// How an effect relates to the slots it covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
-    /// Draws over its slots, which play and join as they would without it.
+    /// Leaves its slots' timing and joints alone: they play and join as
+    /// they would without it, and it draws over them (a title) or inside
+    /// their panels (text-behind-subject, subject-pop, punch-in's zoom).
     Overlay,
     /// Composes its slots itself: the joints inside its range are its own,
     /// so they must be cuts, and every slot plays until the effect covers it.
@@ -64,13 +73,15 @@ pub struct Limits {
 }
 
 impl EffectKind {
-    pub const ALL: [EffectKind; 4] = [
+    pub const ALL: [EffectKind; 5] = [
         EffectKind::Title,
         EffectKind::ShapeSplit,
         EffectKind::TextBehindSubject,
         EffectKind::SubjectPop,
+        EffectKind::PunchIn,
     ];
-    pub const NAMES: &'static str = "title, shape-split, text-behind-subject, subject-pop";
+    pub const NAMES: &'static str =
+        "title, shape-split, text-behind-subject, subject-pop, punch-in";
 
     /// The effect named `name`, or the valid names.
     pub fn parse(name: &str) -> Result<EffectKind> {
@@ -85,6 +96,7 @@ impl EffectKind {
             EffectKind::ShapeSplit => "shape-split",
             EffectKind::TextBehindSubject => "text-behind-subject",
             EffectKind::SubjectPop => "subject-pop",
+            EffectKind::PunchIn => "punch-in",
         }
     }
 
@@ -94,16 +106,29 @@ impl EffectKind {
             EffectKind::Title
             | EffectKind::ShapeSplit
             | EffectKind::TextBehindSubject
-            | EffectKind::SubjectPop => 1,
+            | EffectKind::SubjectPop
+            | EffectKind::PunchIn => 1,
         }
     }
 
+    /// How the effect relates to the slots it covers.
     pub fn role(self) -> Role {
         match self {
-            EffectKind::Title | EffectKind::TextBehindSubject | EffectKind::SubjectPop => {
-                Role::Overlay
-            }
+            EffectKind::Title
+            | EffectKind::TextBehindSubject
+            | EffectKind::SubjectPop
+            | EffectKind::PunchIn => Role::Overlay,
             EffectKind::ShapeSplit => Role::Covering,
+        }
+    }
+
+    /// Whether the composition needs to know where each covered slot's face
+    /// sits ([`crate::compose::Segment::focus`]): a shape-split keeps faces
+    /// inside their shapes, a punch-in zooms about them.
+    pub fn places_faces(self) -> bool {
+        match self {
+            EffectKind::ShapeSplit | EffectKind::PunchIn => true,
+            EffectKind::Title | EffectKind::TextBehindSubject | EffectKind::SubjectPop => false,
         }
     }
 
@@ -114,7 +139,7 @@ impl EffectKind {
     pub fn cutout(self) -> bool {
         match self {
             EffectKind::TextBehindSubject | EffectKind::SubjectPop => true,
-            EffectKind::Title | EffectKind::ShapeSplit => false,
+            EffectKind::Title | EffectKind::ShapeSplit | EffectKind::PunchIn => false,
         }
     }
 
@@ -149,6 +174,15 @@ impl EffectKind {
                  swap, retime or rotate of its slot checks a few frames; the render checks \
                  every frame."
             }
+            EffectKind::PunchIn => {
+                "The footage of a run of slots zooms in on the music's beats between the cuts: \
+                 a quick pulse in and back out on each hit, or a punch that snaps in and holds, \
+                 then snaps back out. Hits land on every Nth beat after each slot's cut, never \
+                 on the cut itself or in a slot's last 0.15 s, about the slot's face where it \
+                 has face data, else the frame's centre. Needs the reel's beat grid (a reel \
+                 planned with music); a range with no hit at all is refused with the reason. \
+                 Retimes, swaps and reorders move the hits on the next render."
+            }
         }
     }
 
@@ -174,6 +208,11 @@ impl EffectKind {
                 slot_secs: 1.0..=8.0,
                 total_secs: 1.0..=8.0,
             },
+            EffectKind::PunchIn => Limits {
+                slots: 1..=16,
+                slot_secs: 0.0..=30.0,
+                total_secs: 0.0..=30.0,
+            },
         }
     }
 
@@ -184,6 +223,7 @@ impl EffectKind {
             EffectKind::ShapeSplit => schemars::schema_for!(ShapeSplitParams),
             EffectKind::TextBehindSubject => schemars::schema_for!(TextBehindParams),
             EffectKind::SubjectPop => schemars::schema_for!(SubjectPopParams),
+            EffectKind::PunchIn => schemars::schema_for!(PunchInParams),
         };
         serde_json::to_value(schema).expect("a schema serializes")
     }
@@ -195,6 +235,7 @@ impl EffectKind {
             EffectKind::ShapeSplit => include_str!("../effects/shape-split.js"),
             EffectKind::TextBehindSubject => include_str!("../effects/text-behind-subject.js"),
             EffectKind::SubjectPop => include_str!("../effects/subject-pop.js"),
+            EffectKind::PunchIn => include_str!("../effects/punch-in.js"),
         }
     }
 }
@@ -212,6 +253,7 @@ pub enum Effect {
     ShapeSplit(ShapeSplitParams),
     TextBehindSubject(TextBehindParams),
     SubjectPop(SubjectPopParams),
+    PunchIn(PunchInParams),
 }
 
 impl Effect {
@@ -242,6 +284,11 @@ impl Effect {
                     serde_json::from_value(params).map_err(|e| invalid(format!("params: {e}")))?;
                 Ok(Effect::SubjectPop(p.checked().map_err(invalid)?))
             }
+            EffectKind::PunchIn => {
+                let p: PunchInParams =
+                    serde_json::from_value(params).map_err(|e| invalid(format!("params: {e}")))?;
+                Ok(Effect::PunchIn(p.checked().map_err(invalid)?))
+            }
         }
     }
 
@@ -251,6 +298,7 @@ impl Effect {
             Effect::ShapeSplit(_) => EffectKind::ShapeSplit,
             Effect::TextBehindSubject(_) => EffectKind::TextBehindSubject,
             Effect::SubjectPop(_) => EffectKind::SubjectPop,
+            Effect::PunchIn(_) => EffectKind::PunchIn,
         }
     }
 
@@ -261,6 +309,7 @@ impl Effect {
             Effect::ShapeSplit(p) => serde_json::to_value(p).expect("params serialize"),
             Effect::TextBehindSubject(p) => serde_json::to_value(p).expect("params serialize"),
             Effect::SubjectPop(p) => serde_json::to_value(p).expect("params serialize"),
+            Effect::PunchIn(p) => serde_json::to_value(p).expect("params serialize"),
         }
     }
 
@@ -268,7 +317,10 @@ impl Effect {
     /// shape-split `shapes` list of the wrong length.
     fn check_range(&self, first: usize, last: usize) -> std::result::Result<(), String> {
         match self {
-            Effect::Title(_) | Effect::TextBehindSubject(_) | Effect::SubjectPop(_) => Ok(()),
+            Effect::Title(_)
+            | Effect::TextBehindSubject(_)
+            | Effect::SubjectPop(_)
+            | Effect::PunchIn(_) => Ok(()),
             Effect::ShapeSplit(p) => p.check_range(first, last),
         }
     }
@@ -277,7 +329,10 @@ impl Effect {
     /// longer fits is reset, and the note says what was.
     pub fn fit_range(&mut self, first: usize, last: usize) -> Option<String> {
         match self {
-            Effect::Title(_) | Effect::TextBehindSubject(_) | Effect::SubjectPop(_) => None,
+            Effect::Title(_)
+            | Effect::TextBehindSubject(_)
+            | Effect::SubjectPop(_)
+            | Effect::PunchIn(_) => None,
             Effect::ShapeSplit(p) => p.fit_range(first, last),
         }
     }
@@ -287,9 +342,10 @@ impl Effect {
     /// when it shows until the range ends.
     fn covered_by(&self, slots: usize, seed: u32) -> Vec<Option<usize>> {
         match self {
-            Effect::Title(_) | Effect::TextBehindSubject(_) | Effect::SubjectPop(_) => {
-                vec![None; slots]
-            }
+            Effect::Title(_)
+            | Effect::TextBehindSubject(_)
+            | Effect::SubjectPop(_)
+            | Effect::PunchIn(_) => vec![None; slots],
             Effect::ShapeSplit(p) => p.covered_by(slots - 1, seed),
         }
     }
@@ -312,6 +368,7 @@ impl Effect {
             Effect::ShapeSplit(p) => p.describe(),
             Effect::TextBehindSubject(p) => p.describe(),
             Effect::SubjectPop(p) => p.describe(),
+            Effect::PunchIn(p) => p.describe(),
         }
     }
 }
@@ -573,6 +630,41 @@ pub fn check(effects: &[EffectUse], slots: &[SlotSpan]) -> Result<()> {
             .map_err(|reason| Error::InvalidEffect {
                 reason: format!("{who}: {reason}"),
             })?;
+    }
+    Ok(())
+}
+
+/// Check the effects that follow the music against its `beats` (reel
+/// seconds, ascending; None when the reel has no beat grid) and a cut list
+/// of `slots`: a punch-in needs a grid, and at least one hit somewhere in
+/// its range ([`punch_in::hits`]); a slot of it without one is fine.
+/// Messages name the effect by its 1-based place. `effects` must have
+/// passed [`check`] against `slots`.
+pub fn check_beats(effects: &[EffectUse], beats: Option<&[f64]>, slots: &[SlotSpan]) -> Result<()> {
+    let starts: Vec<f64> = slots
+        .iter()
+        .scan(0.0, |at, s| {
+            let start = *at;
+            *at += s.secs;
+            Some(start)
+        })
+        .collect();
+    for (k, u) in effects.iter().enumerate() {
+        let Effect::PunchIn(p) = &u.effect else {
+            continue;
+        };
+        let invalid = |why: String| Error::InvalidEffect {
+            reason: format!("{}: {why}", u.name(k + 1)),
+        };
+        let beats = beats.ok_or_else(|| invalid(punch_in::NO_GRID.into()))?;
+        let range = u.first - 1..u.last;
+        let hit = |i: usize, every| punch_in::hits(beats, starts[i], slots[i].secs, every).len();
+        if range.clone().all(|i| hit(i, p.every) == 0) {
+            let beats_in: Vec<usize> = range.map(|i| hit(i, 1)).collect();
+            return Err(invalid(punch_in::no_hits(
+                u.first, u.last, p.every, &beats_in,
+            )));
+        }
     }
     Ok(())
 }
@@ -1325,6 +1417,167 @@ mod tests {
         );
         let fx = [use_of(1, 1), behind_over(2, 2), pop_over(4, 4)];
         assert_eq!(cutout_uses(&fx), [(1, 1), (2, 3)]);
+    }
+
+    fn punch(params: Value) -> Result<Effect> {
+        Effect::new(EffectKind::PunchIn, params)
+    }
+
+    fn punch_over(first: usize, last: usize, params: Value) -> EffectUse {
+        EffectUse {
+            effect: punch(params).unwrap(),
+            first,
+            last,
+            seed: 0,
+        }
+    }
+
+    #[test]
+    fn punch_in_params_take_defaults_and_round_trip() {
+        let Effect::PunchIn(p) = punch(json!({})).unwrap() else {
+            panic!("not a punch-in")
+        };
+        assert_eq!((p.style, p.scale, p.every), (Style::Pulse, 1.12, 2));
+        let u = punch_over(2, 4, json!({"style": "punch", "scale": 1.3, "every": 4}));
+        let v = serde_json::to_value(&u).unwrap();
+        assert_eq!(v["effect"], "punch-in");
+        assert_eq!(v["version"], 1);
+        assert_eq!(
+            v["params"],
+            json!({"style": "punch", "scale": 1.3, "every": 4})
+        );
+        assert_eq!(serde_json::from_value::<EffectUse>(v).unwrap(), u);
+        assert_eq!(
+            u.effect.describe(),
+            "punch, 1.30x on every 4th beat [zoom on the beats]"
+        );
+        assert_eq!(
+            punch(json!({"every": 1})).unwrap().describe(),
+            "pulse, 1.12x on every beat [zoom on the beats]"
+        );
+        punch(json!({"scale": 1.04, "every": 1})).unwrap();
+    }
+
+    #[test]
+    fn bad_punch_in_params_name_the_effect_and_the_field() {
+        for (params, want) in [
+            (json!({"speed": 2}), "unknown field `speed`"),
+            (
+                json!({"style": "bounce"}),
+                "style: unknown variant `bounce`",
+            ),
+            (json!({"scale": 1.03}), "scale 1.03 is outside 1.04 to 1.30"),
+            (json!({"scale": 1.31}), "scale 1.31 is outside 1.04 to 1.30"),
+            (json!({"scale": "big"}), "scale: invalid type"),
+            (json!({"every": 3}), "every 3 is not 1, 2 or 4"),
+            (json!({"every": 0}), "every 0 is not 1, 2 or 4"),
+            (json!({"every": 8}), "every 8 is not 1, 2 or 4"),
+            (json!({"every": 1.5}), "every: invalid type"),
+            (json!({"every": -2}), "every: invalid value"),
+        ] {
+            let got = reason(punch(params.clone()).unwrap_err());
+            assert!(got.starts_with("punch-in: "), "{params}: {got}");
+            assert!(got.contains(want), "{params}: {got}");
+        }
+    }
+
+    #[test]
+    fn punch_in_covers_one_to_sixteen_slots_and_at_most_thirty_seconds() {
+        let ok = |secs: &[f64], first: usize, last: usize| {
+            check(&[punch_over(first, last, json!({}))], &cuts(secs))
+        };
+        ok(&[1.0; 16], 1, 16).unwrap();
+        ok(&[0.5], 1, 1).unwrap();
+        ok(&[30.0], 1, 1).unwrap();
+        // Inner joints are free: it composes nothing.
+        let mut slots = cuts(&[2.0; 4]);
+        slots[2].cut_in = false;
+        check(&[punch_over(1, 4, json!({}))], &slots).unwrap();
+        for (secs, first, last, want) in [
+            (
+                vec![1.0; 17],
+                1,
+                17,
+                "effect 1 (punch-in): covers 17 slots (1-17); a punch-in covers 1 to 16",
+            ),
+            (
+                vec![10.0, 10.0, 11.0],
+                1,
+                3,
+                "effect 1 (punch-in): slots 1-3 run 31.00 s; a punch-in needs 0 to 30 s",
+            ),
+            (vec![31.0], 1, 1, "slot 1 runs 31.00 s"),
+        ] {
+            let got = reason(ok(&secs, first, last).unwrap_err());
+            assert!(got.contains(want), "{got}");
+        }
+        // One effect per slot: not with a title on one of its slots.
+        let got = reason(
+            check(
+                &[use_of(2, 3), punch_over(3, 4, json!({}))],
+                &cuts(&[2.0; 4]),
+            )
+            .unwrap_err(),
+        );
+        assert!(
+            got.contains("effects 1 (title) and 2 (punch-in) both cover slot 3"),
+            "{got}"
+        );
+        assert_eq!(EffectKind::PunchIn.role(), Role::Overlay);
+        assert!(!EffectKind::PunchIn.cutout());
+        let s = EffectKind::PunchIn.params_schema();
+        for field in ["style", "scale", "every"] {
+            assert!(s["properties"][field].is_object(), "{s}");
+        }
+        assert_eq!(s["properties"]["every"]["enum"], json!([1, 2, 4]), "{s}");
+        assert_eq!(s["properties"]["scale"]["minimum"], json!(1.04), "{s}");
+        assert_eq!(s["properties"]["scale"]["maximum"], json!(1.3), "{s}");
+        assert_eq!(s["additionalProperties"], json!(false), "{s}");
+        assert!(s.get("required").is_none(), "{s}");
+        assert_eq!(EffectKind::parse("punch-in").unwrap(), EffectKind::PunchIn);
+    }
+
+    #[test]
+    fn the_effects_that_place_faces_are_shape_split_and_punch_in() {
+        let faces: Vec<EffectKind> = EffectKind::ALL
+            .into_iter()
+            .filter(|k| k.places_faces())
+            .collect();
+        assert_eq!(faces, [EffectKind::ShapeSplit, EffectKind::PunchIn]);
+    }
+
+    #[test]
+    fn punch_in_needs_the_beat_grid_and_a_hit_somewhere_in_its_range() {
+        // A beat every 0.5 s; four 2 s slots.
+        let beats: Vec<f64> = (0..=16).map(|i| f64::from(i) * 0.5).collect();
+        let slots = cuts(&[2.0; 4]);
+        let fx = [use_of(1, 1), punch_over(2, 3, json!({"every": 2}))];
+        check_beats(&fx, Some(&beats), &slots).unwrap();
+        // Titles and other effects do not need a grid.
+        check_beats(&fx[..1], None, &slots).unwrap();
+        let got = reason(check_beats(&fx, None, &slots).unwrap_err());
+        assert!(
+            got.starts_with("effect 2 (punch-in over slots 2-3): punch-in zooms on the music's beats, and this reel has no beat grid"),
+            "{got}"
+        );
+        // Every 4th beat on 4-beat slots: none, with each slot's count.
+        let fx = [punch_over(2, 3, json!({"every": 4}))];
+        let got = reason(check_beats(&fx, Some(&beats), &slots).unwrap_err());
+        assert!(
+            got.starts_with("effect 1 (punch-in over slots 2-3): no slot gets a hit"),
+            "{got}"
+        );
+        assert!(got.contains("every 4th beat"), "{got}");
+        assert!(got.contains("slots 2-3 hold 3, 3 such beat(s)"), "{got}");
+        assert!(got.contains("use every 1 or 2, or longer slots"), "{got}");
+        // One longer slot in the range is enough; the short one gets none.
+        let slots = cuts(&[2.0, 2.0, 3.0, 1.0]);
+        check_beats(&fx, Some(&beats), &slots).unwrap();
+        // Beats count from each slot's own cut: off the grid by a quarter
+        // second, slot 2 (0.25-2.25 s) holds four beats after its cut, and
+        // the fourth is a hit.
+        let slots = cuts(&[0.25, 2.0, 2.0, 1.75]);
+        check_beats(&fx, Some(&beats), &slots).unwrap();
     }
 
     #[test]
