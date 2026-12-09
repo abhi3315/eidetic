@@ -746,6 +746,39 @@ fn list_effects_offers_subject_pop() {
     assert!(note.contains("subject-pop"), "{note}");
 }
 
+#[test]
+fn list_effects_offers_punch_in() {
+    let home = scratch();
+    let mut mcp = Mcp::start(home.path());
+    let out = mcp.call("list_effects", json!({})).unwrap();
+    let punch = out["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == "punch-in")
+        .unwrap_or_else(|| panic!("no punch-in in {out}"))
+        .clone();
+    assert_eq!(punch["version"], 1);
+    assert_eq!(punch["kind"], "overlay");
+    assert_eq!(
+        (punch["slots"]["min"].clone(), punch["slots"]["max"].clone()),
+        (json!(1), json!(16))
+    );
+    assert_eq!(punch["total_secs"]["max"], json!(30.0));
+    let schema = &punch["params_schema"];
+    for field in ["style", "scale", "every"] {
+        assert!(schema["properties"][field].is_object(), "{field}: {schema}");
+    }
+    assert_eq!(schema["properties"]["every"]["enum"], json!([1, 2, 4]));
+    assert_eq!(schema["additionalProperties"], json!(false), "{schema}");
+    assert!(
+        punch["summary"].as_str().unwrap().contains("beat grid"),
+        "{punch}"
+    );
+    let note = out["note"].as_str().unwrap();
+    assert!(note.contains("punch-in"), "{note}");
+}
+
 /// add_effect subject-pop refusals over MCP: each names the field or the
 /// limit, the project file stays byte for byte as it was, and no model is
 /// loaded (the framing and params are refused before any footage is

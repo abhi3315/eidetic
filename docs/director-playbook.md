@@ -106,11 +106,11 @@ not invented.
 ## Titles and other effects
 
 Effects sit on their own track over a run of slots. `list_effects` names
-them (today: `title`, `shape-split`, `text-behind-subject` and
-`subject-pop`) with their kind, limits and a `params_schema`; read it
-before the first `add_effect`. An **overlay** (`title`,
-`text-behind-subject`, `subject-pop`) draws over
-its slots, which play and join as usual. A
+them (today: `title`, `shape-split`, `text-behind-subject`,
+`subject-pop` and `punch-in`) with their kind, limits and a
+`params_schema`; read it before the first `add_effect`. An **overlay**
+(`title`, `text-behind-subject`, `subject-pop`, `punch-in`) draws over
+its slots or inside their panels, and they play and join as usual. A
 **covering** effect (`shape-split`) composes its slots itself.
 
 - **Add one** with
@@ -255,6 +255,44 @@ want the eye to leave.
   shows.
 - **It needs the effects engine** (`eidetic engine install`), like every
   effect. Recipes do not place it; add it by hand.
+
+### Punch-in
+
+The footage zooms in on the music's beats between the cuts: the beat
+edit that makes a long shot move with the track. The cut is already the
+slot's accent, so hits land on the beats after it.
+
+- **When.** Calm or closing sections, and shots that last longer than a
+  couple of beats, where nothing else moves with the music. Not on every
+  slot, and not on a drop that already cuts on every beat: there it only
+  adds noise. Up to 16 slots, 30 s in all.
+- **Add it** with `{"op": "add_effect", "effect": "punch-in", "first": 6,
+  "last": 9, "params": {"style": "pulse", "scale": 1.12, "every": 2}}`.
+  `style` is `pulse` (default: each hit zooms in over 0.06 s and eases back
+  out by 60% of the way to the next hit) or `punch` (hits alternate: snap
+  in over 0.08 s and hold, snap back out and hold). `scale` runs 1.04 (a
+  nudge) to 1.30 (a hard punch that crops the edges), default 1.12.
+  `every` is 1, 2 (default) or 4: a hit on every beat, every other beat,
+  or once a bar.
+- **Hits count from each slot's cut.** Never on the cut itself and never
+  in a slot's last 0.15 s, so a planned slot of four beats gets 3, 1 and
+  0 hits with `every` 1, 2 and 4: `every: 4` needs slots longer than a
+  bar. A slot of the range without a hit just plays as filmed (the
+  render's notes say which), but a range with no hit at all is refused
+  naming each slot's beats; use `every` 1 or 2, or longer slots.
+- **It zooms about the face.** A video slot with face data zooms about
+  the face; others (and photos, which keep their own slow push) about the
+  frame's centre. The picture always covers the frame: no edge shows.
+- **It needs music.** The hits come from the reel's beat grid, so a reel
+  planned without music (or on a track with no steady beat) refuses it.
+- **Edits move the hits.** Nothing about them is stored: a retime or a
+  drop moves the slots after it against the beats, a reorder puts slots on
+  other beats, and the next render follows. A swap keeps its slot's length
+  and so its hits (unless the new clip is shorter). An edit that would
+  leave the range with no hit is refused.
+- **Joints are untouched.** Transitions into, out of and inside the range
+  play as without it; a `punch` that ends a slot zoomed in stays zoomed
+  through a crossfade out of it. Recipes do not place it; add it by hand.
 
 ### Recipes that place effects
 
