@@ -16,8 +16,10 @@ use serde_json::Value;
 use std::ops::RangeInclusive;
 
 pub mod shape_split;
+pub mod subject_pop;
 pub mod text_behind;
 pub use shape_split::{Shape, ShapeSplitParams};
+pub use subject_pop::{Background, SubjectPopParams};
 pub use text_behind::TextBehindParams;
 
 /// The built-in effects.
@@ -33,6 +35,10 @@ pub enum EffectKind {
     /// Big type set behind the person in one shot.
     #[serde(rename = "text-behind-subject")]
     TextBehindSubject,
+    /// The person as filmed over a blurred, grey or dimmed background in
+    /// one shot.
+    #[serde(rename = "subject-pop")]
+    SubjectPop,
 }
 
 /// How an effect relates to the slots it covers.
@@ -58,12 +64,13 @@ pub struct Limits {
 }
 
 impl EffectKind {
-    pub const ALL: [EffectKind; 3] = [
+    pub const ALL: [EffectKind; 4] = [
         EffectKind::Title,
         EffectKind::ShapeSplit,
         EffectKind::TextBehindSubject,
+        EffectKind::SubjectPop,
     ];
-    pub const NAMES: &'static str = "title, shape-split, text-behind-subject";
+    pub const NAMES: &'static str = "title, shape-split, text-behind-subject, subject-pop";
 
     /// The effect named `name`, or the valid names.
     pub fn parse(name: &str) -> Result<EffectKind> {
@@ -77,20 +84,37 @@ impl EffectKind {
             EffectKind::Title => "title",
             EffectKind::ShapeSplit => "shape-split",
             EffectKind::TextBehindSubject => "text-behind-subject",
+            EffectKind::SubjectPop => "subject-pop",
         }
     }
 
     /// The newest params version this build draws.
     pub fn version(self) -> u32 {
         match self {
-            EffectKind::Title | EffectKind::ShapeSplit | EffectKind::TextBehindSubject => 1,
+            EffectKind::Title
+            | EffectKind::ShapeSplit
+            | EffectKind::TextBehindSubject
+            | EffectKind::SubjectPop => 1,
         }
     }
 
     pub fn role(self) -> Role {
         match self {
-            EffectKind::Title | EffectKind::TextBehindSubject => Role::Overlay,
+            EffectKind::Title | EffectKind::TextBehindSubject | EffectKind::SubjectPop => {
+                Role::Overlay
+            }
             EffectKind::ShapeSplit => Role::Covering,
+        }
+    }
+
+    /// Whether the effect draws its slot's person cutout: its slot must be
+    /// cover-framed, its footage is matted, and its segment carries a
+    /// foreground clip. A cutout effect covers exactly one slot
+    /// ([`EffectKind::limits`]), which [`cutout_uses`] relies on.
+    pub fn cutout(self) -> bool {
+        match self {
+            EffectKind::TextBehindSubject | EffectKind::SubjectPop => true,
+            EffectKind::Title | EffectKind::ShapeSplit => false,
         }
     }
 
@@ -118,6 +142,13 @@ impl EffectKind {
                  params, or a swap, retime or rotate of its slot checks a few frames; a recipe's \
                  plan and the render check every frame."
             }
+            EffectKind::SubjectPop => {
+                "The person stays as filmed while the background behind them blurs, turns grey \
+                 or dims, fading in just after the slot opens, in one cover-framed shot. Needs \
+                 one person who does not fill the frame: adding it, changing its params, or a \
+                 swap, retime or rotate of its slot checks a few frames; the render checks \
+                 every frame."
+            }
         }
     }
 
@@ -138,6 +169,11 @@ impl EffectKind {
                 slot_secs: 1.5..=6.0,
                 total_secs: 1.5..=6.0,
             },
+            EffectKind::SubjectPop => Limits {
+                slots: 1..=1,
+                slot_secs: 1.0..=8.0,
+                total_secs: 1.0..=8.0,
+            },
         }
     }
 
@@ -147,6 +183,7 @@ impl EffectKind {
             EffectKind::Title => schemars::schema_for!(TitleParams),
             EffectKind::ShapeSplit => schemars::schema_for!(ShapeSplitParams),
             EffectKind::TextBehindSubject => schemars::schema_for!(TextBehindParams),
+            EffectKind::SubjectPop => schemars::schema_for!(SubjectPopParams),
         };
         serde_json::to_value(schema).expect("a schema serializes")
     }
@@ -157,6 +194,7 @@ impl EffectKind {
             EffectKind::Title => include_str!("../effects/title.js"),
             EffectKind::ShapeSplit => include_str!("../effects/shape-split.js"),
             EffectKind::TextBehindSubject => include_str!("../effects/text-behind-subject.js"),
+            EffectKind::SubjectPop => include_str!("../effects/subject-pop.js"),
         }
     }
 }
@@ -173,6 +211,7 @@ pub enum Effect {
     Title(TitleParams),
     ShapeSplit(ShapeSplitParams),
     TextBehindSubject(TextBehindParams),
+    SubjectPop(SubjectPopParams),
 }
 
 impl Effect {
@@ -198,6 +237,11 @@ impl Effect {
                     serde_json::from_value(params).map_err(|e| invalid(format!("params: {e}")))?;
                 Ok(Effect::TextBehindSubject(p.checked().map_err(invalid)?))
             }
+            EffectKind::SubjectPop => {
+                let p: SubjectPopParams =
+                    serde_json::from_value(params).map_err(|e| invalid(format!("params: {e}")))?;
+                Ok(Effect::SubjectPop(p.checked().map_err(invalid)?))
+            }
         }
     }
 
@@ -206,6 +250,7 @@ impl Effect {
             Effect::Title(_) => EffectKind::Title,
             Effect::ShapeSplit(_) => EffectKind::ShapeSplit,
             Effect::TextBehindSubject(_) => EffectKind::TextBehindSubject,
+            Effect::SubjectPop(_) => EffectKind::SubjectPop,
         }
     }
 
@@ -215,6 +260,7 @@ impl Effect {
             Effect::Title(p) => serde_json::to_value(p).expect("params serialize"),
             Effect::ShapeSplit(p) => serde_json::to_value(p).expect("params serialize"),
             Effect::TextBehindSubject(p) => serde_json::to_value(p).expect("params serialize"),
+            Effect::SubjectPop(p) => serde_json::to_value(p).expect("params serialize"),
         }
     }
 
@@ -222,7 +268,7 @@ impl Effect {
     /// shape-split `shapes` list of the wrong length.
     fn check_range(&self, first: usize, last: usize) -> std::result::Result<(), String> {
         match self {
-            Effect::Title(_) | Effect::TextBehindSubject(_) => Ok(()),
+            Effect::Title(_) | Effect::TextBehindSubject(_) | Effect::SubjectPop(_) => Ok(()),
             Effect::ShapeSplit(p) => p.check_range(first, last),
         }
     }
@@ -231,7 +277,7 @@ impl Effect {
     /// longer fits is reset, and the note says what was.
     pub fn fit_range(&mut self, first: usize, last: usize) -> Option<String> {
         match self {
-            Effect::Title(_) | Effect::TextBehindSubject(_) => None,
+            Effect::Title(_) | Effect::TextBehindSubject(_) | Effect::SubjectPop(_) => None,
             Effect::ShapeSplit(p) => p.fit_range(first, last),
         }
     }
@@ -241,7 +287,9 @@ impl Effect {
     /// when it shows until the range ends.
     fn covered_by(&self, slots: usize, seed: u32) -> Vec<Option<usize>> {
         match self {
-            Effect::Title(_) | Effect::TextBehindSubject(_) => vec![None; slots],
+            Effect::Title(_) | Effect::TextBehindSubject(_) | Effect::SubjectPop(_) => {
+                vec![None; slots]
+            }
             Effect::ShapeSplit(p) => p.covered_by(slots - 1, seed),
         }
     }
@@ -263,6 +311,7 @@ impl Effect {
             }
             Effect::ShapeSplit(p) => p.describe(),
             Effect::TextBehindSubject(p) => p.describe(),
+            Effect::SubjectPop(p) => p.describe(),
         }
     }
 }
@@ -473,6 +522,16 @@ impl From<EffectUse> for StoredEffect {
             seed: u.seed,
         }
     }
+}
+
+/// The uses in `fx` whose effect draws its slot's person cutout
+/// ([`EffectKind::cutout`]): `(use index, 0-based slot)`.
+pub fn cutout_uses(fx: &[EffectUse]) -> Vec<(usize, usize)> {
+    fx.iter()
+        .enumerate()
+        .filter(|(_, u)| u.effect.kind().cutout())
+        .map(|(k, u)| (k, u.first - 1))
+        .collect()
 }
 
 /// One slot of a cut list as [`check`] sees it.
@@ -1163,6 +1222,109 @@ mod tests {
             EffectKind::parse("text-behind-subject").unwrap(),
             EffectKind::TextBehindSubject
         );
+    }
+
+    fn pop(params: Value) -> Result<Effect> {
+        Effect::new(EffectKind::SubjectPop, params)
+    }
+
+    fn pop_over(first: usize, last: usize) -> EffectUse {
+        EffectUse {
+            effect: pop(json!({})).unwrap(),
+            first,
+            last,
+            seed: 0,
+        }
+    }
+
+    #[test]
+    fn subject_pop_params_take_defaults_and_round_trip() {
+        let Effect::SubjectPop(p) = pop(json!({})).unwrap() else {
+            panic!("not a subject-pop")
+        };
+        assert_eq!((p.background, p.amount), (Background::Blur, 0.6));
+        let u = EffectUse {
+            effect: pop(json!({"background": "mono", "amount": 1})).unwrap(),
+            first: 2,
+            last: 2,
+            seed: 0,
+        };
+        let v = serde_json::to_value(&u).unwrap();
+        assert_eq!(v["effect"], "subject-pop");
+        assert_eq!(v["params"], json!({"background": "mono", "amount": 1.0}));
+        assert_eq!(serde_json::from_value::<EffectUse>(v).unwrap(), u);
+        assert_eq!(u.effect.describe(), "mono, amount 1.00 [behind the person]");
+        pop(json!({"background": "dim", "amount": 0})).unwrap();
+    }
+
+    #[test]
+    fn bad_subject_pop_params_name_the_effect_and_the_field() {
+        for (params, want) in [
+            (json!({"sepia": 1}), "unknown field `sepia`"),
+            (
+                json!({"background": "sepia"}),
+                "background: unknown variant `sepia`",
+            ),
+            (json!({"amount": -0.1}), "amount -0.1 is outside 0 to 1"),
+            (json!({"amount": 1.1}), "amount 1.1 is outside 0 to 1"),
+            (json!({"amount": "x"}), "amount: invalid type"),
+            (json!({"background": 3}), "background: invalid type"),
+        ] {
+            let got = reason(pop(params.clone()).unwrap_err());
+            assert!(got.starts_with("subject-pop: "), "{params}: {got}");
+            assert!(got.contains(want), "{params}: {got}");
+        }
+    }
+
+    #[test]
+    fn subject_pop_covers_one_slot_of_one_to_eight_seconds() {
+        let ok =
+            |secs: &[f64], first: usize, last: usize| check(&[pop_over(first, last)], &cuts(secs));
+        ok(&[1.0, 1.0], 2, 2).unwrap();
+        ok(&[8.0], 1, 1).unwrap();
+        for (secs, first, last, want) in [
+            (
+                vec![2.0, 2.0],
+                1,
+                2,
+                "covers 2 slots (1-2); a subject-pop covers 1 to 1",
+            ),
+            (
+                vec![1.0, 0.9],
+                2,
+                2,
+                "slot 2 runs 0.90 s; a subject-pop's slots run 1 to 8 s",
+            ),
+            (vec![8.5], 1, 1, "slot 1 runs 8.50 s"),
+        ] {
+            let got = reason(ok(&secs, first, last).unwrap_err());
+            assert!(got.contains(want), "{got}");
+        }
+        // One effect per slot: not with a text-behind-subject on it too.
+        let got = reason(check(&[behind_over(1, 1), pop_over(1, 1)], &cuts(&[2.0])).unwrap_err());
+        assert!(got.contains("both cover slot 1"), "{got}");
+        assert_eq!(EffectKind::SubjectPop.role(), Role::Overlay);
+        let s = EffectKind::SubjectPop.params_schema();
+        for field in ["background", "amount"] {
+            assert!(s["properties"][field].is_object(), "{s}");
+        }
+        assert_eq!(s["additionalProperties"], json!(false), "{s}");
+        assert!(s.get("required").is_none(), "{s}");
+        assert_eq!(
+            EffectKind::parse("subject-pop").unwrap(),
+            EffectKind::SubjectPop
+        );
+    }
+
+    #[test]
+    fn the_cutout_effects_are_text_behind_and_subject_pop() {
+        let cutout: Vec<EffectKind> = EffectKind::ALL.into_iter().filter(|k| k.cutout()).collect();
+        assert_eq!(
+            cutout,
+            [EffectKind::TextBehindSubject, EffectKind::SubjectPop]
+        );
+        let fx = [use_of(1, 1), behind_over(2, 2), pop_over(4, 4)];
+        assert_eq!(cutout_uses(&fx), [(1, 1), (2, 3)]);
     }
 
     #[test]

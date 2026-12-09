@@ -106,9 +106,10 @@ not invented.
 ## Titles and other effects
 
 Effects sit on their own track over a run of slots. `list_effects` names
-them (today: `title`, `shape-split` and `text-behind-subject`) with their
-kind, limits and a `params_schema`; read it before the first
-`add_effect`. An **overlay** (`title`, `text-behind-subject`) draws over
+them (today: `title`, `shape-split`, `text-behind-subject` and
+`subject-pop`) with their kind, limits and a `params_schema`; read it
+before the first `add_effect`. An **overlay** (`title`,
+`text-behind-subject`, `subject-pop`) draws over
 its slots, which play and join as usual. A
 **covering** effect (`shape-split`) composes its slots itself.
 
@@ -216,6 +217,44 @@ open sky, water or a plain wall, the moment the reel says where it is.
   the slot.
 - **It needs the effects engine** (`eidetic engine install`), like every
   effect.
+
+### Subject pop
+
+The person stays exactly as filmed while the background behind them
+blurs, turns grey or dims. The shot opens as filmed and the background
+drops away about a fifth of a second in, over 0.4 s, then stays treated to
+the slot's end. It is for one person against a busy or distracting
+background: a portrait, a hero shot, someone in a crowd or a street you
+want the eye to leave.
+
+- **When.** One slot of 1–8 s holding one person who is clearly in the
+  frame but does not fill it. A shot where the matte finds almost no one
+  (a dark club, a tiny figure) is refused as having no person; a face
+  filling the frame is refused because there is no background left to
+  treat. Unlike text-behind-subject, a busy background is the point, not a
+  refusal.
+- **Add it** with `{"op": "add_effect", "effect": "subject-pop", "first":
+  5, "last": 5, "params": {"background": "mono", "amount": 0.8}}`.
+  `background` is `blur` (default), `mono` or `dim`; `amount` runs 0–1
+  (default 0.6). At 0 the treatment is light but visible (a soft 4 px blur
+  at 1080 px on the short side, half the colour left, 80% of the light
+  kept); at 1 it is strongest (a 36 px blur, fully grey, 30% of the light
+  kept).
+- **It needs cover framing**, as text-behind-subject does: a pad- or
+  blur-framed slot or a scenic photo is refused naming the cause (their
+  fill is already a treated background).
+- **The edit checks the shot.** `add_effect` and `set_effect_params`, and
+  a `swap`, `retime` or `rotate` of its slot, matte a few frames (the same
+  ~176 MB model download the first time) and refuse naming the frame's
+  time, the person's measured share of the frame and the limit. The render
+  mattes every frame and fails naming the slot.
+- **Watch the edges.** The background is treated with the person still in
+  it, so where the matte is soft (hair, a raised hand in motion) a faint
+  halo of the treated person can show around the cutout, most with a
+  strong blur. Check a preview; lower `amount` or pick `mono`/`dim` if it
+  shows.
+- **It needs the effects engine** (`eidetic engine install`), like every
+  effect. Recipes do not place it; add it by hand.
 
 ### Recipes that place effects
 

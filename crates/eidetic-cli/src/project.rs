@@ -16,14 +16,15 @@ use std::path::{Path, PathBuf};
 
 /// The newest project format this build reads; loaders refuse newer files.
 /// Version 2 adds `audio_start`, version 3 `effects` (the title), version 4
-/// the shape-split effect, version 5 the text-behind-subject. A project is
+/// the shape-split effect, version 5 the text-behind-subject, version 6 the
+/// subject-pop. A project is
 /// written
 /// as the oldest version that holds what it uses (the newest
 /// [`format_for`] its effects, else 2 with a mid-track start, else 1), so
 /// older builds keep reading every project that means the same to them and
 /// refuse the ones they would mis-render. A new effect kind bumps it, so a build that does not know
 /// the kind says the project is newer rather than unreadable.
-const VERSION: u32 = 5;
+const VERSION: u32 = 6;
 
 /// The oldest project format that holds an effect of `kind`. The match is
 /// exhaustive so a new kind has to name its format here (a new one, with
@@ -33,6 +34,7 @@ fn format_for(kind: EffectKind) -> u32 {
         EffectKind::Title => 3,
         EffectKind::ShapeSplit => 4,
         EffectKind::TextBehindSubject => 5,
+        EffectKind::SubjectPop => 6,
     }
 }
 
@@ -2459,9 +2461,10 @@ pub(crate) fn choose_voiceover<'a>(
 /// call) apply as remove, set params, add, their ranges in original slot
 /// numbers too, and every range then follows the drops and the reorder
 /// (see [`anchor_effects`]); the effects are checked against the edited
-/// cut list before any swap searches, and a text-behind-subject that was
-/// set or added is checked on its footage last (see
-/// [`check_text_behind`]). Any error leaves `proj` partly
+/// cut list before any swap searches, and a text-behind-subject or
+/// subject-pop that was set or added, or whose slot's footage an op
+/// changed, is checked on its footage last (see [`check_cutouts`]). Any
+/// error leaves `proj` partly
 /// mutated in memory; callers save only on success. Progress and swap
 /// decisions go to stderr; what the caller should report about the edit
 /// (an effect removed or shrunk, a clamped retime, an ignored transition)
@@ -2631,8 +2634,8 @@ pub async fn apply_ops(
         );
     }
 
-    // The ops that change what a slot shows: a text-behind-subject on
-    // one of those slots is sampled again, as if just added.
+    // The ops that change what a slot shows: an effect that draws a cutout
+    // on one of those slots is sampled again, as if just added.
     let reframed: HashMap<usize, String> = retimes
         .iter()
         .map(|(i, _)| (*i, format!("retime {}", i + 1)))
@@ -2734,18 +2737,8 @@ pub async fn apply_ops(
     // back inside its limits; slot counts, seconds, joints and the shapes
     // list are checked once the edit is applied.
     effects::check_ranges(&fx, n).map_err(refused)?;
-    // Each text-behind-subject set, added or on a slot whose footage an op
-    // changed, by its original 0-based slot (inside the list, now that the
-    // ranges passed).
-    let sampled: Vec<(usize, String)> = fx
-        .iter()
-        .zip(fresh)
-        .filter(|(u, _)| u.effect.kind() == EffectKind::TextBehindSubject)
-        .filter_map(|(u, op)| {
-            let slot = u.first - 1;
-            Some((slot, op.or_else(|| reframed.get(&slot).cloned())?))
-        })
-        .collect();
+    // Inside the list, now that the ranges passed.
+    let sampled = rechecked(&fx, fresh, &reframed);
     let (fx, fx_notes) = anchor_effects(fx, &asked, n, &order)?;
     effects::check(
         &fx,
@@ -2887,21 +2880,43 @@ pub async fn apply_ops(
     if let Some(look) = look {
         proj.look = look;
     }
-    check_text_behind(proj, config, &order, sampled).await?;
+    check_cutouts(proj, config, &order, sampled).await?;
     proj.modified = Utc::now();
     Ok(notes)
 }
 
-/// The text-behind-subject checks an edit runs on the edited cut list:
-/// every use must sit on a cover-framed slot, and each one in `sampled`
-/// (original 0-based slot, the op that set or added it; `order` maps those
+/// The uses of `fx` (before anchoring, in original slot numbers) whose
+/// footage an edit must check again: each effect that draws a cutout and
+/// was set or added by the op in `fresh`, or whose slot an op in
+/// `reframed` (0-based slot to op) changed, as its original 0-based slot
+/// and that op.
+fn rechecked(
+    fx: &[EffectUse],
+    fresh: Vec<Option<String>>,
+    reframed: &std::collections::HashMap<usize, String>,
+) -> Vec<(usize, String)> {
+    fx.iter()
+        .zip(fresh)
+        .filter(|(u, _)| u.effect.kind().cutout())
+        .filter_map(|(u, op)| {
+            let slot = u.first - 1;
+            Some((slot, op.or_else(|| reframed.get(&slot).cloned())?))
+        })
+        .collect()
+}
+
+/// The checks an edit runs on the edited cut list for the effects that
+/// draw a cutout (text-behind-subject, subject-pop): every use must sit on
+/// a cover-framed slot, and each one in `sampled` (original 0-based slot,
+/// the op that set or added it or changed its footage; `order` maps those
 /// to the new positions, and a dropped slot took its use with it) must
-/// pass [`reel::check_text_behind`] on a sample of its slot's frames
-/// ([`reel::Frames::Sample`]), matted with the person-matte model (fetched
-/// once if missing). A sample: the render checks every frame, as a plan's
-/// check does, and can still refuse a frame between the samples. The cover
-/// rule goes first, so a refusal there touches no model.
-async fn check_text_behind(
+/// pass its check ([`reel::check_text_behind`], [`reel::check_subject_pop`])
+/// on a sample of its slot's frames ([`reel::Frames::Sample`]), matted with
+/// the person-matte model (fetched once if missing). A sample: the render
+/// checks every frame, as a plan's check does, and can still refuse a frame
+/// between the samples. The cover rule goes first, so a refusal there
+/// touches no model.
+async fn check_cutouts(
     proj: &ReelProject,
     config: &Config,
     order: &[usize],
@@ -2924,31 +2939,48 @@ async fn check_text_behind(
     tokio::task::spawn_blocking(move || -> Result<()> {
         let ffmpeg = eidetic_ingest::video::ffmpeg().context(
             "ffmpeg not found; install it (or set EIDETIC_FFMPEG_PATH) to check a \
-             text-behind-subject",
+             text-behind-subject or subject-pop",
         )?;
         let mut held = Some(
             eidetic_ml::matte::PersonMatte::load(&models_dir, eidetic_ml::Fetch::Download)
                 .context("load the person-matte model")?,
         );
-        for (k, i, p) in eidetic_render::effects::text_behind::uses(&fx) {
+        for (k, i) in effects::cutout_uses(&fx) {
             let Some(op) = ops.get(&i) else { continue };
             let m = held
                 .take()
                 .expect("the model comes back from every check that passes");
-            reel::check_text_behind(slots[i].duration, reel::Frames::Sample, p, size, |picks| {
-                let (back, bands) =
-                    reel::matte_bands(ffmpeg, &slots, i, fit, look, size, p, picks, m)?;
-                held = Some(back);
-                Ok(bands)
-            })
-            .map_err(|e| {
+            let secs = slots[i].duration;
+            let checked = match &fx[k].effect {
+                Effect::TextBehindSubject(p) => {
+                    reel::check_text_behind(secs, reel::Frames::Sample, p, size, |picks| {
+                        let (back, bands) =
+                            reel::matte_bands(ffmpeg, &slots, i, fit, look, size, p, picks, m)?;
+                        held = Some(back);
+                        Ok(bands)
+                    })
+                    .map(drop)
+                }
+                Effect::SubjectPop(_) => {
+                    reel::check_subject_pop(secs, reel::Frames::Sample, |picks| {
+                        let (back, fractions) =
+                            reel::matte_fractions(ffmpeg, &slots, i, fit, look, size, picks, m)?;
+                        held = Some(back);
+                        Ok(fractions)
+                    })
+                }
+                Effect::Title(_) | Effect::ShapeSplit(_) => {
+                    unreachable!("cutout_uses holds only effects that draw a cutout")
+                }
+            };
+            checked.map_err(|e| {
                 anyhow::anyhow!("{op}: {}: {e:#}; nothing was changed", fx[k].name(k + 1))
             })?;
         }
         Ok(())
     })
     .await
-    .context("text-behind check thread panicked")?
+    .context("cutout check thread panicked")?
 }
 
 #[cfg(test)]
@@ -4839,6 +4871,189 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(v["version"], 5);
         assert_eq!(v["effects"][0]["effect"], "text-behind-subject");
+        assert_eq!(ReelProject::load(&path).unwrap().effects, p.effects);
+    }
+
+    fn popped(slot: usize) -> EffectUse {
+        EffectUse {
+            effect: Effect::new(EffectKind::SubjectPop, serde_json::json!({})).unwrap(),
+            first: slot,
+            last: slot,
+            seed: 0,
+        }
+    }
+
+    /// Ranges, lengths, params and framing a subject-pop cannot take are
+    /// refused naming the field or the limit, before any model is loaded,
+    /// and the effect list stays as it was.
+    #[tokio::test]
+    async fn subject_pop_edits_refuse_bad_ranges_params_and_framing() {
+        let add = |first: usize, last: usize, params: serde_json::Value| {
+            serde_json::json!({"op": "add_effect", "effect": "subject-pop",
+                               "first": first, "last": last, "params": params})
+        };
+        let portrait = (1080, 1920);
+        let none = serde_json::json!({});
+        for (ops, want) in [
+            (
+                serde_json::json!([add(1, 2, none.clone())]),
+                "covers 2 slots (1-2); a subject-pop covers 1 to 1",
+            ),
+            (
+                serde_json::json!([{"op": "retime", "slot": 1, "secs": 0.8}, add(1, 1, none.clone())]),
+                "slot 1 runs 0.80 s; a subject-pop's slots run 1 to 8 s",
+            ),
+            (
+                serde_json::json!([{"op": "retime", "slot": 1, "secs": 8.5}, add(1, 1, none.clone())]),
+                "slot 1 runs 8.50 s",
+            ),
+            (
+                serde_json::json!([add(2, 2, serde_json::json!({"halo": 1}))]),
+                "subject-pop: params: unknown field `halo`",
+            ),
+            (
+                serde_json::json!([add(2, 2, serde_json::json!({"amount": 2}))]),
+                "amount 2 is outside 0 to 1",
+            ),
+            (
+                serde_json::json!([add(2, 2, serde_json::json!({"background": "sepia"}))]),
+                "background: unknown variant `sepia`",
+            ),
+        ] {
+            let mut p = videos(portrait, "cover");
+            let err = apply_without_models(&mut p, ops.clone()).await;
+            assert!(err.contains(want), "{ops}: {err}");
+            assert!(p.effects.is_empty(), "{ops}");
+        }
+
+        // One effect per slot: not on a text-behind-subject's slot.
+        let mut p = videos(portrait, "cover");
+        p.effects = vec![behind("Ladakh", 2)];
+        let err = apply_without_models(&mut p, serde_json::json!([add(2, 2, none.clone())])).await;
+        assert!(
+            err.contains("effects 1 (text-behind-subject) and 2 (subject-pop) both cover slot 2"),
+            "{err}"
+        );
+        assert_eq!(p.effects, [behind("Ladakh", 2)]);
+
+        // Framing that is not cover: each cause named, with the way out.
+        let scenic = {
+            let mut p = videos(portrait, "cover");
+            p.slots[1].kind = SlotKind::PhotoScenic;
+            p
+        };
+        for (mut p, want) in [
+            (videos(portrait, "pad"), "slot 2 is framed pad"),
+            (
+                videos(portrait, "blur"),
+                "slot 2 is framed blur (--frame blur)",
+            ),
+            (videos((1920, 1080), "auto"), "slot 2 is framed pad"),
+            (scenic, "slot 2 is a scenic photo"),
+        ] {
+            let err =
+                apply_without_models(&mut p, serde_json::json!([add(2, 2, none.clone())])).await;
+            assert!(
+                err.contains("effect 1 (subject-pop over slots 2-2): it needs a cover-framed slot"),
+                "{err}"
+            );
+            assert!(err.contains(want), "{want}: {err}");
+            assert!(err.contains("nothing was changed"), "{err}");
+        }
+    }
+
+    /// Edits that leave its footage alone keep a subject-pop on its slot
+    /// without sampling it (no model is loaded); a retime or rotate of its
+    /// slot mattes it again.
+    #[tokio::test]
+    async fn subject_pop_stays_on_its_slot_through_edits_that_keep_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let mut p = videos((1080, 1920), "cover");
+        p.effects = vec![popped(3)];
+        let ops: Vec<EditOp> = serde_json::from_value(serde_json::json!([
+            {"op": "transition", "slot": 3, "style": "crossfade:0.4"},
+            {"op": "reorder", "order": [3, 1, 2, 4]},
+        ]))
+        .unwrap();
+        apply_ops(&mut p, &ops, &config).await.unwrap();
+        assert_eq!(effect_ranges(&p), [(1, 1)]);
+        assert_eq!(p.effects[0].effect.kind(), EffectKind::SubjectPop);
+        assert!(!dir.path().join("models").exists());
+        p.validate().unwrap();
+
+        // Here the models dir is a plain file, so the model load fails at
+        // once (no download) and the edit is refused.
+        std::fs::write(dir.path().join("models"), b"").unwrap();
+        for op in [
+            serde_json::json!({"op": "retime", "slot": 3, "secs": 5.5}),
+            serde_json::json!({"op": "rotate", "slot": 3, "degrees": 90}),
+            serde_json::json!({"op": "add_effect", "effect": "subject-pop", "first": 2, "last": 2,
+                               "params": {"background": "dim"}}),
+        ] {
+            let mut q = videos((1080, 1920), "cover");
+            q.effects = vec![popped(3)];
+            let ops: Vec<EditOp> = serde_json::from_value(serde_json::json!([op])).unwrap();
+            let err = format!("{:#}", apply_ops(&mut q, &ops, &config).await.unwrap_err());
+            // Without ffmpeg the check stops one step earlier; either way
+            // the shot is checked again.
+            assert!(
+                err.contains("load the person-matte model")
+                    || err.contains("to check a text-behind-subject or subject-pop"),
+                "{op}: {err}"
+            );
+        }
+    }
+
+    /// The uses an edit checks again: a cutout effect that was set or
+    /// added, or whose slot a swap, retime or rotate changed; not a title,
+    /// and not one whose slot nothing touched. A swap keeps the use on its
+    /// slot through anchoring.
+    #[test]
+    fn an_edit_rechecks_a_cutout_effect_whose_footage_it_changed() {
+        let fx = [title("x", 1, 2), behind("Ladakh", 3), popped(4)];
+        let ops = |pairs: &[(usize, &str)]| -> std::collections::HashMap<usize, String> {
+            pairs.iter().map(|&(i, op)| (i, op.to_string())).collect()
+        };
+        for op in ["swap 4", "retime 4", "rotate 4"] {
+            assert_eq!(
+                rechecked(&fx, vec![None; 3], &ops(&[(3, op)])),
+                [(3, op.to_string())]
+            );
+        }
+        // A swap of another slot, or of the title's, checks nothing.
+        assert!(rechecked(&fx, vec![None; 3], &ops(&[(1, "swap 2"), (0, "swap 1")])).is_empty());
+        // Set or added: the op that did it.
+        let fresh = vec![
+            None,
+            Some("set_effect_params 2".into()),
+            Some("add_effect".into()),
+        ];
+        assert_eq!(
+            rechecked(&fx, fresh, &ops(&[(3, "swap 4")])),
+            [(2, "set_effect_params 2".into()), (3, "add_effect".into())]
+        );
+        // The swap's slot keeps its place, so the effect stays on it.
+        let (kept, notes) = anchor_effects(fx.to_vec(), &[false; 3], 4, &[0, 1, 2, 3]).unwrap();
+        assert_eq!(kept, fx);
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    /// The subject-pop needs format 6.
+    #[test]
+    fn a_subject_pop_project_saves_as_version_6() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.json");
+        let mut p = videos((1080, 1920), "cover");
+        p.effects = vec![behind("Ladakh", 1), popped(2)];
+        p.save(&path).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(v["version"], 6);
+        assert_eq!(v["effects"][1]["effect"], "subject-pop");
+        assert_eq!(
+            v["effects"][1]["params"],
+            serde_json::json!({"background": "blur", "amount": 0.6})
+        );
         assert_eq!(ReelProject::load(&path).unwrap().effects, p.effects);
     }
 
