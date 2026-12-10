@@ -98,13 +98,17 @@ describes shots by role in the music, and narration has no drops or bars.
 
 ## Format version 2: effects
 
-A section may ask for one effect, which the planner places in that section
-where the footage fits it. A recipe with any `effect` says `"recipe": 2`; one
+A section may ask for an effect, which the planner places in that section
+where the footage fits it, or list up to three alternatives, of which the
+first that fits is placed. A recipe with any `effect` says `"recipe": 2`; one
 without stays `1` and plans exactly as before.
 
 ```json
 { "role": "opening", "queries": ["a person under open sky"], "faces": "prefer",
-  "effect": { "use": "text-behind-subject", "text": "{place}", "kicker": "{region}" } },
+  "effect": [
+    { "use": "text-behind-subject", "text": "{place}", "kicker": "{region}" },
+    { "use": "subject-pop", "background": "blur" }
+  ] },
 { "role": "drop", "queries": ["an outdoor adventure"], "kind": "video",
   "effect": { "use": "shape-split" } },
 { "role": "closing", "queries": ["friends smiling together"], "faces": "prefer",
@@ -113,7 +117,8 @@ without stays `1` and plans exactly as before.
 
 | Field | Meaning |
 |---|---|
-| `sections[].effect` | `{"use": "shape-split"}`, optionally with that effect's params (`shapes`, `stroke`, `stroke_colour`); `{"use": "text-behind-subject", "text": …}`, optionally with `kicker` and `colour`; or `{"use": "punch-in"}`, optionally with `style`, `scale` and `every`. The params are the effect's own (MCP `list_effects` lists them; [`schema.json`](schema.json) has them under `SectionEffect`), checked the same way, and an unknown one is refused. |
+| `sections[].effect` | `{"use": "shape-split"}`, optionally with that effect's params (`shapes`, `stroke`, `stroke_colour`); `{"use": "text-behind-subject", "text": …}`, optionally with `kicker` and `colour`; `{"use": "punch-in"}`, optionally with `style`, `scale` and `every`; or `{"use": "subject-pop"}`, optionally with `background` (`blur`, the default, `mono` or `dim`) and `amount` (0 to 1, default 0.6). The params are the effect's own (MCP `list_effects` lists them; [`schema.json`](schema.json) has them under `SectionEffect`), checked the same way, and an unknown one is refused. |
+| `sections[].effect` as an array | One to three of those objects: alternatives tried in the order listed. The first that places wins and the rest are not tried. Two alternatives may use the same effect only with different params (`subject-pop` blur, then `subject-pop` dim); a repeat, defaults counted as written, is refused (`sections[0].effect[2]: the same subject-pop as sections[0].effect[1]; …`). A subject-pop's check does not depend on its background or amount, so a second subject-pop listed after a first never places where the first failed; list another effect after it instead. |
 
 `text` and `kicker` are templates over the recipe's params plus `{place}`, the
 place name of the shot the text lands on (the library's `assets.place`, filled
@@ -150,36 +155,59 @@ renders:
   checked. Each check costs about a third of a second per frame on a CPU: a
   2 s shot is about 20 s, a 6 s shot about a minute, so one text can add up
   to 3 minutes per variation (much less on CUDA).
+- **subject-pop**: the section's slots in order. A slot that runs outside
+  1-8 s, that is not cover-framed, or that another effect already covers is
+  skipped without a check. The others are checked as the render checks them:
+  every visible frame must hold a person covering 2% to 85% of it. The first
+  that passes gets the effect. At most 3 shots are checked per alternative; an
+  8 s shot is 240 frames, about 80 s on a CPU. A shot a text-behind-subject
+  alternative already checked is not matted again where its frames decide
+  (a frame with no person, or every frame matted); otherwise only the frames
+  that check did not reach are matted.
 
-A section holds one effect, so two effects never meet on a slot.
-Text-behind-subjects are placed last, after the shape-splits have turned
-their joints into cuts, so their frame checks see the final joints.
+A section places at most one of its alternatives, and only on its own slots,
+so two effects never meet on a slot. Effects are placed in three passes:
+shape-splits, then punch-ins, then the person-matte effects
+(text-behind-subjects and subject-pops), so the frame checks see the final
+joints. A section's alternatives are tried in the order it lists them, each
+no earlier than its own pass. The postcard's opening checks at most 3 shots
+for its text and 3 for its subject-pop, fewer matted frames where they are the
+same shots.
 
 Effects are placed only when the effects engine is installed (`eidetic engine
 install`) and the render's engine is `auto` or `hyperframes`. Otherwise nothing
 is placed and the reel is the one the same recipe plans without effects. The
 same holds for a cut list with a joint the effects engine cannot draw (one
-longer than the slot it enters). A text-behind-subject needs the person-matte
-model, fetched on its first check (about 176 MB, pinned and digest-checked). If
-it cannot be fetched, that effect is skipped and the reel is still planned.
+longer than the slot it enters). A text-behind-subject or a subject-pop needs
+the person-matte model, fetched on its first check (about 176 MB, pinned and
+digest-checked). If it cannot be fetched, that effect is skipped and the reel
+is still planned.
 
-Every effect asked for gets one plan note, on stderr as `note: …` (`eidetic
-reel`, dry runs included) and in each project's `notes` (MCP `create_reel`). The
-note says where the effect went (`drop: shape-split placed on slots 9-13
-(4.6 s)`; a punch-in names every range it got, `calm: punch-in placed on
-slots 2-5 (7.4 s, 4 hits) and 15-18 (6.0 s, 3 hits)`) or why it did not: no
-engine, a joint the effects engine cannot draw, no slot in the section, too few
-short slots in a row, every run repeats a shot, no shot with a place name, each
-checked shot's refusal, no matte model, no ffmpeg to check a shot with, no
-music (no beat grid for a punch-in), or no slot of a stretch getting a hit. When a size given when planning overrode the
-recipe's `orientation`, that note (`orientation: …`) comes first: it is often
-why a text-behind-subject found no cover-framed shot.
+Every section that asks for effects gets one plan note, on stderr as `note: …`
+(`eidetic reel`, dry runs included) and in each project's `notes` (MCP
+`create_reel`). The note says where the effect went (`drop: shape-split placed
+on slots 9-13 (4.6 s)`; a punch-in names every range it got, `calm: punch-in
+placed on slots 2-5 (7.4 s, 4 hits) and 15-18 (6.0 s, 3 hits)`) or why it did
+not: no engine, a joint the effects engine cannot draw, no slot in the section,
+too few short slots in a row, every run repeats a shot, no shot with a place
+name, each checked shot's refusal (for a subject-pop: no person, or the person
+fills the frame, naming the frame), a slot not cover-framed, no matte model, no
+ffmpeg to check a shot with, no music (no beat grid for a punch-in), or no slot
+of a stretch getting a hit. With alternatives, the note gives each tried one in
+turn, why it was not placed and then what was: `opening: text-behind-subject
+not placed: slot 1 (Goa): the band above the head is busy at 0.00 s: …;
+subject-pop (blur) placed on slot 1`. When every alternative fails, the one note gives each one's reasons.
+With effects off, the note names the alternatives once: `opening:
+text-behind-subject or subject-pop (blur) not placed: …`. When a size given
+when planning overrode the recipe's `orientation`, that note (`orientation: …`)
+comes first: it is often why a text-behind-subject or a subject-pop found no
+cover-framed shot.
 
 A placed effect is one `add_effect` could have made, and the planned project
-passes the same checks. A placed text-behind-subject passed the render's own
-check on every frame, so the full-size render of the project as planned accepts
-it; a refusal note names the frame, as the render would (`slot 3 (Sơn Trà):
-head too close to the top at 1.60 s: …`). A half-size preview, or an edit made
+passes the same checks. A placed text-behind-subject or subject-pop passed the
+render's own check on every frame, so the full-size render of the project as
+planned accepts it; a refusal note names the frame, as the render would
+(`slot 3 (Sơn Trà): head too close to the top at 1.60 s: …`). A half-size preview, or an edit made
 afterwards (an edit's check samples 5 frames, and a look or transition change is
 not re-checked), can still be refused. `eidetic reel` saves every project before
 rendering any, so the refused one is on disk: drop the effect with `eidetic reel
@@ -194,7 +222,8 @@ recipe with "format version 2 is not supported" rather than misreading it.
 Within a version, new **optional** fields may appear (an older build refuses a
 recipe that uses one, naming the field) and documented defaults do not change
 meaning. Anything else (a renamed or removed field, a changed default, a new
-required field) is a new version.
+required field) is a new version, except the new values and shapes an older
+build refuses, below.
 
 `orientation` is such an optional field, allowed in versions 1 and 2: it needs
 neither a new version nor version 2. Leaving it out means what
@@ -207,9 +236,16 @@ planned from such a recipe still loads in that build: projects record the
 recipe as plain JSON.
 
 A new effect a section may `use` is a new allowed value, not a new field, so it
-stays in version 2: `{"use": "punch-in"}` is one. A version 2 build older than
-it refuses the recipe naming it (`unknown effect "punch-in"`), so the recipe is
-never misread.
+stays in version 2: `{"use": "punch-in"}` and `{"use": "subject-pop"}` are two.
+A version 2 build older than it refuses the recipe naming it (`unknown effect
+"punch-in"`), so the recipe is never misread.
+
+The same rule covers a new shape an existing field accepts, when every older
+build of the version refuses it rather than misreading it. The array form of
+`effect` is one: a version 2 build that reads one effect object per section
+refuses an array with `invalid type: sequence, expected struct SectionEffect`,
+so the alternatives stay in version 2. A single object means exactly what it
+did.
 
 Recipes stay declarative: no expressions,
 conditions or code, ever. Logic belongs to the agent driving the edit

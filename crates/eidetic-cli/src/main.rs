@@ -2485,10 +2485,12 @@ fn check_recipe(path: &std::path::Path, params: &[String]) -> anyhow::Result<()>
     match recipe::plan(&r, &given) {
         Ok(sections) => {
             for s in sections {
-                let effect = s
-                    .effect
-                    .map(|e| format!(" [effect {}]", e.kind()))
-                    .unwrap_or_default();
+                let names: Vec<String> = s.effects.iter().map(|e| e.name()).collect();
+                let effect = if names.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [effect {}]", names.join(", else "))
+                };
                 println!("  {:?}: {}{effect}", s.role, s.queries.join(" | "));
             }
         }

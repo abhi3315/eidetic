@@ -3458,7 +3458,7 @@ fn validate_recipe_and_create_reel_take_recipes_over_mcp() {
     assert_eq!(
         effects,
         [
-            &json!("text-behind-subject"),
+            &json!(["text-behind-subject", "subject-pop (blur)"]),
             &json!("punch-in"),
             &json!("shape-split"),
             &json!("punch-in")
@@ -5942,7 +5942,7 @@ fn a_recipe_with_effects_renders_without_the_engine_and_says_why() {
     let want: Vec<usize> = (marked > 0).then_some(marked).into_iter().collect();
     assert_eq!(counted, want, "{stderr}");
     for want in [
-        "note: opening: text-behind-subject not placed: ",
+        "note: opening: text-behind-subject or subject-pop (blur) not placed: ",
         "note: calm: punch-in not placed: ",
         "note: drop: shape-split not placed: ",
         "note: closing: punch-in not placed: ",

@@ -2361,7 +2361,9 @@ pub(crate) fn check_text_behind(
 /// matted with `matte` and measured, up to the first frame that cannot take
 /// `p` on its own ([`text_behind::frame_head_top`]): the frame
 /// [`text_behind::check_shot`] refuses whatever follows, so the rest are
-/// not matted. Hands the model back with them.
+/// not matted. Hands the model back with them, and with the person's share
+/// of each of those frames ([`subject_pop::person_fraction`] of the same
+/// matte).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn matte_bands(
     ffmpeg: &Path,
@@ -2373,9 +2375,9 @@ pub(crate) fn matte_bands(
     p: &TextBehindParams,
     picks: &[usize],
     matte: PersonMatte,
-) -> Result<(PersonMatte, Vec<FrameBand>)> {
+) -> Result<(PersonMatte, Vec<FrameBand>, Vec<f64>)> {
     let p = p.clone();
-    slot_frames(
+    let (matte, frames) = slot_frames(
         ffmpeg,
         slots,
         i,
@@ -2385,15 +2387,19 @@ pub(crate) fn matte_bands(
         picks,
         matte,
         move |m, n, frame| {
-            let band = band_of(frame, &m.matte(frame).map_err(|e| e.to_string())?);
+            let mask = m.matte(frame).map_err(|e| e.to_string())?;
+            let share = subject_pop::person_fraction(mask.as_raw());
+            let band = band_of(frame, &mask);
             Ok(
                 match text_behind::frame_head_top(n as f64 / 30.0, &band, &p, size) {
-                    Ok(_) => ControlFlow::Continue(band),
-                    Err(_) => ControlFlow::Break(band),
+                    Ok(_) => ControlFlow::Continue((band, share)),
+                    Err(_) => ControlFlow::Break((band, share)),
                 },
             )
         },
-    )
+    )?;
+    let (bands, shares) = frames.into_iter().unzip();
+    Ok((matte, bands, shares))
 }
 
 /// Check, before anything is rendered, that a slot of `secs` can take a
@@ -3570,8 +3576,8 @@ fn cover_filter(w: u32, h: u32, fx: Option<f64>) -> String {
 fn normalize_filter(w: u32, h: u32, fit: Fit) -> String {
     match fit {
         Fit::Pad => format!(
-            "scale={w}:{h}:force_original_aspect_ratio=decrease,\
-             pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,fps=30"
+            "{},pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,fps=30",
+            fit_inside(w, h)
         ),
         Fit::Cover => format!("{},fps=30", cover_filter(w, h, None)),
         Fit::Blur | Fit::Auto => blur_fill_filter(w, h),
@@ -3592,10 +3598,19 @@ fn blur_fill_filter(w: u32, h: u32) -> String {
          boxblur=luma_radius='min(20,min(w,h)/2-1)':luma_power=2:\
          chroma_radius='min(20,min(cw,ch)/2-1)':chroma_power=2,\
          eq=brightness=-0.15[b];\
-         [fg]scale={w}:{h}:force_original_aspect_ratio=decrease[f];\
+         [fg]{}[f];\
          [b][f]overlay=(W-w)/2:(H-h)/2:format=auto,fps=30",
-        cover_filter(w, h, None)
+        cover_filter(w, h, None),
+        fit_inside(w, h)
     )
+}
+
+/// Scale the input to fit inside `w`x`h` with its aspect kept: the sizes
+/// `force_original_aspect_ratio=decrease` gives (each side rounded to the
+/// nearest pixel), but never under 1 px, so a sliver (64000x16 into
+/// 180x320) scales to 180x1 where ffmpeg 8 refuses its 180x0.
+fn fit_inside(w: u32, h: u32) -> String {
+    format!("scale='min({w},max(1,round({h}*iw/ih)))':'min({h},max(1,round({w}*ih/iw)))'")
 }
 
 /// Ken Burns for stills: cover-crop to the frame, then a slow centred
@@ -7242,7 +7257,7 @@ mod tests {
                 picks,
                 matte,
             )
-            .map(|(_, bands)| bands)
+            .map(|(_, bands, _)| bands)
         })
     }
 

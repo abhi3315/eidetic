@@ -12,16 +12,18 @@
 //! its `recipe` field; see docs/recipes/README.md for what may change within
 //! a version.
 //!
-//! A section may also ask for an effect (format 2). The planner places it
-//! after the cut list is planned, only where the footage fits it; the rules
-//! are the pure functions under "Placing a section's effect" below, and
-//! every use gets one note saying where it went or why not.
+//! A section may also ask for an effect, or list alternatives tried in
+//! order (format 2). The planner places it after the cut list is planned,
+//! only where the footage fits it; the rules are the pure functions under
+//! "Placing a section's effect" below, and every section asking for effects
+//! gets one note saying where its effect went or why not.
 
 use crate::reel::{self, Slot, Transition};
 use anyhow::Result;
 use eidetic_render::effects::text_behind::FrameBand;
 use eidetic_render::effects::{
-    Effect, EffectKind, EffectUse, PunchInParams, ShapeSplitParams, TextBehindParams, punch_in,
+    Effect, EffectKind, EffectUse, PunchInParams, ShapeSplitParams, SubjectPopParams,
+    TextBehindParams, punch_in,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -192,10 +194,12 @@ pub struct Section {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition: Option<String>,
     /// An effect to place in this section where its footage fits it
-    /// (format 2): shape-split, text-behind-subject or punch-in, with that
-    /// effect's params beside `use`.
+    /// (format 2): shape-split, text-behind-subject, punch-in or
+    /// subject-pop, with that effect's params beside `use`. Or an array of
+    /// 1 to 3 of them: alternatives tried in order, the first that places
+    /// wins and the rest are not tried.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effect: Option<SectionEffect>,
+    pub effect: Option<SectionEffects>,
 }
 
 /// The effect a section asks for: `use` names it and the other fields are
@@ -208,11 +212,79 @@ pub struct SectionEffect {
     pub params: Map<String, Value>,
 }
 
+/// A section's `effect` as written: one effect, or alternatives in the
+/// order they are tried. Written back in the same shape.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged, try_from = "Value")]
+pub enum SectionEffects {
+    One(SectionEffect),
+    Alternatives(Vec<SectionEffect>),
+}
+
+/// The most alternatives a section lists.
+const MAX_ALTERNATIVES: usize = 3;
+
+impl SectionEffects {
+    /// The effects asked for, in the order they are tried.
+    pub fn alternatives(&self) -> &[SectionEffect] {
+        match self {
+            SectionEffects::One(e) => std::slice::from_ref(e),
+            SectionEffects::Alternatives(v) => v,
+        }
+    }
+}
+
+/// Through a `Value`, so an error inside an alternative names which one.
+impl TryFrom<Value> for SectionEffects {
+    type Error = String;
+
+    fn try_from(v: Value) -> std::result::Result<Self, String> {
+        match v {
+            Value::Object(_) => serde_json::from_value(v)
+                .map(SectionEffects::One)
+                .map_err(|e| e.to_string()),
+            Value::Array(items) => items
+                .into_iter()
+                .enumerate()
+                .map(|(j, v)| serde_json::from_value(v).map_err(|e| format!("effect[{j}]: {e}")))
+                .collect::<std::result::Result<_, _>>()
+                .map(SectionEffects::Alternatives),
+            _ => Err(format!(
+                "effect: an effect object, or an array of 1 to {MAX_ALTERNATIVES} of them"
+            )),
+        }
+    }
+}
+
+impl JsonSchema for SectionEffects {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "SectionEffects".into()
+    }
+
+    fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        let one = generator.subschema_for::<SectionEffect>();
+        schemars::json_schema!({
+            "anyOf": [
+                one,
+                {
+                    "type": "array",
+                    "items": one,
+                    "minItems": 1,
+                    "maxItems": MAX_ALTERNATIVES,
+                    "description": "Alternatives tried in order: the first that places wins \
+                        and the rest are not tried. Two of the same effect need different params."
+                }
+            ]
+        })
+    }
+}
+
 /// The effects a recipe section may ask for.
-const PLACEABLE: [EffectKind; 3] = [
+const PLACEABLE: [EffectKind; 4] = [
     EffectKind::ShapeSplit,
     EffectKind::TextBehindSubject,
     EffectKind::PunchIn,
+    EffectKind::SubjectPop,
 ];
 
 /// The fields of a text-behind-subject that are templates in a recipe.
@@ -236,9 +308,8 @@ impl JsonSchema for SectionEffect {
                 EffectKind::ShapeSplit => ShapeSplitParams::json_schema(generator),
                 EffectKind::TextBehindSubject => TextBehindParams::json_schema(generator),
                 EffectKind::PunchIn => PunchInParams::json_schema(generator),
-                EffectKind::Title | EffectKind::SubjectPop => {
-                    unreachable!("{kind} is not in PLACEABLE")
-                }
+                EffectKind::SubjectPop => SubjectPopParams::json_schema(generator),
+                EffectKind::Title => unreachable!("{kind} is not in PLACEABLE"),
             };
             let obj = schema
                 .as_object_mut()
@@ -345,8 +416,9 @@ pub struct Planned {
     pub motion: Lean,
     pub person: Option<String>,
     pub transition: Transition,
-    /// The effect the section asks for, its params checked.
-    pub effect: Option<EffectAsk>,
+    /// The effects the section asks for, its alternatives in the order they
+    /// are tried, their params checked; empty when it asks for none.
+    pub effects: Vec<EffectAsk>,
 }
 
 /// A section's effect, ready to place.
@@ -355,6 +427,7 @@ pub enum EffectAsk {
     ShapeSplit(ShapeSplitParams),
     TextBehind(TextAsk),
     PunchIn(PunchInParams),
+    SubjectPop(SubjectPopParams),
 }
 
 impl EffectAsk {
@@ -363,7 +436,40 @@ impl EffectAsk {
             EffectAsk::ShapeSplit(_) => EffectKind::ShapeSplit,
             EffectAsk::TextBehind(_) => EffectKind::TextBehindSubject,
             EffectAsk::PunchIn(_) => EffectKind::PunchIn,
+            EffectAsk::SubjectPop(_) => EffectKind::SubjectPop,
         }
+    }
+
+    /// The effect as notes name it: its id, and a subject-pop's background
+    /// (see [`pop_name`]).
+    pub fn name(&self) -> String {
+        match self {
+            EffectAsk::SubjectPop(p) => pop_name(p),
+            other => other.kind().id().to_string(),
+        }
+    }
+
+    /// When [`place_effects`] places it: shape-splits change joints, so
+    /// they go first; the frame checks of the person-matte effects go last.
+    fn phase(&self) -> usize {
+        match self {
+            EffectAsk::ShapeSplit(_) => 0,
+            EffectAsk::PunchIn(_) => 1,
+            EffectAsk::TextBehind(_) | EffectAsk::SubjectPop(_) => 2,
+        }
+    }
+}
+
+/// `subject-pop (blur)`, with `, amount 0.80` when the amount is not the
+/// effect's default.
+fn pop_name(p: &SubjectPopParams) -> String {
+    let background = serde_json::to_value(p.background).expect("a background serializes");
+    let background = background.as_str().expect("a background is a string");
+    match Effect::new(EffectKind::SubjectPop, Value::Object(Map::new())) {
+        Ok(Effect::SubjectPop(d)) if d.amount == p.amount => {
+            format!("subject-pop ({background})")
+        }
+        _ => format!("subject-pop ({background}, amount {:.2})", p.amount),
     }
 }
 
@@ -563,8 +669,8 @@ pub fn check(r: &Recipe) -> Vec<String> {
         {
             errors.push(format!("{}: {e}", at("transition")));
         }
-        if let Some(e) = &s.effect {
-            check_effect(r, e, &at("effect"), &mut used, &mut errors);
+        if let Some(effects) = &s.effect {
+            check_effects(r, effects, &at("effect"), &mut used, &mut errors);
         }
     }
     for name in r.params.keys() {
@@ -576,12 +682,14 @@ pub fn check(r: &Recipe) -> Vec<String> {
 }
 
 /// Check one section's `effect` at `path`: allowed by the recipe's
-/// version, an effect a recipe can place, its templates over declared
-/// params (or `{place}`), and params the effect itself accepts once
-/// filled. Params the templates use are added to `used`.
-fn check_effect(
+/// version, 1 to [`MAX_ALTERNATIVES`] of them, each one as
+/// [`check_effect`] checks it (at `path[j]` in an array), and no
+/// alternative repeating an earlier one: the same effect with the same
+/// params once its defaults are filled in, and for a text-behind-subject
+/// the same templates.
+fn check_effects(
     r: &Recipe,
-    e: &SectionEffect,
+    effects: &SectionEffects,
     path: &str,
     used: &mut std::collections::BTreeSet<String>,
     errors: &mut Vec<String>,
@@ -593,13 +701,59 @@ fn check_effect(
         ));
         return;
     }
+    let alts = effects.alternatives();
+    if alts.is_empty() || alts.len() > MAX_ALTERNATIVES {
+        errors.push(format!(
+            "{path}: {} alternatives; a section lists 1 to {MAX_ALTERNATIVES}",
+            alts.len()
+        ));
+        return;
+    }
+    let at = |j: usize| match effects {
+        SectionEffects::One(_) => path.to_string(),
+        SectionEffects::Alternatives(_) => format!("{path}[{j}]"),
+    };
+    let mut checked: Vec<Option<Effect>> = Vec::new();
+    for (j, e) in alts.iter().enumerate() {
+        let effect = check_effect(r, e, &at(j), used, errors);
+        let same = |&i: &usize| {
+            effect.is_some()
+                && checked[i] == effect
+                && TEXT_FIELDS
+                    .iter()
+                    .all(|f| e.params.get(*f) == alts[i].params.get(*f))
+        };
+        if let Some(i) = (0..j).find(same) {
+            errors.push(format!(
+                "{}: the same {} as {}; alternatives of one effect need different params",
+                at(j),
+                e.kind,
+                at(i)
+            ));
+        }
+        checked.push(effect);
+    }
+}
+
+/// Check one effect at `path`: an effect a recipe can place, its templates
+/// over declared params (or `{place}`), and params the effect itself
+/// accepts once filled. Params the templates use are added to `used`.
+/// Returns the checked effect, a text-behind-subject's templates filled
+/// with stand-ins.
+fn check_effect(
+    r: &Recipe,
+    e: &SectionEffect,
+    path: &str,
+    used: &mut std::collections::BTreeSet<String>,
+    errors: &mut Vec<String>,
+) -> Option<Effect> {
     let Some(kind) = PLACEABLE.into_iter().find(|k| k.id() == e.kind) else {
         errors.push(format!(
             "{path}.use: unknown effect {:?}; a recipe places {}",
             e.kind,
             list(&PLACEABLE.map(EffectKind::id), "or")
         ));
-        return;
+        return None;
     };
     let mut params = e.params.clone();
     if kind == EffectKind::TextBehindSubject {
@@ -611,7 +765,7 @@ fn check_effect(
                 Ok(names) => names,
                 Err(why) => {
                     errors.push(format!("{path}.{field}: {why}"));
-                    return;
+                    return None;
                 }
             };
             let mut values = BTreeMap::new();
@@ -621,7 +775,7 @@ fn check_effect(
                         "{path}.{field}: uses {{{n}}}, which is not declared under params \
                          ({{{PLACE}}} is the shot's place name)"
                     ));
-                    return;
+                    return None;
                 }
                 // A stand-in: the filled text is checked again when placed.
                 values.insert(n.clone(), "X".to_string());
@@ -630,9 +784,9 @@ fn check_effect(
             *t = fill(t, &values);
         }
     }
-    if let Err(why) = Effect::new(kind, Value::Object(params)) {
-        errors.push(format!("{path}: {why}"));
-    }
+    Effect::new(kind, Value::Object(params))
+        .map_err(|why| errors.push(format!("{path}: {why}")))
+        .ok()
 }
 
 /// The `{name}` placeholders in a template, in order; `{{` and `}}` are
@@ -741,11 +895,12 @@ pub fn plan(r: &Recipe, given: &BTreeMap<String, String>) -> Result<Vec<Planned>
                     Some(t) => Transition::parse(t)?,
                     None => default_joint,
                 },
-                effect: s
+                effects: s
                     .effect
-                    .as_ref()
+                    .iter()
+                    .flat_map(SectionEffects::alternatives)
                     .map(|e| effect_ask(e, &values))
-                    .transpose()?,
+                    .collect::<Result<_>>()?,
             })
         })
         .collect()
@@ -762,6 +917,7 @@ fn effect_ask(e: &SectionEffect, values: &BTreeMap<String, String>) -> Result<Ef
     match Effect::new(EffectKind::parse(&e.kind)?, Value::Object(e.params.clone()))? {
         Effect::ShapeSplit(p) => Ok(EffectAsk::ShapeSplit(p)),
         Effect::PunchIn(p) => Ok(EffectAsk::PunchIn(p)),
+        Effect::SubjectPop(p) => Ok(EffectAsk::SubjectPop(p)),
         other => anyhow::bail!("a recipe cannot place the effect {}", other.kind()),
     }
 }
@@ -827,10 +983,11 @@ pub fn assign(sections: &[Planned], starts: &[f64], hot: &[bool], total: f64) ->
 // Each rule returns the use it placed, if any, and its one note.
 // ---------------------------------------------------------------------------
 
-/// The most shots one text-behind-subject is checked on while planning:
-/// each check mattes every visible frame (up to 180, at about 3 frames a
-/// second on a CPU).
-pub const MAX_TEXT_TRIES: usize = 3;
+/// The most shots one text-behind-subject or one subject-pop alternative
+/// is checked on while planning: each check mattes every visible frame (up
+/// to 180 for a text-behind-subject's 6 s, 240 for a subject-pop's 8 s, at
+/// about 3 frames a second on a CPU).
+pub const MAX_CUTOUT_TRIES: usize = 3;
 
 /// The plan's check of slot `i` for the text-behind-subject `p` at `size`:
 /// every visible frame the render checks ([`reel::Frames::Every`]), its
@@ -849,10 +1006,30 @@ pub fn check_candidate(
         .map_err(|e| Refusal::Shot(format!("{e:#}")))
 }
 
-/// Why the frame check refused a text-behind-subject.
+/// The plan's check of slot `i` for a subject-pop: every visible frame the
+/// render checks ([`reel::Frames::Every`]), the person's share of each
+/// from `fractions`, judged by the same [`reel::check_subject_pop`]. The
+/// check does not depend on the background or the amount.
+pub fn check_pop_candidate(
+    slots: &[Slot],
+    i: usize,
+    fractions: impl FnOnce(&[usize]) -> Result<Vec<f64>>,
+) -> std::result::Result<(), Refusal> {
+    reel::check_subject_pop(slots[i].duration, reel::Frames::Every, fractions)
+        .map_err(|e| Refusal::Shot(format!("{e:#}")))
+}
+
+/// Which person-matte effect a frame check is for.
+#[derive(Debug, Clone, Copy)]
+pub enum Cutout<'a> {
+    Text(&'a TextBehindParams),
+    Pop,
+}
+
+/// Why the frame check refused a text-behind-subject or a subject-pop.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Refusal {
-    /// This shot does not take the text; the next one may.
+    /// This shot does not take the effect; the next one may.
     Shot(String),
     /// No shot can be checked (no matte model, no ffmpeg): stop trying.
     Unavailable(String),
@@ -861,6 +1038,22 @@ pub enum Refusal {
 /// Slot indices of section `k`, among the first `n`.
 fn slots_of(section_of: &[usize], n: usize, k: usize) -> impl Iterator<Item = usize> + '_ {
     (0..n.min(section_of.len())).filter(move |&i| section_of[i] == k)
+}
+
+/// Why slot `i` cannot take the one-slot person-matte effect `kind`
+/// without a check: its length is out of the effect's limits, or it is not
+/// cover-framed under `fit`.
+fn unfit(kind: EffectKind, slots: &[Slot], i: usize, fit: reel::Fit) -> Option<String> {
+    let lim = kind.limits();
+    let secs = slots[i].duration;
+    if !(secs >= lim.slot_secs.start() - 1e-6 && secs <= lim.slot_secs.end() + 1e-6) {
+        return Some(format!(
+            "it runs {secs:.2} s; a {kind}'s slot runs {} to {} s",
+            lim.slot_secs.start(),
+            lim.slot_secs.end()
+        ));
+    }
+    reel::cover_refusal(&slots[i], i + 1, fit)
 }
 
 /// `a-b`, 1-based, for a range of slot indices.
@@ -1120,7 +1313,7 @@ pub fn place_punch_in(
 /// text shows `{place}`, a slot is a candidate only if `places[i]` names
 /// its place; slots whose filled text the effect refuses, whose length is
 /// out of the effect's limits or that are not cover-framed under `fit` are
-/// skipped without a check. At most [`MAX_TEXT_TRIES`] slots are checked,
+/// skipped without a check. At most [`MAX_CUTOUT_TRIES`] slots are checked,
 /// and a [`Refusal::Unavailable`] stops at once.
 #[allow(clippy::too_many_arguments)]
 pub fn place_text_behind(
@@ -1134,7 +1327,6 @@ pub fn place_text_behind(
     mut check: impl FnMut(usize, &TextBehindParams) -> std::result::Result<(), Refusal>,
 ) -> (Option<EffectUse>, String) {
     let kind = EffectKind::TextBehindSubject;
-    let lim = kind.limits();
     let not = |why: String| (None, format!("{label}: {kind} not placed: {why}"));
     let mut any = false;
     let mut placeless = 0;
@@ -1164,20 +1356,11 @@ pub fn place_text_behind(
                 continue;
             }
         };
-        let secs = slots[i].duration;
-        if !(secs >= lim.slot_secs.start() - 1e-6 && secs <= lim.slot_secs.end() + 1e-6) {
-            reasons.push(format!(
-                "{shot} not tried: it runs {secs:.2} s; a {kind}'s slot runs {} to {} s",
-                lim.slot_secs.start(),
-                lim.slot_secs.end()
-            ));
-            continue;
-        }
-        if let Some(why) = reel::cover_refusal(&slots[i], n, fit) {
+        if let Some(why) = unfit(kind, slots, i, fit) {
             reasons.push(format!("{shot} not tried: {why}"));
             continue;
         }
-        if tries == MAX_TEXT_TRIES {
+        if tries == MAX_CUTOUT_TRIES {
             capped = true;
             break;
         }
@@ -1211,9 +1394,74 @@ pub fn place_text_behind(
         ));
     }
     if capped {
-        reasons.push(format!(
-            "stopped after {MAX_TEXT_TRIES} checked shots, the most a plan checks"
-        ));
+        reasons.push(capped_note());
+    }
+    not(reasons.join("; "))
+}
+
+fn capped_note() -> String {
+    format!("stopped after {MAX_CUTOUT_TRIES} checked shots, the most a plan checks")
+}
+
+/// Put section `k`'s subject-pop `p` on the first of its slots, in order,
+/// that passes `check` (every visible frame, as the render checks; see
+/// [`check_pop_candidate`]). Slots whose length is out of the effect's
+/// limits, that are not cover-framed under `fit` or that an effect in
+/// `placed` already covers are skipped without a check. At most
+/// [`MAX_CUTOUT_TRIES`] slots are checked, and a [`Refusal::Unavailable`]
+/// stops at once.
+#[allow(clippy::too_many_arguments)]
+pub fn place_subject_pop(
+    slots: &[Slot],
+    section_of: &[usize],
+    k: usize,
+    label: &str,
+    fit: reel::Fit,
+    placed: &[EffectUse],
+    p: &SubjectPopParams,
+    mut check: impl FnMut(usize) -> std::result::Result<(), Refusal>,
+) -> (Option<EffectUse>, String) {
+    let name = pop_name(p);
+    let not = |why: String| (None, format!("{label}: {name} not placed: {why}"));
+    let mut any = false;
+    let mut reasons: Vec<String> = Vec::new();
+    let mut tries = 0;
+    for i in slots_of(section_of, slots.len(), k) {
+        any = true;
+        let n = i + 1;
+        let why = unfit(EffectKind::SubjectPop, slots, i, fit).or_else(|| {
+            placed
+                .iter()
+                .any(|u| (u.first..=u.last).contains(&n))
+                .then(|| "it already carries an effect".to_string())
+        });
+        if let Some(why) = why {
+            reasons.push(format!("slot {n} not tried: {why}"));
+            continue;
+        }
+        if tries == MAX_CUTOUT_TRIES {
+            reasons.push(capped_note());
+            break;
+        }
+        tries += 1;
+        match check(i) {
+            Ok(()) => {
+                return (
+                    Some(EffectUse {
+                        effect: Effect::SubjectPop(p.clone()),
+                        first: n,
+                        last: n,
+                        seed: 0,
+                    }),
+                    format!("{label}: {name} placed on slot {n}"),
+                );
+            }
+            Err(Refusal::Shot(why)) => reasons.push(format!("slot {n}: {why}")),
+            Err(Refusal::Unavailable(why)) => return not(why),
+        }
+    }
+    if !any {
+        return not("no slot of the reel is in this section".into());
     }
     not(reasons.join("; "))
 }
@@ -1236,14 +1484,20 @@ pub fn undrawable_joint(slots: &[Slot]) -> Option<String> {
     })
 }
 
-/// Place every effect `sections` ask for over a planned cut list, in this
-/// order: shape-splits first (they turn the joints inside them into cuts),
+/// Place every effect `sections` ask for over a planned cut list, in three
+/// phases: shape-splits first (they turn the joints inside them into cuts),
 /// then punch-ins (their hits come from `beats`, the reel's grid on the
-/// reel's timeline), then text-behind-subjects (whose `check`, every visible
-/// frame as the render checks, sees the final joints). With `off` (why effects
-/// cannot be placed at all) or a joint the effects engine cannot draw,
-/// nothing is placed and nothing is touched. Returns the uses in slot order
-/// and one note per use asked for.
+/// reel's timeline), then text-behind-subjects and subject-pops (whose
+/// `check`, every visible frame as the render checks, sees the final
+/// joints). A section's alternatives are tried in its own order, each no
+/// earlier than its own phase and only once every earlier one has failed;
+/// the first that places wins and the rest are not tried. A shape-split tried late still leaves every check sound: it
+/// changes only the joints inside its own section's run, and a check of a
+/// slot reads only that slot and the joint out of it. With `off` (why
+/// effects cannot be placed at all) or a joint the effects engine cannot
+/// draw, nothing is placed and nothing is touched. Returns the uses in slot
+/// order and one note per section that asks for effects: what was placed,
+/// after why each earlier alternative was not.
 #[allow(clippy::too_many_arguments)]
 pub fn place_effects(
     slots: &mut [Slot],
@@ -1253,12 +1507,13 @@ pub fn place_effects(
     fit: reel::Fit,
     off: Option<&str>,
     beats: Option<&[f64]>,
-    mut check: impl FnMut(&[Slot], usize, &TextBehindParams) -> std::result::Result<(), Refusal>,
+    mut check: impl FnMut(&[Slot], usize, Cutout<'_>) -> std::result::Result<(), Refusal>,
 ) -> (Vec<EffectUse>, Vec<String>) {
-    let asks: Vec<(usize, &EffectAsk)> = sections
+    let asks: Vec<(usize, &[EffectAsk])> = sections
         .iter()
         .enumerate()
-        .filter_map(|(k, s)| Some((k, s.effect.as_ref()?)))
+        .filter(|(_, s)| !s.effects.is_empty())
+        .map(|(k, s)| (k, s.effects.as_slice()))
         .collect();
     let label = |k: usize| sections[k].role.name();
     let off = off.map(str::to_string).or_else(|| {
@@ -1271,38 +1526,75 @@ pub fn place_effects(
     if let Some(why) = off {
         let notes = asks
             .iter()
-            .map(|(k, a)| format!("{}: {} not placed: {why}", label(*k), a.kind()))
+            .map(|(k, alts)| {
+                let names: Vec<String> = alts.iter().map(EffectAsk::name).collect();
+                format!("{}: {} not placed: {why}", label(*k), list(&names, "or"))
+            })
             .collect();
         return (Vec::new(), notes);
     }
-    let mut placed = Vec::new();
-    // In section order, whichever order the uses are placed in.
-    let mut notes = vec![String::new(); asks.len()];
-    for (m, &(k, ask)) in asks.iter().enumerate() {
-        if let EffectAsk::ShapeSplit(p) = ask {
-            let (u, note) = place_shape_split(slots, section_of, k, label(k), p);
-            placed.extend(u);
-            notes[m] = note;
+    let mut placed: Vec<EffectUse> = Vec::new();
+    // Per ask, in section order: the next alternative to try, whether one
+    // placed, and each tried one's note without its label.
+    let mut next = vec![0; asks.len()];
+    let mut done = vec![false; asks.len()];
+    let mut parts: Vec<Vec<String>> = vec![Vec::new(); asks.len()];
+    for phase in 0..=2 {
+        for (m, &(k, alts)) in asks.iter().enumerate() {
+            while !done[m] && next[m] < alts.len() && alts[next[m]].phase() <= phase {
+                let (uses, note) = match &alts[next[m]] {
+                    EffectAsk::ShapeSplit(p) => {
+                        let (u, note) = place_shape_split(slots, section_of, k, label(k), p);
+                        (u.into_iter().collect(), note)
+                    }
+                    EffectAsk::PunchIn(p) => {
+                        place_punch_in(slots, section_of, beats, k, label(k), p)
+                    }
+                    EffectAsk::TextBehind(t) => {
+                        let slots = &*slots;
+                        let (u, note) = place_text_behind(
+                            slots,
+                            section_of,
+                            k,
+                            label(k),
+                            fit,
+                            places,
+                            t,
+                            |i, p| check(slots, i, Cutout::Text(p)),
+                        );
+                        (u.into_iter().collect(), note)
+                    }
+                    EffectAsk::SubjectPop(p) => {
+                        let slots = &*slots;
+                        let (u, note) = place_subject_pop(
+                            slots,
+                            section_of,
+                            k,
+                            label(k),
+                            fit,
+                            &placed,
+                            p,
+                            |i| check(slots, i, Cutout::Pop),
+                        );
+                        (u.into_iter().collect::<Vec<_>>(), note)
+                    }
+                };
+                next[m] += 1;
+                done[m] = !uses.is_empty();
+                placed.extend(uses);
+                let note = note
+                    .strip_prefix(label(k))
+                    .and_then(|n| n.strip_prefix(": "))
+                    .expect("every placement note starts with its section's label");
+                parts[m].push(note.to_string());
+            }
         }
     }
-    for (m, &(k, ask)) in asks.iter().enumerate() {
-        if let EffectAsk::PunchIn(p) = ask {
-            let (u, note) = place_punch_in(slots, section_of, beats, k, label(k), p);
-            placed.extend(u);
-            notes[m] = note;
-        }
-    }
-    for (m, &(k, ask)) in asks.iter().enumerate() {
-        if let EffectAsk::TextBehind(t) = ask {
-            let slots = &*slots;
-            let (u, note) =
-                place_text_behind(slots, section_of, k, label(k), fit, places, t, |i, p| {
-                    check(slots, i, p)
-                });
-            placed.extend(u);
-            notes[m] = note;
-        }
-    }
+    let notes = asks
+        .iter()
+        .zip(parts)
+        .map(|(&(k, _), parts)| format!("{}: {}", label(k), parts.join("; ")))
+        .collect();
     placed.sort_by_key(|u: &EffectUse| u.first);
     (placed, notes)
 }
@@ -1638,20 +1930,20 @@ mod tests {
         let r = parse(&serde_json::to_vec(&v).unwrap()).unwrap();
         assert_eq!(serde_json::to_value(&r).unwrap(), v);
         let p = plan(&r, &BTreeMap::new()).unwrap();
-        let Some(EffectAsk::TextBehind(t)) = &p[0].effect else {
+        let [EffectAsk::TextBehind(t)] = p[0].effects.as_slice() else {
             panic!(
                 "the opening asks for a text-behind-subject: {:?}",
-                p[0].effect
+                p[0].effects
             )
         };
         assert!(t.needs_place());
-        match &p[1].effect {
-            Some(EffectAsk::ShapeSplit(s)) => assert_eq!(s.stroke_colour, "#ffd166"),
+        match p[1].effects.as_slice() {
+            [EffectAsk::ShapeSplit(s)] => assert_eq!(s.stroke_colour, "#ffd166"),
             other => panic!("the drop asks for a shape-split: {other:?}"),
         }
         // A bare punch-in takes the effect's defaults.
-        match &p[2].effect {
-            Some(EffectAsk::PunchIn(p)) => assert_eq!(
+        match p[2].effects.as_slice() {
+            [EffectAsk::PunchIn(p)] => assert_eq!(
                 (p.style, p.scale, p.every),
                 (eidetic_render::effects::Style::Pulse, 1.12, 2)
             ),
@@ -1681,7 +1973,38 @@ mod tests {
         refused(
             &|v| v["sections"][1]["effect"]["use"] = json!("sparkle"),
             "sections[1].effect.use: unknown effect \"sparkle\"; a recipe places shape-split, \
-             text-behind-subject or punch-in",
+             text-behind-subject, punch-in or subject-pop",
+        );
+        // A subject-pop's params are checked as add_effect checks them.
+        let pop = |field: &'static str, value: Value| {
+            move |v: &mut Value| {
+                v["sections"][2]["effect"] = json!({"use": "subject-pop"});
+                v["sections"][2]["effect"][field] = value.clone();
+            }
+        };
+        refused(
+            &pop("background", json!("sepia")),
+            "sections[2].effect: subject-pop: params: background: unknown variant `sepia`",
+        );
+        refused(
+            &pop("amount", json!(1.5)),
+            "sections[2].effect: subject-pop: amount 1.5 is outside 0 to 1",
+        );
+        refused(
+            &pop("radius", json!(4)),
+            "sections[2].effect: subject-pop: params: unknown field `radius`",
+        );
+        // In an array, the alternative is named by its index.
+        refused(
+            &|v| {
+                v["sections"][2]["effect"] =
+                    json!([{"use": "punch-in"}, {"use": "subject-pop", "radius": 4}]);
+            },
+            "sections[2].effect[1]: subject-pop: params: unknown field `radius`",
+        );
+        refused(
+            &|v| v["sections"][2]["effect"] = json!([{"use": "punch-in"}, {"use": "sparkle"}]),
+            "sections[2].effect[1].use: unknown effect \"sparkle\"",
         );
         // A punch-in's params are checked as add_effect checks them.
         refused(
@@ -1761,7 +2084,8 @@ mod tests {
     fn text_templates_fill_from_the_shot_and_the_params() {
         let r = parse(&serde_json::to_vec(&with_effects()).unwrap()).unwrap();
         let given = BTreeMap::from([("region".to_string(), "Ladakh".to_string())]);
-        let Some(EffectAsk::TextBehind(t)) = plan(&r, &given).unwrap().remove(0).effect else {
+        let Some(EffectAsk::TextBehind(t)) = plan(&r, &given).unwrap().remove(0).effects.pop()
+        else {
             panic!("the opening asks for a text-behind-subject")
         };
         let p = t.text_for(Some("Leh")).unwrap();
@@ -1770,6 +2094,164 @@ mod tests {
         assert!(t.text_for(None).unwrap_err().contains("no place name"));
         let long = t.text_for(Some("Thiruvananthapuram")).unwrap_err();
         assert!(long.contains("at most 16"), "{long}");
+    }
+
+    /// `with_effects` with section 0's effect replaced (its query keeps the
+    /// `region` param in use).
+    fn opening_effect(effect: Value) -> Value {
+        let mut v = with_effects();
+        v["sections"][0]["queries"] = json!(["a person in {region}"]);
+        v["sections"][0]["effect"] = effect;
+        v
+    }
+
+    fn opening_asks(effect: Value) -> Vec<EffectAsk> {
+        let r = parse(&serde_json::to_vec(&opening_effect(effect)).unwrap())
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        plan(&r, &BTreeMap::new()).unwrap().remove(0).effects
+    }
+
+    fn pop_params(v: Value) -> SubjectPopParams {
+        match Effect::new(EffectKind::SubjectPop, v).unwrap() {
+            Effect::SubjectPop(p) => p,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn a_bare_subject_pop_takes_the_effects_defaults() {
+        let asks = opening_asks(json!({"use": "subject-pop"}));
+        let [EffectAsk::SubjectPop(p)] = asks.as_slice() else {
+            panic!("{asks:?}")
+        };
+        assert_eq!(
+            (p.background, p.amount),
+            (eidetic_render::effects::Background::Blur, 0.6)
+        );
+        assert_eq!(asks[0].name(), "subject-pop (blur)");
+        let asks = opening_asks(json!({"use": "subject-pop", "background": "dim", "amount": 0.8}));
+        assert_eq!(asks[0].name(), "subject-pop (dim, amount 0.80)");
+    }
+
+    #[test]
+    fn alternatives_parse_round_trip_and_keep_their_order() {
+        let text =
+            json!({"use": "text-behind-subject", "text": "{place}", "kicker": "{region} trip"});
+        let blur = json!({"use": "subject-pop", "background": "blur"});
+        let dim = json!({"use": "subject-pop", "background": "dim"});
+        for alts in [
+            json!([text.clone()]),
+            json!([text.clone(), blur.clone()]),
+            json!([text.clone(), blur.clone(), dim.clone()]),
+        ] {
+            let v = opening_effect(alts.clone());
+            let r = parse(&serde_json::to_vec(&v).unwrap()).unwrap_or_else(|e| panic!("{e:?}"));
+            assert_eq!(serde_json::to_value(&r).unwrap(), v, "stored as written");
+            let names: Vec<String> = opening_asks(alts.clone())
+                .iter()
+                .map(EffectAsk::name)
+                .collect();
+            let want = [
+                "text-behind-subject",
+                "subject-pop (blur)",
+                "subject-pop (dim)",
+            ];
+            assert_eq!(names, want[..alts.as_array().unwrap().len()]);
+        }
+        // A single object stays an object.
+        let v = opening_effect(text.clone());
+        let r = parse(&serde_json::to_vec(&v).unwrap()).unwrap();
+        assert!(matches!(r.sections[0].effect, Some(SectionEffects::One(_))));
+        assert_eq!(serde_json::to_value(&r).unwrap(), v);
+    }
+
+    #[test]
+    fn alternatives_are_refused_naming_the_field() {
+        let refused = |effect: Value, want: &str| {
+            let e = errors(opening_effect(effect.clone())).join("\n");
+            assert!(e.contains(want), "{effect}: missing {want:?} in:\n{e}");
+        };
+        let text =
+            json!({"use": "text-behind-subject", "text": "{place}", "kicker": "{region} trip"});
+        let blur = json!({"use": "subject-pop", "background": "blur"});
+        refused(
+            json!([]),
+            "sections[0].effect: 0 alternatives; a section lists 1 to 3",
+        );
+        refused(
+            json!([text.clone(), blur.clone(), {"use": "subject-pop", "background": "dim"},
+                   {"use": "subject-pop", "background": "mono"}]),
+            "sections[0].effect: 4 alternatives; a section lists 1 to 3",
+        );
+        refused(
+            json!([text.clone(), blur.clone(), blur.clone()]),
+            "sections[0].effect[2]: the same subject-pop as sections[0].effect[1]; alternatives \
+             of one effect need different params",
+        );
+        // Defaults count as written.
+        refused(
+            json!([{"use": "subject-pop"}, {"use": "subject-pop", "background": "blur", "amount": 0.6}]),
+            "sections[0].effect[1]: the same subject-pop as sections[0].effect[0]",
+        );
+        refused(
+            json!([text.clone(), text.clone()]),
+            "sections[0].effect[1]: the same text-behind-subject as sections[0].effect[0]",
+        );
+        refused(
+            json!("subject-pop"),
+            "effect: an effect object, or an array of 1 to 3 of them",
+        );
+        refused(
+            json!([text.clone(), "subject-pop"]),
+            "effect[1]: invalid type: string",
+        );
+        refused(
+            json!([text.clone(), {"background": "dim"}]),
+            "effect[1]: missing field `use`",
+        );
+        // Texts that differ only in their templates are two alternatives.
+        let other =
+            json!({"use": "text-behind-subject", "text": "{region}", "kicker": "{region} trip"});
+        assert!(parse(&serde_json::to_vec(&opening_effect(json!([text, other]))).unwrap()).is_ok());
+        let v = opening_effect(
+            json!([{"use": "subject-pop"}, {"use": "subject-pop", "background": "dim"}]),
+        );
+        assert!(parse(&serde_json::to_vec(&v).unwrap()).is_ok());
+        // Alternatives are effects, so they need format 2 too: said once.
+        let mut v =
+            opening_effect(json!([blur.clone(), {"use": "subject-pop", "background": "dim"}]));
+        v["recipe"] = json!(1);
+        let e = errors(v);
+        let once: Vec<_> = e
+            .iter()
+            .filter(|e| e.starts_with("sections[0].effect"))
+            .collect();
+        assert_eq!(
+            once,
+            ["sections[0].effect: effects need \"recipe\": 2 (this recipe says 1)"]
+        );
+    }
+
+    /// A build that reads one effect object per section refuses the array
+    /// form rather than misreading it, which is why it needs no new format
+    /// version.
+    #[test]
+    fn an_older_build_refuses_the_array_form() {
+        #[derive(Debug, Deserialize)]
+        #[allow(dead_code)]
+        struct OldSection {
+            effect: Option<SectionEffect>,
+        }
+        let old = serde_json::from_str::<OldSection>(
+            r#"{"effect": [{"use": "text-behind-subject", "text": "{place}"}]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            old.starts_with("invalid type: sequence, expected struct SectionEffect"),
+            "{old}"
+        );
+        assert!(serde_json::from_str::<OldSection>(r#"{"effect": {"use": "punch-in"}}"#).is_ok());
     }
 
     /// The same recipe without its effects plans the same sections.
@@ -1785,26 +2267,26 @@ mod tests {
         let without = parse(&serde_json::to_vec(&v).unwrap()).unwrap();
         let mut a = plan(&with, &BTreeMap::new()).unwrap();
         let b = plan(&without, &BTreeMap::new()).unwrap();
-        let kinds: Vec<_> = a
+        let names: Vec<Vec<String>> = a
             .iter()
-            .filter_map(|s| s.effect.as_ref().map(EffectAsk::kind))
+            .map(|s| s.effects.iter().map(EffectAsk::name).collect())
             .collect();
         assert_eq!(
-            kinds,
+            names,
             [
-                EffectKind::TextBehindSubject,
-                EffectKind::PunchIn,
-                EffectKind::ShapeSplit,
-                EffectKind::PunchIn
+                vec!["text-behind-subject", "subject-pop (blur)"],
+                vec!["punch-in"],
+                vec!["shape-split"],
+                vec!["punch-in"]
             ]
         );
         // The closing's two-beat slots need a hit on every beat.
-        match &a[3].effect {
-            Some(EffectAsk::PunchIn(p)) => assert_eq!(p.every, 1),
+        match a[3].effects.as_slice() {
+            [EffectAsk::PunchIn(p)] => assert_eq!(p.every, 1),
             other => panic!("the closing asks for a punch-in: {other:?}"),
         }
         for s in &mut a {
-            s.effect = None;
+            s.effects.clear();
         }
         assert_eq!(a, b);
     }
@@ -1831,15 +2313,36 @@ mod tests {
         refs_resolve(&s, defs);
         let effect = &defs["Section"]["properties"]["effect"];
         assert!(
-            effect.to_string().contains("#/$defs/SectionEffect"),
+            effect.to_string().contains("\"#/$defs/SectionEffects\""),
             "{effect}"
+        );
+        // One effect, or an array of 1 to 3 of them.
+        let shapes = defs["SectionEffects"]["anyOf"].as_array().unwrap();
+        assert_eq!(shapes[0], json!({"$ref": "#/$defs/SectionEffect"}));
+        assert_eq!(shapes[1]["type"], "array");
+        assert_eq!(shapes[1]["items"], json!({"$ref": "#/$defs/SectionEffect"}));
+        assert_eq!(
+            (&shapes[1]["minItems"], &shapes[1]["maxItems"]),
+            (&json!(1), &json!(3))
         );
         let branches = defs["SectionEffect"]["oneOf"].as_array().unwrap();
         let uses: Vec<&str> = branches
             .iter()
             .map(|b| b["properties"]["use"]["const"].as_str().unwrap())
             .collect();
-        assert_eq!(uses, ["shape-split", "text-behind-subject", "punch-in"]);
+        assert_eq!(
+            uses,
+            [
+                "shape-split",
+                "text-behind-subject",
+                "punch-in",
+                "subject-pop"
+            ]
+        );
+        let pop = &branches[3]["properties"];
+        for field in ["background", "amount"] {
+            assert!(pop.get(field).is_some(), "{field} in {pop}");
+        }
         for b in branches {
             assert_eq!(b["additionalProperties"], json!(false));
             assert_eq!(b["required"][0], json!("use"));
@@ -2010,7 +2513,7 @@ mod tests {
         let mut v = with_effects();
         v["sections"][0]["effect"] = effect;
         let r = parse(&serde_json::to_vec(&v).unwrap()).unwrap();
-        match plan(&r, &BTreeMap::new()).unwrap().remove(0).effect {
+        match plan(&r, &BTreeMap::new()).unwrap().remove(0).effects.pop() {
             Some(EffectAsk::TextBehind(t)) => t,
             other => panic!("{other:?}"),
         }
@@ -2157,7 +2660,7 @@ mod tests {
             },
         );
         assert!(u.is_none());
-        assert_eq!(calls, MAX_TEXT_TRIES);
+        assert_eq!(calls, MAX_CUTOUT_TRIES);
         assert_eq!(
             note,
             "opening: text-behind-subject not placed: slot 1 (A): no person in slot 1; slot 2 \
@@ -2287,6 +2790,370 @@ mod tests {
         assert_eq!(
             note,
             "opening: text-behind-subject \"Summer\" placed on slot 1"
+        );
+    }
+
+    // ---- Subject-pop placement ----
+
+    fn blur() -> SubjectPopParams {
+        pop_params(json!({"background": "blur"}))
+    }
+
+    /// Place section 0's blur subject-pop over `s` under `fit`, with
+    /// `placed` already on the reel.
+    fn pop_on(
+        s: &[Slot],
+        fit: reel::Fit,
+        placed: &[EffectUse],
+        check: impl FnMut(usize) -> std::result::Result<(), Refusal>,
+    ) -> (Option<EffectUse>, String) {
+        place_subject_pop(
+            s,
+            &vec![0; s.len()],
+            0,
+            "opening",
+            fit,
+            placed,
+            &blur(),
+            check,
+        )
+    }
+
+    #[test]
+    fn a_subject_pop_lands_on_the_first_slot_that_passes() {
+        let s = slots(&[2.0; 4]);
+        let mut tried = Vec::new();
+        let (u, note) = pop_on(&s, reel::Fit::Auto, &[], |i| {
+            tried.push(i);
+            if i == 0 {
+                Err(Refusal::Shot("no person at 0.00 s".into()))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(tried, [0, 1]);
+        let u = u.unwrap();
+        assert_eq!((u.first, u.last, u.seed), (2, 2, 0));
+        assert_eq!(u.effect, Effect::SubjectPop(blur()));
+        assert_eq!(note, "opening: subject-pop (blur) placed on slot 2");
+        // Only the section's own slots are candidates.
+        let (u, _) = place_subject_pop(
+            &s,
+            &[1, 0, 0, 1],
+            0,
+            "opening",
+            reel::Fit::Auto,
+            &[],
+            &blur(),
+            |i| {
+                assert!((1..3).contains(&i), "slot {} is not in the section", i + 1);
+                Ok(())
+            },
+        );
+        assert_eq!(u.map(|u| u.first), Some(2));
+    }
+
+    #[test]
+    fn a_subject_pop_skips_unfit_or_covered_slots_without_a_check() {
+        // 0.5 s and 9 s are out of 1-8 s; slot 3 is a scenic photo; slot 4
+        // a video without face data, blur-framed under auto; slot 5 is
+        // covered by a title.
+        let mut s = slots(&[0.5, 9.0, 2.0, 2.0, 2.0, 2.0]);
+        s[2].kind = SlotKind::PhotoScenic;
+        s[3].kind = SlotKind::Video;
+        let title = EffectUse {
+            effect: Effect::new(EffectKind::Title, json!({"text": "x"})).unwrap(),
+            first: 5,
+            last: 5,
+            seed: 0,
+        };
+        let mut tried = Vec::new();
+        let (u, note) = pop_on(&s, reel::Fit::Auto, std::slice::from_ref(&title), |i| {
+            tried.push(i);
+            Ok(())
+        });
+        assert_eq!(tried, [5], "only the slot that fits is checked");
+        assert_eq!(u.map(|u| u.first), Some(6));
+        assert_eq!(note, "opening: subject-pop (blur) placed on slot 6");
+
+        let (u, note) = pop_on(
+            &s[..5],
+            reel::Fit::Auto,
+            std::slice::from_ref(&title),
+            |_| panic!("no slot fits, so none is checked"),
+        );
+        assert!(u.is_none());
+        let want = [
+            "opening: subject-pop (blur) not placed: slot 1 not tried: it runs 0.50 s; a \
+             subject-pop's slot runs 1 to 8 s",
+            "slot 2 not tried: it runs 9.00 s; a subject-pop's slot runs 1 to 8 s",
+            "slot 3 not tried: slot 3 is a scenic photo",
+            "slot 4 not tried: slot 4 is framed blur (frame auto and the clip has no face data)",
+            "slot 5 not tried: it already carries an effect",
+        ];
+        for w in want {
+            assert!(note.contains(w), "missing {w:?} in {note}");
+        }
+        // Under cover the video is a candidate.
+        let (u, _) = pop_on(&s[..5], reel::Fit::Cover, &[], |i| {
+            assert_eq!(i, 3);
+            Ok(())
+        });
+        assert_eq!(u.map(|u| u.first), Some(4));
+    }
+
+    #[test]
+    fn a_subject_pop_checks_at_most_three_shots() {
+        let refuse = |calls: &mut usize, i: usize| {
+            *calls += 1;
+            Err(Refusal::Shot(format!(
+                "the person fills the frame in slot {}",
+                i + 1
+            )))
+        };
+        let s = slots(&[2.0; 5]);
+        let mut calls = 0;
+        let (u, note) = pop_on(&s, reel::Fit::Auto, &[], |i| refuse(&mut calls, i));
+        assert!(u.is_none());
+        assert_eq!(calls, MAX_CUTOUT_TRIES);
+        assert_eq!(
+            note,
+            "opening: subject-pop (blur) not placed: slot 1: the person fills the frame in slot \
+             1; slot 2: the person fills the frame in slot 2; slot 3: the person fills the frame \
+             in slot 3; stopped after 3 checked shots, the most a plan checks"
+        );
+        // Three refused with none left unchecked: no cap to report.
+        let mut calls = 0;
+        let (_, note) = pop_on(&s[..3], reel::Fit::Auto, &[], |i| refuse(&mut calls, i));
+        assert_eq!(calls, 3);
+        assert!(!note.contains("stopped after"), "{note}");
+    }
+
+    #[test]
+    fn a_subject_pop_stops_at_once_when_no_shot_can_be_checked() {
+        let s = slots(&[2.0; 3]);
+        let mut calls = 0;
+        let (u, note) = pop_on(&s, reel::Fit::Auto, &[], |_| {
+            calls += 1;
+            Err(Refusal::Unavailable(
+                "the person-matte model could not be loaded: offline".into(),
+            ))
+        });
+        assert!(u.is_none());
+        assert_eq!(calls, 1);
+        assert_eq!(
+            note,
+            "opening: subject-pop (blur) not placed: the person-matte model could not be \
+             loaded: offline"
+        );
+        let (u, note) = place_subject_pop(
+            &s,
+            &[1; 3],
+            0,
+            "opening",
+            reel::Fit::Auto,
+            &[],
+            &blur(),
+            |_| panic!("no candidate"),
+        );
+        assert!(u.is_none());
+        assert_eq!(
+            note,
+            "opening: subject-pop (blur) not placed: no slot of the reel is in this section"
+        );
+    }
+
+    /// The plan checks every visible frame, so a shot whose person leaves
+    /// the frame between two of an edit's samples is refused at plan time.
+    #[test]
+    fn the_planner_refuses_a_subject_pop_failing_between_two_samples() {
+        // 1.86 s: frames 0-55; the samples are 5, 16, 27, 38 and 50.
+        let share = |n: usize| if n == 9 { 0.001 } else { 0.3 };
+        let s = slots(&[1.86]);
+        let mut seen = Vec::new();
+        let (u, note) = pop_on(&s, reel::Fit::Cover, &[], |i| {
+            check_pop_candidate(&s, i, |picks| {
+                seen = picks.to_vec();
+                Ok(picks.iter().map(|&n| share(n)).collect())
+            })
+        });
+        assert_eq!(seen, (0..56).collect::<Vec<_>>(), "every visible frame");
+        assert!(u.is_none(), "{note}");
+        assert!(note.contains("slot 1: no person at 0.30 s"), "{note}");
+        let sampled = reel::check_subject_pop(1.86, reel::Frames::Sample, |picks| {
+            Ok(picks.iter().map(|&n| share(n)).collect())
+        });
+        assert!(sampled.is_ok(), "{sampled:?}");
+
+        let (u, note) = pop_on(&s, reel::Fit::Cover, &[], |i| {
+            check_pop_candidate(&s, i, |picks| Ok(vec![0.3; picks.len()]))
+        });
+        assert_eq!(u.map(|u| u.first), Some(1), "{note}");
+    }
+
+    // ---- Alternatives ----
+
+    /// `with_effects`' sections with the opening asking for `alts` in turn.
+    fn with_alternatives(alts: Value) -> Vec<Planned> {
+        let r = parse(&serde_json::to_vec(&opening_effect(alts)).unwrap()).unwrap();
+        plan(&r, &BTreeMap::new()).unwrap()
+    }
+
+    fn text_then_pop() -> Vec<Planned> {
+        with_alternatives(json!([
+            {"use": "text-behind-subject", "text": "{place}"},
+            {"use": "subject-pop", "background": "blur"}
+        ]))
+    }
+
+    /// Place `sections` over seven 2 s photo slots: opening 1-2, drop 3-6
+    /// (1 s each), closing 7; every slot in Goa.
+    fn place_over(
+        sections: &[Planned],
+        check: impl FnMut(&[Slot], usize, Cutout<'_>) -> std::result::Result<(), Refusal>,
+    ) -> (Vec<EffectUse>, Vec<String>) {
+        let mut s = slots(&[2.0, 2.0, 1.0, 1.0, 1.0, 1.0, 2.0]);
+        let grid = beat_grid(0.5, 20.0);
+        let (placed, notes) = place_effects(
+            &mut s,
+            &[0, 0, 1, 1, 1, 1, 2],
+            sections,
+            &places(&[Some("Goa"); 7]),
+            reel::Fit::Auto,
+            None,
+            Some(&grid),
+            check,
+        );
+        // What add_effect checks accepts them, and no slot carries two.
+        let spans = reel::effect_spans(&s);
+        eidetic_render::effects::check(&placed, &spans).unwrap();
+        for i in 1..=s.len() {
+            let n = placed
+                .iter()
+                .filter(|u| (u.first..=u.last).contains(&i))
+                .count();
+            assert!(n <= 1, "slot {i} carries {n} effects");
+        }
+        (placed, notes)
+    }
+
+    fn kinds_at(placed: &[EffectUse]) -> Vec<(EffectKind, usize, usize)> {
+        placed
+            .iter()
+            .map(|u| (u.effect.kind(), u.first, u.last))
+            .collect()
+    }
+
+    #[test]
+    fn a_refused_text_falls_back_to_the_subject_pop() {
+        let mut checked = Vec::new();
+        let (placed, notes) = place_over(&text_then_pop(), |_, i, c| match c {
+            Cutout::Text(_) => {
+                checked.push(("text", i));
+                Err(Refusal::Shot("the band above the head is busy".into()))
+            }
+            Cutout::Pop => {
+                checked.push(("pop", i));
+                if i == 0 {
+                    Err(Refusal::Shot("no person at 0.00 s".into()))
+                } else {
+                    Ok(())
+                }
+            }
+        });
+        assert_eq!(checked, [("text", 0), ("text", 1), ("pop", 0), ("pop", 1)]);
+        assert_eq!(
+            kinds_at(&placed),
+            [
+                (EffectKind::SubjectPop, 2, 2),
+                (EffectKind::ShapeSplit, 3, 6),
+                (EffectKind::PunchIn, 7, 7)
+            ]
+        );
+        assert_eq!(
+            notes[0],
+            "opening: text-behind-subject not placed: slot 1 (Goa): the band above the head is \
+             busy; slot 2 (Goa): the band above the head is busy; subject-pop (blur) placed on \
+             slot 2"
+        );
+        assert_eq!(notes.len(), 3);
+    }
+
+    #[test]
+    fn a_placed_text_means_the_subject_pop_is_never_checked() {
+        let (placed, notes) = place_over(&text_then_pop(), |_, _, c| match c {
+            Cutout::Text(_) => Ok(()),
+            Cutout::Pop => panic!("the text placed, so the subject-pop is not tried"),
+        });
+        assert_eq!(placed[0].effect.kind(), EffectKind::TextBehindSubject);
+        assert_eq!(
+            notes[0],
+            "opening: text-behind-subject \"Goa\" placed on slot 1 (Goa)"
+        );
+    }
+
+    #[test]
+    fn when_every_alternative_fails_one_note_gives_each_ones_reasons() {
+        let sections = with_alternatives(json!([
+            {"use": "text-behind-subject", "text": "{place}"},
+            {"use": "subject-pop", "background": "blur"},
+            {"use": "subject-pop", "background": "dim"}
+        ]));
+        let (placed, notes) = place_over(&sections, |_, i, c| {
+            Err(Refusal::Shot(match c {
+                Cutout::Text(_) => format!("head too close in slot {}", i + 1),
+                Cutout::Pop => format!("the person fills slot {}", i + 1),
+            }))
+        });
+        assert!(placed.iter().all(|u| u.first > 2), "nothing in the opening");
+        assert_eq!(
+            notes[0],
+            "opening: text-behind-subject not placed: slot 1 (Goa): head too close in slot 1; \
+             slot 2 (Goa): head too close in slot 2; subject-pop (blur) not placed: slot 1: the \
+             person fills slot 1; slot 2: the person fills slot 2; subject-pop (dim) not placed: \
+             slot 1: the person fills slot 1; slot 2: the person fills slot 2"
+        );
+        assert_eq!(notes.len(), 3, "one note per section ask");
+    }
+
+    /// Alternatives of every phase, tried in the section's order: a punch-in
+    /// listed first places, so the split after it is not tried; a split
+    /// that fails falls back to a punch-in, and so does a subject-pop.
+    #[test]
+    fn alternatives_of_any_effect_are_tried_in_the_sections_order() {
+        let mut v = opening_effect(json!([{"use": "punch-in"}, {"use": "shape-split"}]));
+        // Five shapes need six slots; the drop has four.
+        let five = json!(["wedge", "iris", "wedge", "iris", "wedge"]);
+        v["sections"][1]["effect"] =
+            json!([{"use": "shape-split", "shapes": five}, {"use": "punch-in", "every": 1}]);
+        v["sections"][2]["effect"] = json!([{"use": "subject-pop"}, {"use": "punch-in"}]);
+        let r = parse(&serde_json::to_vec(&v).unwrap()).unwrap_or_else(|e| panic!("{e:?}"));
+        let sections = plan(&r, &BTreeMap::new()).unwrap();
+        let (placed, notes) = place_over(&sections, |_, _, _| {
+            Err(Refusal::Shot("no person at 0.00 s".into()))
+        });
+        assert_eq!(
+            kinds_at(&placed),
+            [
+                (EffectKind::PunchIn, 1, 2),
+                (EffectKind::PunchIn, 3, 6),
+                (EffectKind::PunchIn, 7, 7)
+            ]
+        );
+        assert!(
+            notes[0].starts_with("opening: punch-in placed on slots 1-2")
+                && !notes[0].contains(';'),
+            "{notes:?}"
+        );
+        assert!(
+            notes[1].starts_with("drop: shape-split not placed: ")
+                && notes[1].contains("; punch-in placed on slots 3-6"),
+            "{notes:?}"
+        );
+        assert!(
+            notes[2].starts_with("closing: subject-pop (blur) not placed: slot 7: no person")
+                && notes[2].contains("; punch-in placed on slots 7-7"),
+            "{notes:?}"
         );
     }
 
@@ -2567,7 +3434,61 @@ mod tests {
             );
         }
 
-        // With effects off, nothing is placed, and each ask says why.
+        // When no opening shot takes the text, the subject-pop does, checked
+        // on the final joints like the text.
+        let mut s = fresh.clone();
+        let mut checks = Vec::new();
+        let (placed, notes) = place_effects(
+            &mut s,
+            &section_of,
+            &sections,
+            &at,
+            reel::Fit::Auto,
+            None,
+            Some(&grid),
+            |slots, i, c| {
+                assert!(
+                    slots[4].transition_in == Transition::Cut,
+                    "the split is placed first"
+                );
+                match c {
+                    Cutout::Text(_) => {
+                        checks.push(("text", i));
+                        Err(Refusal::Shot("head too close to the top at 0.30 s".into()))
+                    }
+                    Cutout::Pop => {
+                        checks.push(("pop", i));
+                        Ok(())
+                    }
+                }
+            },
+        );
+        assert_eq!(checks, [("text", 0), ("pop", 0)]);
+        assert_eq!(
+            kinds_at(&placed),
+            [
+                (EffectKind::SubjectPop, 1, 1),
+                (EffectKind::PunchIn, 2, 3),
+                (EffectKind::ShapeSplit, 4, 7),
+                (EffectKind::PunchIn, 8, 9),
+                (EffectKind::PunchIn, 10, 11),
+            ]
+        );
+        assert_eq!(
+            notes,
+            [
+                "opening: text-behind-subject not placed: slot 1 (Goa): head too close to the \
+                 top at 0.30 s; subject-pop (blur) placed on slot 1",
+                "calm: punch-in placed on slots 2-3 (4.0 s, 2 hits) and 8-9 (4.0 s, 4 hits)",
+                "drop: shape-split placed on slots 4-7 (3.2 s); 3 joint(s) inside it became cuts",
+                "closing: punch-in placed on slots 10-11 (2.0 s, 4 hits)",
+            ]
+        );
+        let spans = reel::effect_spans(&s);
+        eidetic_render::effects::check(&placed, &spans).unwrap();
+        eidetic_render::effects::check_beats(&placed, Some(&grid), &spans).unwrap();
+
+        // With effects off, nothing is placed, and each ask says why once.
         let mut s = fresh.clone();
         let (placed, notes) = place_effects(
             &mut s,
@@ -2583,7 +3504,7 @@ mod tests {
         assert_eq!(
             notes,
             [
-                "opening: text-behind-subject not placed: no engine",
+                "opening: text-behind-subject or subject-pop (blur) not placed: no engine",
                 "calm: punch-in not placed: no engine",
                 "drop: shape-split not placed: no engine",
                 "closing: punch-in not placed: no engine",
