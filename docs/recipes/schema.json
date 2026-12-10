@@ -107,7 +107,7 @@
               "type": "null"
             }
           ],
-          "description": "An effect to place in this section where its footage fits it\n(format 2): shape-split or text-behind-subject, with that effect's\nparams beside `use`."
+          "description": "An effect to place in this section where its footage fits it\n(format 2): shape-split, text-behind-subject or punch-in, with that\neffect's params beside `use`."
         },
         "faces": {
           "$ref": "#/$defs/Lean",
@@ -226,6 +226,45 @@
             "text"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "punch-in: The footage of a run of slots zooms in on the music's beats between the cuts: a quick pulse in and back out on each hit, or a punch that snaps in and holds, then snaps back out. Hits land on every Nth beat after each slot's cut, never on the cut itself or in a slot's last 0.15 s, about the slot's face where it has face data, else the frame's centre. Needs the reel's beat grid (a reel planned with music); a range with no hit at all is refused with the reason. Retimes, swaps and reorders move the hits on the next render.",
+          "properties": {
+            "every": {
+              "default": 2,
+              "description": "A hit on every Nth beat after each slot's cut: 1, 2 or 4 (default 2).\n1 hits every beat (busy), 2 every other beat, 4 once a bar on 4/4\nmusic. Counted from the cut, which is already the slot's accent, and\nnever within 0.15 s of the slot's end: a slot of four beats gets 3, 1\nand 0 hits with 1, 2 and 4, so 4 needs slots longer than a bar.",
+              "enum": [
+                1,
+                2,
+                4
+              ],
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "scale": {
+              "default": 1.12,
+              "description": "How far a hit zooms in, 1.04 to 1.30 (default 1.12). 1.04 is a nudge\nyou feel more than see, 1.12 a clear punch, 1.30 a hard one that\ncrops the frame's edges noticeably.",
+              "format": "double",
+              "maximum": 1.3,
+              "minimum": 1.04,
+              "type": "number"
+            },
+            "style": {
+              "$ref": "#/$defs/Style",
+              "default": "pulse",
+              "description": "pulse or punch (default pulse). pulse: each hit zooms in fast and\neases back out before the next one. punch: hits alternate, snapping in\nand holding, then snapping back out and holding."
+            },
+            "use": {
+              "const": "punch-in",
+              "description": "The effect."
+            }
+          },
+          "required": [
+            "use"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -250,6 +289,21 @@
         {
           "const": "iris",
           "description": "One slot: a circle opening from its centre to past the frame's\ncorners, with a ring.",
+          "type": "string"
+        }
+      ]
+    },
+    "Style": {
+      "description": "How a hit moves the footage.",
+      "oneOf": [
+        {
+          "const": "pulse",
+          "description": "On each hit the footage zooms in fast (0.06 s) and eases back out to\nits size before the next hit: a beat you can see.",
+          "type": "string"
+        },
+        {
+          "const": "punch",
+          "description": "Hits alternate: the first snaps in (0.08 s) and holds, the next snaps\nback out and holds, and so on: a cut-like jump between two framings.",
           "type": "string"
         }
       ]

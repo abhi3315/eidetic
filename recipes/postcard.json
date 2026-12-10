@@ -1,7 +1,7 @@
 {
   "recipe": 2,
   "name": "Postcard",
-  "description": "A travel postcard with effects: the place's name set behind a person against open sky in the opening, the drop's fast cuts opening as shapes, the calm parts wandering, the people at the end. Plans in portrait unless a size is given; best with music that has a drop, and with the effects engine installed (eidetic engine install); without it the same reel is cut with no effects, and the notes say why.",
+  "description": "A travel postcard with effects: the place's name set behind a person against open sky in the opening, the calm parts wandering and the people at the end, both zooming in on the music's beats, and the drop's fast cuts opening as shapes. Plans in portrait unless a size is given; best with music that has a drop (without music nothing zooms), and with the effects engine installed (eidetic engine install); without it the same reel is cut with no effects, and the notes say why.",
   "transition": "cut",
   "look": "vivid",
   "orientation": "portrait",
@@ -27,7 +27,10 @@
         "an old town street",
         "a river flowing through a valley"
       ],
-      "transition": "crossfade:0.3"
+      "transition": "crossfade:0.3",
+      "effect": {
+        "use": "punch-in"
+      }
     },
     {
       "role": "drop",
@@ -50,7 +53,11 @@
         "a sunset over the hills",
         "a happy selfie"
       ],
-      "faces": "prefer"
+      "faces": "prefer",
+      "effect": {
+        "use": "punch-in",
+        "every": 1
+      }
     }
   ]
 }

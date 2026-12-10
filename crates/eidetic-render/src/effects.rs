@@ -637,18 +637,10 @@ pub fn check(effects: &[EffectUse], slots: &[SlotSpan]) -> Result<()> {
 /// Check the effects that follow the music against its `beats` (reel
 /// seconds, ascending; None when the reel has no beat grid) and a cut list
 /// of `slots`: a punch-in needs a grid, and at least one hit somewhere in
-/// its range ([`punch_in::hits`]); a slot of it without one is fine.
+/// its range ([`punch_in::range_hits`]); a slot of it without one is fine.
 /// Messages name the effect by its 1-based place. `effects` must have
 /// passed [`check`] against `slots`.
 pub fn check_beats(effects: &[EffectUse], beats: Option<&[f64]>, slots: &[SlotSpan]) -> Result<()> {
-    let starts: Vec<f64> = slots
-        .iter()
-        .scan(0.0, |at, s| {
-            let start = *at;
-            *at += s.secs;
-            Some(start)
-        })
-        .collect();
     for (k, u) in effects.iter().enumerate() {
         let Effect::PunchIn(p) = &u.effect else {
             continue;
@@ -657,14 +649,7 @@ pub fn check_beats(effects: &[EffectUse], beats: Option<&[f64]>, slots: &[SlotSp
             reason: format!("{}: {why}", u.name(k + 1)),
         };
         let beats = beats.ok_or_else(|| invalid(punch_in::NO_GRID.into()))?;
-        let range = u.first - 1..u.last;
-        let hit = |i: usize, every| punch_in::hits(beats, starts[i], slots[i].secs, every).len();
-        if range.clone().all(|i| hit(i, p.every) == 0) {
-            let beats_in: Vec<usize> = range.map(|i| hit(i, 1)).collect();
-            return Err(invalid(punch_in::no_hits(
-                u.first, u.last, p.every, &beats_in,
-            )));
-        }
+        punch_in::range_hits(beats, slots, u.first, u.last, p.every).map_err(invalid)?;
     }
     Ok(())
 }

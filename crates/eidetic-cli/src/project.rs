@@ -1341,9 +1341,9 @@ type Matte = Option<std::result::Result<eidetic_ml::matte::PersonMatte, String>>
 /// [`crate::recipe::check_candidate`] at the project's size and look; the
 /// matte model is loaded (fetched, pinned and digest-checked, if missing)
 /// only for the first such check, and a failure to load it skips the use
-/// rather than the reel. The placed
-/// uses then pass the checks add_effect's would, so a planned project is
-/// one an edit could have made.
+/// rather than the reel. Punch-ins take their hits from the project's
+/// stored grid. The placed uses then pass the checks add_effect's would
+/// (beats included), so a planned project is one an edit could have made.
 fn place_recipe_effects(
     project: &mut ReelProject,
     section_of: &[usize],
@@ -1356,6 +1356,7 @@ fn place_recipe_effects(
     use crate::recipe::Refusal;
     let fit = reel::Fit::parse(&project.frame, project.height > project.width)?;
     let (size, look) = ((project.width, project.height), project.look);
+    let beats = project.grid.as_ref().map(|g| g.beats.as_slice());
     let (placed, notes) = crate::recipe::place_effects(
         &mut project.slots,
         section_of,
@@ -1363,6 +1364,7 @@ fn place_recipe_effects(
         places,
         fit,
         off,
+        beats,
         |slots, i, p| {
             let ffmpeg = eidetic_ingest::video::ffmpeg().ok_or_else(|| {
                 Refusal::Unavailable(
@@ -1398,9 +1400,17 @@ fn place_recipe_effects(
         return Ok(notes);
     }
     project.effects = placed;
+    let beats = project.grid.as_ref().map(|g| g.beats.as_slice());
     project
         .validate()
         .and_then(|()| reel::require_cover(&project.slots, &project.effects, fit))
+        .and_then(|()| {
+            Ok(effects::check_beats(
+                &project.effects,
+                beats,
+                &reel::effect_spans(&project.slots),
+            )?)
+        })
         .context("the planner placed an effect add_effect would refuse")?;
     Ok(notes)
 }
@@ -5294,7 +5304,9 @@ mod tests {
                 notes,
                 [
                     format!("opening: text-behind-subject not placed: {off}"),
+                    format!("calm: punch-in not placed: {off}"),
                     format!("drop: shape-split not placed: {off}"),
+                    format!("closing: punch-in not placed: {off}"),
                 ]
             );
             assert!(p.effects.is_empty());
@@ -5308,7 +5320,9 @@ mod tests {
         }
 
         // With effects on, the same plan places the split; the text needs
-        // the frame check, and a missing model (or ffmpeg) only skips it.
+        // the frame check, and a missing model (or ffmpeg) only skips it;
+        // without music the punch-ins have no beats to zoom on.
+        assert!(p.grid.is_none());
         let notes = place_recipe_effects(
             &mut p,
             &section_of,
@@ -5325,12 +5339,84 @@ mod tests {
                 || skipped.contains("ffmpeg was not found"),
             "{skipped}"
         );
+        let no_music = |role: &str| {
+            format!(
+                "{role}: punch-in not placed: {}",
+                effects::punch_in::NO_GRID
+            )
+        };
+        assert_eq!(notes[1], no_music("calm"));
         assert_eq!(
-            notes[1],
+            notes[2],
             "drop: shape-split placed on slots 4-7 (3.2 s); 3 joint(s) inside it became cuts"
         );
+        assert_eq!(notes[3], no_music("closing"));
         assert_eq!(effect_ranges(&p), [(4, 7)]);
         p.validate().unwrap();
+    }
+
+    /// With music, the postcard's calm and closing get punch-ins on the
+    /// stored grid, and the saved project is one later edits accept.
+    #[tokio::test]
+    async fn a_recipe_places_punch_ins_the_edit_checks_accept() {
+        let cache = tempfile::tempdir().unwrap();
+        let models = cache.path().join("models");
+        let sections = postcard();
+        let mut p = photos(9);
+        for (i, s) in p.slots.iter_mut().enumerate() {
+            s.duration = if (3..7).contains(&i) { 0.8 } else { 2.0 };
+            s.transition_in = Transition::Crossfade { secs: 0.3 };
+        }
+        p.width = 1080;
+        p.height = 1920;
+        p.grid = Some(beat_grid((0..=40).map(|i| f64::from(i) * 0.5).collect()));
+        let section_of = [0, 0, 1, 2, 2, 2, 2, 1, 3];
+        let places = vec![Some("Rishikesh".to_string()); 9];
+        let notes = place_recipe_effects(
+            &mut p,
+            &section_of,
+            &sections,
+            &places,
+            None,
+            &mut Some(Err("offline".into())),
+            &models,
+        )
+        .unwrap();
+        assert_eq!(effect_ranges(&p), [(3, 3), (4, 7), (8, 8), (9, 9)]);
+        assert_eq!(
+            notes[1],
+            "calm: punch-in placed on slots 3-3 (2.0 s, 1 hit) and 8-8 (2.0 s, 2 hits)"
+        );
+        // Every beat: a closing slot of four beats gets four hits.
+        assert_eq!(
+            notes[3],
+            "closing: punch-in placed on slots 9-9 (2.0 s, 4 hits)"
+        );
+        let kinds: Vec<EffectKind> = p.effects.iter().map(|u| u.effect.kind()).collect();
+        assert_eq!(
+            kinds,
+            [
+                EffectKind::PunchIn,
+                EffectKind::ShapeSplit,
+                EffectKind::PunchIn,
+                EffectKind::PunchIn
+            ]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.json");
+        p.save(&path).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(v["version"], 7);
+        assert_eq!(v["effects"][3]["params"]["every"], 1);
+        let mut back = ReelProject::load(&path).unwrap();
+        assert_eq!(back.effects, p.effects);
+        back.validate().unwrap();
+        // An edit rechecks every effect, beats included, on the final cut.
+        apply(&mut back, serde_json::json!([{"op": "pin", "slot": 1}]))
+            .await
+            .unwrap();
+        assert_eq!(back.effects, p.effects);
     }
 
     #[tokio::test]
