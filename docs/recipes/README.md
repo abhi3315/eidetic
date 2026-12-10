@@ -156,14 +156,13 @@ renders:
   2 s shot is about 20 s, a 6 s shot about a minute, so one text can add up
   to 3 minutes per variation (much less on CUDA).
 - **subject-pop**: the section's slots in order. A slot that runs outside
-  1-8 s, that is not cover-framed, or that another effect already covers is
-  skipped without a check. The others are checked as the render checks them:
-  every visible frame must hold a person covering 2% to 85% of it. The first
-  that passes gets the effect. At most 3 shots are checked per alternative; an
-  8 s shot is 240 frames, about 80 s on a CPU. A shot a text-behind-subject
-  alternative already checked is not matted again where its frames decide
-  (a frame with no person, or every frame matted); otherwise only the frames
-  that check did not reach are matted.
+  1-8 s or that is not cover-framed is skipped without a check. The others
+  are checked as the render checks them: every visible frame must hold a
+  person covering 2% to 85% of it. The first that passes gets the effect. At
+  most 3 shots are checked per alternative; an 8 s shot is 240 frames, about
+  80 s on a CPU. A shot a text-behind-subject alternative already checked is
+  not matted again where those frames suffice; otherwise only the frames that
+  check did not reach are matted.
 
 A section places at most one of its alternatives, and only on its own slots,
 so two effects never meet on a slot. Effects are placed in three passes:

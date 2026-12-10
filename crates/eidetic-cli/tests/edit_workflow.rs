@@ -3320,6 +3320,10 @@ fn check_recipe_cli_validates_without_a_model_or_library() {
         // Only the postcard says its orientation, and the line shows it.
         if path.file_name().is_some_and(|f| f == "postcard.json") {
             assert!(stdout.contains("(format 2, portrait)"), "{stdout}");
+            assert!(
+                stdout.contains("[effect text-behind-subject, else subject-pop (blur)]"),
+                "{stdout}"
+            );
         } else {
             for o in [", portrait)", ", landscape)"] {
                 assert!(!stdout.contains(o), "{}: {stdout}", path.display());

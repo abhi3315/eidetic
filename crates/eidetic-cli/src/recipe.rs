@@ -980,7 +980,8 @@ pub fn assign(sections: &[Planned], starts: &[f64], hot: &[bool], total: f64) ->
 //
 // Pure rules over a planned cut list: `section_of[i]` is slot i's section
 // (it may run past the slots when the library had fewer shots than spans).
-// Each rule returns the use it placed, if any, and its one note.
+// Each rule returns the use it placed, if any, and its one note, which
+// `place_effects` puts after the section's label.
 // ---------------------------------------------------------------------------
 
 /// The most shots one text-behind-subject or one subject-pop alternative
@@ -1081,7 +1082,7 @@ pub fn place_shape_split(
     p: &ShapeSplitParams,
 ) -> (Option<EffectUse>, String) {
     let kind = EffectKind::ShapeSplit;
-    let not = |why: String| (None, format!("{label}: {kind} not placed: {why}"));
+    let not = |why: String| (None, format!("{kind} not placed: {why}"));
     let n = slots.len().min(section_of.len());
     let Some(start) = slots_of(section_of, n, k).next() else {
         return not("no slot of the reel is in this section".into());
@@ -1114,7 +1115,7 @@ pub fn place_shape_split(
             seed: 0,
         }),
         format!(
-            "{label}: {kind} placed on slots {} ({total:.1} s){joints}",
+            "{kind} placed on slots {} ({total:.1} s){joints}",
             slot_range(first, last)
         ),
     )
@@ -1231,12 +1232,11 @@ pub fn place_punch_in(
     section_of: &[usize],
     beats: Option<&[f64]>,
     k: usize,
-    label: &str,
     p: &PunchInParams,
 ) -> (Vec<EffectUse>, String) {
     let kind = EffectKind::PunchIn;
     let lim = kind.limits();
-    let not = |why: String| (Vec::new(), format!("{label}: {kind} not placed: {why}"));
+    let not = |why: String| (Vec::new(), format!("{kind} not placed: {why}"));
     let Some(beats) = beats else {
         return not(punch_in::NO_GRID.into());
     };
@@ -1300,7 +1300,7 @@ pub fn place_punch_in(
     if uses.is_empty() {
         return not(reasons.join("; "));
     }
-    let mut note = format!("{label}: {kind} placed on slots {}", list(&parts, "and"));
+    let mut note = format!("{kind} placed on slots {}", list(&parts, "and"));
     if !reasons.is_empty() {
         note = format!("{note}; {}", reasons.join("; "));
     }
@@ -1315,19 +1315,17 @@ pub fn place_punch_in(
 /// out of the effect's limits or that are not cover-framed under `fit` are
 /// skipped without a check. At most [`MAX_CUTOUT_TRIES`] slots are checked,
 /// and a [`Refusal::Unavailable`] stops at once.
-#[allow(clippy::too_many_arguments)]
 pub fn place_text_behind(
     slots: &[Slot],
     section_of: &[usize],
     k: usize,
-    label: &str,
     fit: reel::Fit,
     places: &[Option<String>],
     ask: &TextAsk,
     mut check: impl FnMut(usize, &TextBehindParams) -> std::result::Result<(), Refusal>,
 ) -> (Option<EffectUse>, String) {
     let kind = EffectKind::TextBehindSubject;
-    let not = |why: String| (None, format!("{label}: {kind} not placed: {why}"));
+    let not = |why: String| (None, format!("{kind} not placed: {why}"));
     let mut any = false;
     let mut placeless = 0;
     let mut reasons: Vec<String> = Vec::new();
@@ -1375,7 +1373,7 @@ pub fn place_text_behind(
                         last: n,
                         seed: 0,
                     }),
-                    format!("{label}: {kind} {text} placed on {shot}"),
+                    format!("{kind} {text} placed on {shot}"),
                 );
             }
             Err(Refusal::Shot(why)) => reasons.push(format!("{shot}: {why}")),
@@ -1406,36 +1404,26 @@ fn capped_note() -> String {
 /// Put section `k`'s subject-pop `p` on the first of its slots, in order,
 /// that passes `check` (every visible frame, as the render checks; see
 /// [`check_pop_candidate`]). Slots whose length is out of the effect's
-/// limits, that are not cover-framed under `fit` or that an effect in
-/// `placed` already covers are skipped without a check. At most
-/// [`MAX_CUTOUT_TRIES`] slots are checked, and a [`Refusal::Unavailable`]
-/// stops at once.
-#[allow(clippy::too_many_arguments)]
+/// limits or that are not cover-framed under `fit` are skipped without a
+/// check. At most [`MAX_CUTOUT_TRIES`] slots are checked, and a
+/// [`Refusal::Unavailable`] stops at once.
 pub fn place_subject_pop(
     slots: &[Slot],
     section_of: &[usize],
     k: usize,
-    label: &str,
     fit: reel::Fit,
-    placed: &[EffectUse],
     p: &SubjectPopParams,
     mut check: impl FnMut(usize) -> std::result::Result<(), Refusal>,
 ) -> (Option<EffectUse>, String) {
     let name = pop_name(p);
-    let not = |why: String| (None, format!("{label}: {name} not placed: {why}"));
+    let not = |why: String| (None, format!("{name} not placed: {why}"));
     let mut any = false;
     let mut reasons: Vec<String> = Vec::new();
     let mut tries = 0;
     for i in slots_of(section_of, slots.len(), k) {
         any = true;
         let n = i + 1;
-        let why = unfit(EffectKind::SubjectPop, slots, i, fit).or_else(|| {
-            placed
-                .iter()
-                .any(|u| (u.first..=u.last).contains(&n))
-                .then(|| "it already carries an effect".to_string())
-        });
-        if let Some(why) = why {
+        if let Some(why) = unfit(EffectKind::SubjectPop, slots, i, fit) {
             reasons.push(format!("slot {n} not tried: {why}"));
             continue;
         }
@@ -1453,7 +1441,7 @@ pub fn place_subject_pop(
                         last: n,
                         seed: 0,
                     }),
-                    format!("{label}: {name} placed on slot {n}"),
+                    format!("{name} placed on slot {n}"),
                 );
             }
             Err(Refusal::Shot(why)) => reasons.push(format!("slot {n}: {why}")),
@@ -1535,7 +1523,7 @@ pub fn place_effects(
     }
     let mut placed: Vec<EffectUse> = Vec::new();
     // Per ask, in section order: the next alternative to try, whether one
-    // placed, and each tried one's note without its label.
+    // placed, and each tried one's note.
     let mut next = vec![0; asks.len()];
     let mut done = vec![false; asks.len()];
     let mut parts: Vec<Vec<String>> = vec![Vec::new(); asks.len()];
@@ -1547,46 +1535,27 @@ pub fn place_effects(
                         let (u, note) = place_shape_split(slots, section_of, k, label(k), p);
                         (u.into_iter().collect(), note)
                     }
-                    EffectAsk::PunchIn(p) => {
-                        place_punch_in(slots, section_of, beats, k, label(k), p)
-                    }
+                    EffectAsk::PunchIn(p) => place_punch_in(slots, section_of, beats, k, p),
                     EffectAsk::TextBehind(t) => {
                         let slots = &*slots;
-                        let (u, note) = place_text_behind(
-                            slots,
-                            section_of,
-                            k,
-                            label(k),
-                            fit,
-                            places,
-                            t,
-                            |i, p| check(slots, i, Cutout::Text(p)),
-                        );
+                        let (u, note) =
+                            place_text_behind(slots, section_of, k, fit, places, t, |i, p| {
+                                check(slots, i, Cutout::Text(p))
+                            });
                         (u.into_iter().collect(), note)
                     }
                     EffectAsk::SubjectPop(p) => {
                         let slots = &*slots;
-                        let (u, note) = place_subject_pop(
-                            slots,
-                            section_of,
-                            k,
-                            label(k),
-                            fit,
-                            &placed,
-                            p,
-                            |i| check(slots, i, Cutout::Pop),
-                        );
+                        let (u, note) = place_subject_pop(slots, section_of, k, fit, p, |i| {
+                            check(slots, i, Cutout::Pop)
+                        });
                         (u.into_iter().collect::<Vec<_>>(), note)
                     }
                 };
                 next[m] += 1;
                 done[m] = !uses.is_empty();
                 placed.extend(uses);
-                let note = note
-                    .strip_prefix(label(k))
-                    .and_then(|n| n.strip_prefix(": "))
-                    .expect("every placement note starts with its section's label");
-                parts[m].push(note.to_string());
+                parts[m].push(note);
             }
         }
     }
@@ -2417,7 +2386,7 @@ mod tests {
         assert_eq!((u.first, u.last), (4, 7), "never into the next section");
         assert_eq!(
             note,
-            "drop: shape-split placed on slots 4-7 (4.0 s); 3 joint(s) inside it became cuts"
+            "shape-split placed on slots 4-7 (4.0 s); 3 joint(s) inside it became cuts"
         );
         // The joint into the run is left as planned; those inside are cuts.
         assert_eq!(
@@ -2440,7 +2409,7 @@ mod tests {
         assert!(u.is_none());
         assert_eq!(
             note,
-            "drop: shape-split not placed: the drop's first stretch (slots 1-2) has only 2 \
+            "shape-split not placed: the drop's first stretch (slots 1-2) has only 2 \
              slot(s); it needs 3 slots in a row"
         );
         assert_eq!(joints(&s), before, "nothing changes when nothing is placed");
@@ -2466,7 +2435,7 @@ mod tests {
         assert!(u.is_none());
         assert_eq!(
             note,
-            "drop: shape-split not placed: every run of 3 slots in a row in the drop's first \
+            "shape-split not placed: every run of 3 slots in a row in the drop's first \
              stretch (slots 1-4) repeats a shot (slot 2 repeats slot 1)"
         );
     }
@@ -2478,7 +2447,7 @@ mod tests {
         assert!(u.is_none());
         assert_eq!(
             note,
-            "drop: shape-split not placed: the drop's first stretch (slots 1-4) has no 3 slots \
+            "shape-split not placed: the drop's first stretch (slots 1-4) has no 3 slots \
              in a row of 0.25-3 s each within 10 s in all (its slots run 4.0-4.1 s)"
         );
         // section_of covers every span, the slots only the filled ones.
@@ -2487,7 +2456,7 @@ mod tests {
         assert!(u.is_none());
         assert_eq!(
             note,
-            "drop: shape-split not placed: no slot of the reel is in this section"
+            "shape-split not placed: no slot of the reel is in this section"
         );
     }
 
@@ -2538,7 +2507,6 @@ mod tests {
             &s,
             &[0; 5],
             0,
-            "opening",
             reel::Fit::Auto,
             &at,
             &place_ask(),
@@ -2565,10 +2533,7 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        assert_eq!(
-            note,
-            "opening: text-behind-subject \"Goa\" placed on slot 3 (Goa)"
-        );
+        assert_eq!(note, "text-behind-subject \"Goa\" placed on slot 3 (Goa)");
     }
 
     /// A band on the 540x960 grid of a 1080x1920 frame (2 px a row): the
@@ -2598,7 +2563,6 @@ mod tests {
             &s,
             &[0],
             0,
-            "opening",
             reel::Fit::Cover,
             &places(&[None]),
             &ask,
@@ -2626,7 +2590,6 @@ mod tests {
             &s,
             &[0],
             0,
-            "opening",
             reel::Fit::Cover,
             &places(&[None]),
             &ask,
@@ -2650,7 +2613,6 @@ mod tests {
             &s,
             &[0; 6],
             0,
-            "opening",
             reel::Fit::Auto,
             &at,
             &place_ask(),
@@ -2663,7 +2625,7 @@ mod tests {
         assert_eq!(calls, MAX_CUTOUT_TRIES);
         assert_eq!(
             note,
-            "opening: text-behind-subject not placed: slot 1 (A): no person in slot 1; slot 2 \
+            "text-behind-subject not placed: slot 1 (A): no person in slot 1; slot 2 \
              (B): no person in slot 2; slot 4 (C): no person in slot 4; 1 slot(s) without a \
              place name (assets.place) skipped; stopped after 3 checked shots, the most a plan \
              checks"
@@ -2686,7 +2648,6 @@ mod tests {
             &s,
             &[0; 5],
             0,
-            "opening",
             reel::Fit::Auto,
             &at,
             &place_ask(),
@@ -2711,7 +2672,6 @@ mod tests {
             &s,
             &[0; 5],
             0,
-            "opening",
             reel::Fit::Auto,
             &at,
             &place_ask(),
@@ -2735,7 +2695,6 @@ mod tests {
             &s,
             &[0; 3],
             0,
-            "opening",
             reel::Fit::Auto,
             &[],
             &place_ask(),
@@ -2744,7 +2703,7 @@ mod tests {
         assert!(u.is_none());
         assert_eq!(
             note,
-            "opening: text-behind-subject not placed: no shot in this section has a place name \
+            "text-behind-subject not placed: no shot in this section has a place name \
              (assets.place)"
         );
 
@@ -2754,7 +2713,6 @@ mod tests {
             &s,
             &[0; 3],
             0,
-            "opening",
             reel::Fit::Auto,
             &at,
             &place_ask(),
@@ -2769,28 +2727,17 @@ mod tests {
         assert_eq!(calls, 1, "a missing model stops at once");
         assert_eq!(
             note,
-            "opening: text-behind-subject not placed: the person-matte model could not be \
+            "text-behind-subject not placed: the person-matte model could not be \
              loaded: offline"
         );
 
         // A text that shows no place name takes shots without one.
         let fixed =
             text_ask(json!({"use": "text-behind-subject", "text": "Summer", "kicker": "{region}"}));
-        let (u, note) = place_text_behind(
-            &s,
-            &[0; 3],
-            0,
-            "opening",
-            reel::Fit::Auto,
-            &[],
-            &fixed,
-            |_, _| Ok(()),
-        );
+        let (u, note) =
+            place_text_behind(&s, &[0; 3], 0, reel::Fit::Auto, &[], &fixed, |_, _| Ok(()));
         assert_eq!(u.map(|u| u.first), Some(1));
-        assert_eq!(
-            note,
-            "opening: text-behind-subject \"Summer\" placed on slot 1"
-        );
+        assert_eq!(note, "text-behind-subject \"Summer\" placed on slot 1");
     }
 
     // ---- Subject-pop placement ----
@@ -2799,31 +2746,20 @@ mod tests {
         pop_params(json!({"background": "blur"}))
     }
 
-    /// Place section 0's blur subject-pop over `s` under `fit`, with
-    /// `placed` already on the reel.
+    /// Place section 0's blur subject-pop over `s` under `fit`.
     fn pop_on(
         s: &[Slot],
         fit: reel::Fit,
-        placed: &[EffectUse],
         check: impl FnMut(usize) -> std::result::Result<(), Refusal>,
     ) -> (Option<EffectUse>, String) {
-        place_subject_pop(
-            s,
-            &vec![0; s.len()],
-            0,
-            "opening",
-            fit,
-            placed,
-            &blur(),
-            check,
-        )
+        place_subject_pop(s, &vec![0; s.len()], 0, fit, &blur(), check)
     }
 
     #[test]
     fn a_subject_pop_lands_on_the_first_slot_that_passes() {
         let s = slots(&[2.0; 4]);
         let mut tried = Vec::new();
-        let (u, note) = pop_on(&s, reel::Fit::Auto, &[], |i| {
+        let (u, note) = pop_on(&s, reel::Fit::Auto, |i| {
             tried.push(i);
             if i == 0 {
                 Err(Refusal::Shot("no person at 0.00 s".into()))
@@ -2835,67 +2771,47 @@ mod tests {
         let u = u.unwrap();
         assert_eq!((u.first, u.last, u.seed), (2, 2, 0));
         assert_eq!(u.effect, Effect::SubjectPop(blur()));
-        assert_eq!(note, "opening: subject-pop (blur) placed on slot 2");
+        assert_eq!(note, "subject-pop (blur) placed on slot 2");
         // Only the section's own slots are candidates.
-        let (u, _) = place_subject_pop(
-            &s,
-            &[1, 0, 0, 1],
-            0,
-            "opening",
-            reel::Fit::Auto,
-            &[],
-            &blur(),
-            |i| {
-                assert!((1..3).contains(&i), "slot {} is not in the section", i + 1);
-                Ok(())
-            },
-        );
+        let (u, _) = place_subject_pop(&s, &[1, 0, 0, 1], 0, reel::Fit::Auto, &blur(), |i| {
+            assert!((1..3).contains(&i), "slot {} is not in the section", i + 1);
+            Ok(())
+        });
         assert_eq!(u.map(|u| u.first), Some(2));
     }
 
     #[test]
-    fn a_subject_pop_skips_unfit_or_covered_slots_without_a_check() {
+    fn a_subject_pop_skips_unfit_slots_without_a_check() {
         // 0.5 s and 9 s are out of 1-8 s; slot 3 is a scenic photo; slot 4
-        // a video without face data, blur-framed under auto; slot 5 is
-        // covered by a title.
-        let mut s = slots(&[0.5, 9.0, 2.0, 2.0, 2.0, 2.0]);
+        // a video without face data, blur-framed under auto.
+        let mut s = slots(&[0.5, 9.0, 2.0, 2.0, 2.0]);
         s[2].kind = SlotKind::PhotoScenic;
         s[3].kind = SlotKind::Video;
-        let title = EffectUse {
-            effect: Effect::new(EffectKind::Title, json!({"text": "x"})).unwrap(),
-            first: 5,
-            last: 5,
-            seed: 0,
-        };
         let mut tried = Vec::new();
-        let (u, note) = pop_on(&s, reel::Fit::Auto, std::slice::from_ref(&title), |i| {
+        let (u, note) = pop_on(&s, reel::Fit::Auto, |i| {
             tried.push(i);
             Ok(())
         });
-        assert_eq!(tried, [5], "only the slot that fits is checked");
-        assert_eq!(u.map(|u| u.first), Some(6));
-        assert_eq!(note, "opening: subject-pop (blur) placed on slot 6");
+        assert_eq!(tried, [4], "only the slot that fits is checked");
+        assert_eq!(u.map(|u| u.first), Some(5));
+        assert_eq!(note, "subject-pop (blur) placed on slot 5");
 
-        let (u, note) = pop_on(
-            &s[..5],
-            reel::Fit::Auto,
-            std::slice::from_ref(&title),
-            |_| panic!("no slot fits, so none is checked"),
-        );
+        let (u, note) = pop_on(&s[..4], reel::Fit::Auto, |_| {
+            panic!("no slot fits, so none is checked")
+        });
         assert!(u.is_none());
         let want = [
-            "opening: subject-pop (blur) not placed: slot 1 not tried: it runs 0.50 s; a \
+            "subject-pop (blur) not placed: slot 1 not tried: it runs 0.50 s; a \
              subject-pop's slot runs 1 to 8 s",
             "slot 2 not tried: it runs 9.00 s; a subject-pop's slot runs 1 to 8 s",
             "slot 3 not tried: slot 3 is a scenic photo",
             "slot 4 not tried: slot 4 is framed blur (frame auto and the clip has no face data)",
-            "slot 5 not tried: it already carries an effect",
         ];
         for w in want {
             assert!(note.contains(w), "missing {w:?} in {note}");
         }
         // Under cover the video is a candidate.
-        let (u, _) = pop_on(&s[..5], reel::Fit::Cover, &[], |i| {
+        let (u, _) = pop_on(&s[..4], reel::Fit::Cover, |i| {
             assert_eq!(i, 3);
             Ok(())
         });
@@ -2913,18 +2829,18 @@ mod tests {
         };
         let s = slots(&[2.0; 5]);
         let mut calls = 0;
-        let (u, note) = pop_on(&s, reel::Fit::Auto, &[], |i| refuse(&mut calls, i));
+        let (u, note) = pop_on(&s, reel::Fit::Auto, |i| refuse(&mut calls, i));
         assert!(u.is_none());
         assert_eq!(calls, MAX_CUTOUT_TRIES);
         assert_eq!(
             note,
-            "opening: subject-pop (blur) not placed: slot 1: the person fills the frame in slot \
+            "subject-pop (blur) not placed: slot 1: the person fills the frame in slot \
              1; slot 2: the person fills the frame in slot 2; slot 3: the person fills the frame \
              in slot 3; stopped after 3 checked shots, the most a plan checks"
         );
         // Three refused with none left unchecked: no cap to report.
         let mut calls = 0;
-        let (_, note) = pop_on(&s[..3], reel::Fit::Auto, &[], |i| refuse(&mut calls, i));
+        let (_, note) = pop_on(&s[..3], reel::Fit::Auto, |i| refuse(&mut calls, i));
         assert_eq!(calls, 3);
         assert!(!note.contains("stopped after"), "{note}");
     }
@@ -2933,7 +2849,7 @@ mod tests {
     fn a_subject_pop_stops_at_once_when_no_shot_can_be_checked() {
         let s = slots(&[2.0; 3]);
         let mut calls = 0;
-        let (u, note) = pop_on(&s, reel::Fit::Auto, &[], |_| {
+        let (u, note) = pop_on(&s, reel::Fit::Auto, |_| {
             calls += 1;
             Err(Refusal::Unavailable(
                 "the person-matte model could not be loaded: offline".into(),
@@ -2943,23 +2859,16 @@ mod tests {
         assert_eq!(calls, 1);
         assert_eq!(
             note,
-            "opening: subject-pop (blur) not placed: the person-matte model could not be \
+            "subject-pop (blur) not placed: the person-matte model could not be \
              loaded: offline"
         );
-        let (u, note) = place_subject_pop(
-            &s,
-            &[1; 3],
-            0,
-            "opening",
-            reel::Fit::Auto,
-            &[],
-            &blur(),
-            |_| panic!("no candidate"),
-        );
+        let (u, note) = place_subject_pop(&s, &[1; 3], 0, reel::Fit::Auto, &blur(), |_| {
+            panic!("no candidate")
+        });
         assert!(u.is_none());
         assert_eq!(
             note,
-            "opening: subject-pop (blur) not placed: no slot of the reel is in this section"
+            "subject-pop (blur) not placed: no slot of the reel is in this section"
         );
     }
 
@@ -2971,7 +2880,7 @@ mod tests {
         let share = |n: usize| if n == 9 { 0.001 } else { 0.3 };
         let s = slots(&[1.86]);
         let mut seen = Vec::new();
-        let (u, note) = pop_on(&s, reel::Fit::Cover, &[], |i| {
+        let (u, note) = pop_on(&s, reel::Fit::Cover, |i| {
             check_pop_candidate(&s, i, |picks| {
                 seen = picks.to_vec();
                 Ok(picks.iter().map(|&n| share(n)).collect())
@@ -2985,7 +2894,7 @@ mod tests {
         });
         assert!(sampled.is_ok(), "{sampled:?}");
 
-        let (u, note) = pop_on(&s, reel::Fit::Cover, &[], |i| {
+        let (u, note) = pop_on(&s, reel::Fit::Cover, |i| {
             check_pop_candidate(&s, i, |picks| Ok(vec![0.3; picks.len()]))
         });
         assert_eq!(u.map(|u| u.first), Some(1), "{note}");
@@ -3274,7 +3183,7 @@ mod tests {
         let s = slots(secs);
         let grid = beat_grid(0.5, 60.0);
         let before = joints(&s);
-        let (uses, note) = place_punch_in(&s, section_of, Some(&grid), 0, "calm", &punch(every));
+        let (uses, note) = place_punch_in(&s, section_of, Some(&grid), 0, &punch(every));
         assert_eq!(joints(&s), before);
         assert!(
             uses.iter()
@@ -3291,7 +3200,7 @@ mod tests {
         assert_eq!(r, [(1, 2), (4, 5)]);
         assert_eq!(
             note,
-            "calm: punch-in placed on slots 1-2 (4.0 s, 2 hits) and 4-5 (4.0 s, 2 hits)"
+            "punch-in placed on slots 1-2 (4.0 s, 2 hits) and 4-5 (4.0 s, 2 hits)"
         );
     }
 
@@ -3302,7 +3211,7 @@ mod tests {
         assert_eq!(r, [(1, 16)]);
         assert_eq!(
             note,
-            "calm: punch-in placed on slots 1-16 (16.0 s, 16 hits); slots 17-20 not covered: \
+            "punch-in placed on slots 1-16 (16.0 s, 16 hits); slots 17-20 not covered: \
              one punch-in covers at most 16 slots and 30 s"
         );
         // Twelve 3 s slots: ten make the 30 s it covers at most.
@@ -3310,7 +3219,7 @@ mod tests {
         assert_eq!(r, [(1, 10)]);
         assert_eq!(
             note,
-            "calm: punch-in placed on slots 1-10 (30.0 s, 20 hits); slots 11-12 not covered: \
+            "punch-in placed on slots 1-10 (30.0 s, 20 hits); slots 11-12 not covered: \
              one punch-in covers at most 16 slots and 30 s"
         );
     }
@@ -3324,7 +3233,7 @@ mod tests {
         assert_eq!(
             note,
             format!(
-                "calm: punch-in placed on slots 4-5 (4.0 s, 4 hits); {}",
+                "punch-in placed on slots 4-5 (4.0 s, 4 hits); {}",
                 punch_in::no_hits(1, 2, 2, &[0, 1])
             )
         );
@@ -3334,7 +3243,7 @@ mod tests {
         assert_eq!(
             note,
             format!(
-                "calm: punch-in not placed: {}",
+                "punch-in not placed: {}",
                 punch_in::no_hits(1, 2, 2, &[0, 1])
             )
         );
@@ -3342,24 +3251,21 @@ mod tests {
         // the render plays the other as filmed.
         let (r, note) = punch_calm(&[2.0, 0.4], &[0, 0], 2);
         assert_eq!(r, [(1, 2)]);
-        assert_eq!(note, "calm: punch-in placed on slots 1-2 (2.4 s, 1 hit)");
+        assert_eq!(note, "punch-in placed on slots 1-2 (2.4 s, 1 hit)");
     }
 
     #[test]
     fn without_music_a_punch_in_is_not_placed() {
         let s = slots(&[2.0; 4]);
-        let (uses, note) = place_punch_in(&s, &[0; 4], None, 0, "calm", &punch(2));
+        let (uses, note) = place_punch_in(&s, &[0; 4], None, 0, &punch(2));
         assert!(uses.is_empty());
-        assert_eq!(
-            note,
-            format!("calm: punch-in not placed: {}", punch_in::NO_GRID)
-        );
+        assert_eq!(note, format!("punch-in not placed: {}", punch_in::NO_GRID));
         assert!(note.contains("music"), "{note}");
-        let (uses, note) = place_punch_in(&s, &[1; 4], Some(&[1.0]), 0, "calm", &punch(2));
+        let (uses, note) = place_punch_in(&s, &[1; 4], Some(&[1.0]), 0, &punch(2));
         assert!(uses.is_empty());
         assert_eq!(
             note,
-            "calm: punch-in not placed: no slot of the reel is in this section"
+            "punch-in not placed: no slot of the reel is in this section"
         );
     }
 

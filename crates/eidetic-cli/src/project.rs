@@ -1354,65 +1354,98 @@ fn matte_check<'a>(
 ) -> impl FnMut(&[Slot], usize, crate::recipe::Cutout<'_>) -> Result<(), crate::recipe::Refusal> + 'a
 {
     use crate::recipe::{Cutout, Refusal};
-    // Slot -> (the joint out of it its frames were framed with, the
-    // person's share of its first frames).
-    let mut shares: std::collections::HashMap<usize, (f64, Vec<f64>)> =
-        std::collections::HashMap::new();
-    move |slots, i, cutout| {
-        let joint = slots.get(i + 1).map_or(0.0, |n| n.transition_in.secs());
-        let known: Vec<f64> = match shares.get(&i) {
-            Some((j, f)) if *j == joint => f.clone(),
-            _ => Vec::new(),
-        };
-        let secs = slots[i].duration;
-        if matches!(cutout, Cutout::Pop) && pop_decided(&known, reel::visible_frames(secs)) {
-            return crate::recipe::check_pop_candidate(slots, i, |picks| {
-                Ok(known.iter().copied().take(picks.len()).collect())
-            });
-        }
-        let ffmpeg = eidetic_ingest::video::ffmpeg().ok_or_else(|| {
-            Refusal::Unavailable(
-                "ffmpeg was not found (install it, or set EIDETIC_FFMPEG_PATH), so no shot \
-                 could be checked"
-                    .into(),
-            )
-        })?;
-        let loaded = matte.take().unwrap_or_else(|| {
-            eidetic_ml::matte::PersonMatte::load(models_dir, eidetic_ml::Fetch::Download)
-                .map_err(|e| format!("{e:#}"))
-        });
-        let m = match loaded {
-            Ok(m) => m,
-            Err(e) => {
-                let why = format!("the person-matte model could not be loaded: {e}");
-                *matte = Some(Err(e));
-                return Err(Refusal::Unavailable(why));
-            }
-        };
-        // The model comes back with the frames; with any error it is lost
-        // and `matte` stays empty, so the next check loads it again (from
-        // the cache, digest-checked).
-        match cutout {
-            Cutout::Text(p) => crate::recipe::check_candidate(slots, i, p, size, |picks| {
+    let mut shares = Shares::new();
+    // The model comes back with the frames; with any error it is lost and
+    // `matte` stays empty, so the next check loads it again (from the
+    // cache, digest-checked).
+    move |slots, i, cutout| match cutout {
+        Cutout::Text(p) => {
+            let (ffmpeg, m) = matte_ready(matte, models_dir)?;
+            crate::recipe::check_candidate(slots, i, p, size, |picks| {
                 let (back, bands, fractions) =
                     reel::matte_bands(ffmpeg, slots, i, fit, look, size, p, picks, m)?;
                 *matte = Some(Ok(back));
-                shares.insert(i, (joint, fractions));
+                shares.insert(i, (joint_out(slots, i), fractions));
                 Ok(bands)
-            }),
-            Cutout::Pop => crate::recipe::check_pop_candidate(slots, i, |picks| {
-                // Every frame known passed, so only the rest are matted.
-                let rest = &picks[known.len().min(picks.len())..];
-                let (back, more) =
-                    reel::matte_fractions(ffmpeg, slots, i, fit, look, size, rest, m)?;
-                *matte = Some(Ok(back));
-                let mut all = known;
-                all.extend(more);
-                shares.insert(i, (joint, all.clone()));
-                Ok(all)
-            }),
+            })
+        }
+        Cutout::Pop => pop_check(&mut shares, slots, i, |rest| {
+            let (ffmpeg, m) = matte_ready(matte, models_dir)?;
+            let (back, more) = reel::matte_fractions(ffmpeg, slots, i, fit, look, size, rest, m)
+                .map_err(|e| Refusal::Shot(format!("{e:#}")))?;
+            *matte = Some(Ok(back));
+            Ok(more)
+        }),
+    }
+}
+
+/// ffmpeg and the person-matte model, taken out of `matte` or loaded (and
+/// fetched, if missing) into it, or why no shot can be matted.
+fn matte_ready(
+    matte: &mut Matte,
+    models_dir: &Path,
+) -> Result<(&'static Path, eidetic_ml::matte::PersonMatte), crate::recipe::Refusal> {
+    use crate::recipe::Refusal;
+    let ffmpeg = eidetic_ingest::video::ffmpeg().ok_or_else(|| {
+        Refusal::Unavailable(
+            "ffmpeg was not found (install it, or set EIDETIC_FFMPEG_PATH), so no shot could be \
+             checked"
+                .into(),
+        )
+    })?;
+    let loaded = matte.take().unwrap_or_else(|| {
+        eidetic_ml::matte::PersonMatte::load(models_dir, eidetic_ml::Fetch::Download)
+            .map_err(|e| format!("{e:#}"))
+    });
+    match loaded {
+        Ok(m) => Ok((ffmpeg, m)),
+        Err(e) => {
+            let why = format!("the person-matte model could not be loaded: {e}");
+            *matte = Some(Err(e));
+            Err(Refusal::Unavailable(why))
         }
     }
+}
+
+/// Slot -> (the joint out of it its frames were framed with, the person's
+/// share of its first frames), as [`matte_check`] keeps them.
+type Shares = std::collections::HashMap<usize, (f64, Vec<f64>)>;
+
+/// The seconds of the joint out of slot `i`, which frames its last frames.
+fn joint_out(slots: &[Slot], i: usize) -> f64 {
+    slots.get(i + 1).map_or(0.0, |n| n.transition_in.secs())
+}
+
+/// A subject-pop's plan check of slot `i` ([`crate::recipe::check_pop_candidate`])
+/// on the person shares `shares` holds for it while the joint out of it is
+/// the one they were framed with. When those decide the check
+/// ([`pop_decided`]) nothing is matted; otherwise `matte` gives the share
+/// of the frames after them, and every share is kept for the slot.
+fn pop_check(
+    shares: &mut Shares,
+    slots: &[Slot],
+    i: usize,
+    matte: impl FnOnce(&[usize]) -> Result<Vec<f64>, crate::recipe::Refusal>,
+) -> Result<(), crate::recipe::Refusal> {
+    let joint = joint_out(slots, i);
+    let known = match shares.get(&i) {
+        Some((j, f)) if *j == joint => f.clone(),
+        _ => Vec::new(),
+    };
+    let picks = reel::Frames::Every.picks(slots[i].duration);
+    let all = if pop_decided(&known, picks.len()) {
+        known
+    } else {
+        // Every frame known passed, so only the rest are matted.
+        let more = matte(&picks[known.len().min(picks.len())..])?;
+        let mut all = known;
+        all.extend(more);
+        shares.insert(i, (joint, all.clone()));
+        all
+    };
+    crate::recipe::check_pop_candidate(slots, i, |picks| {
+        Ok(all.into_iter().take(picks.len()).collect())
+    })
 }
 
 /// Whether the person's share of a slot's first frames, `known`, already
@@ -5582,6 +5615,60 @@ mod tests {
         assert!(pop_decided(&[ok; 60], 60));
         assert!(pop_decided(&[ok, ok, 0.001], 60), "no person at frame 2");
         assert!(pop_decided(&[ok, 0.9], 60), "the person fills frame 1");
+    }
+
+    /// A subject-pop's check of a slot a text-behind-subject's check
+    /// matted mattes only the frames that check did not reach, in order,
+    /// while the joint out of the slot is the one they were framed with.
+    #[test]
+    fn a_subject_pop_check_reuses_the_shares_a_text_check_matted() {
+        use crate::recipe::Refusal;
+        let mut slots = photos(2).slots;
+        slots[0].duration = 2.0; // frames 0-59
+        slots[1].transition_in = Transition::Crossfade { secs: 0.3 };
+        let joint = joint_out(&slots, 0);
+        // The text check stopped at frame 19, which passes a subject-pop.
+        let mut shares = Shares::from([(0, (joint, vec![0.3; 20]))]);
+        let mut asked = Vec::new();
+        pop_check(&mut shares, &slots, 0, |rest| {
+            asked = rest.to_vec();
+            Ok(vec![0.4; rest.len()])
+        })
+        .unwrap();
+        assert_eq!(asked, (20..60).collect::<Vec<_>>());
+        let mut all = vec![0.3; 20];
+        all.extend([0.4; 40]);
+        assert_eq!(shares[&0], (joint, all));
+        pop_check(&mut shares, &slots, 0, |_| panic!("every frame is known")).unwrap();
+
+        // A refusal in the matted rest names its frame's time.
+        let mut shares = Shares::from([(0, (joint, vec![0.3; 20]))]);
+        let r = pop_check(&mut shares, &slots, 0, |_| Ok(vec![0.001]));
+        assert!(
+            matches!(&r, Err(Refusal::Shot(why)) if why.contains("no person at 0.67 s")),
+            "{r:?}"
+        );
+
+        // A refused known frame decides without matting.
+        let mut shares = Shares::from([(0, (joint, vec![0.3, 0.001]))]);
+        let r = pop_check(&mut shares, &slots, 0, |_| panic!("frame 1 decides"));
+        assert!(
+            matches!(&r, Err(Refusal::Shot(why)) if why.contains("no person at 0.03 s")),
+            "{r:?}"
+        );
+
+        // A changed joint frames the slot's last frames anew: every frame
+        // is matted again.
+        let mut shares = Shares::from([(0, (joint, vec![0.001; 60]))]);
+        slots[1].transition_in = Transition::Cut;
+        let mut asked = Vec::new();
+        pop_check(&mut shares, &slots, 0, |rest| {
+            asked = rest.to_vec();
+            Ok(vec![0.3; rest.len()])
+        })
+        .unwrap();
+        assert_eq!(asked, (0..60).collect::<Vec<_>>());
+        assert_eq!(shares[&0], (0.0, vec![0.3; 60]));
     }
 
     #[tokio::test]
