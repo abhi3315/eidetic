@@ -254,7 +254,11 @@ want the eye to leave.
   strong blur. Check a preview; lower `amount` or pick `mono`/`dim` if it
   shows.
 - **It needs the effects engine** (`eidetic engine install`), like every
-  effect. Recipes do not place it; add it by hand.
+  effect.
+- **Recipes can place it**, on its own or as a fallback opener (postcard
+  tries a text-behind-subject first and a blur subject-pop when no shot
+  takes the text): see [Recipes that place
+  effects](#recipes-that-place-effects).
 
 ### Punch-in
 
@@ -298,31 +302,40 @@ slot's accent, so hits land on the beats after it.
 
 ### Recipes that place effects
 
-A recipe section can ask for a shape-split, a text-behind-subject or a
-punch-in (`"effect"`, format 2:
-[docs/recipes](recipes/README.md#format-version-2-effects)). `create_reel`
-then places each one where the footage fits it. The starter
+A recipe section can ask for a shape-split, a text-behind-subject, a
+punch-in or a subject-pop (`"effect"`, format 2:
+[docs/recipes](recipes/README.md#format-version-2-effects)), or list up to
+three of them as alternatives, tried in order until one places.
+`create_reel` then places each where the footage fits it. The starter
 `recipes/postcard.json` puts the shot's place name behind a person in the
-opening, a shape-split on the drop, and punch-ins on the calm and closing
-parts, which zoom on the beats (the closing on every beat, since its slots
-are often two beats long). A punch-in goes on every stretch of its section,
-so a calm part on each side of a drop gets one each.
+opening (or, when no opening shot takes the text, blurs the background
+behind the first shot whose person passes the check), a shape-split on the
+drop, and punch-ins on the calm and closing parts, which zoom on the beats
+(the closing on every beat, since its slots are often two beats long). A
+punch-in goes on every stretch of its section, so a calm part on each side
+of a drop gets one each.
 
 - **When to pick postcard.** A portrait reel of a trip, with a person
   against open sky early on, music that has a drop, and the effects engine
   installed. Without music there is no drop and no beat to zoom on, so only
-  the text can land.
+  the opener can land.
   Postcard is a portrait recipe, so `create_reel` plans it at 1080x1920
-  without `portrait`. Portrait recipes are where text-behind-subject fits:
-  auto framing gives faces a cover crop there. On a landscape reel
-  (`portrait: false`, noted as overriding the recipe) auto pads, so the
-  text lands only with `frame: "cover"`.
+  without `portrait`. Portrait recipes are where the person-matte effects
+  fit: auto framing gives faces a cover crop there. On a landscape reel
+  (`portrait: false`, noted as overriding the recipe) auto pads every slot,
+  so neither text nor subject-pop lands without `frame: "cover"`. Under
+  portrait auto, a video without face data is blur-framed, so it is not a
+  candidate either.
 - **Read the notes.** Each project in `create_reel`'s result has `notes`
-  with one line per effect asked for, saying where it went (`drop:
-  shape-split placed on slots 9-13 (4.6 s)`) or why not. When `portrait`
-  overrode the recipe's orientation, they open with an `orientation:`
-  line; leave `portrait` out to follow the recipe. Tell the human what
-  landed and what did not. What to do about each:
+  with one line per section that asks for effects, saying where its effect
+  went (`drop: shape-split placed on slots 9-13 (4.6 s)`) or why not. A
+  section with alternatives gives each tried one in turn: `opening:
+  text-behind-subject not placed: slot 1 (Goa): the band above the head is
+  busy …; subject-pop (blur) placed on slot 1` means the text failed and
+  the subject-pop is the opener. When `portrait` overrode the recipe's
+  orientation, they open with an `orientation:` line; leave `portrait` out
+  to follow the recipe. Tell the human what landed and what did not. What
+  to do about each:
   - **No engine** (`… not installed …; run eidetic engine install`): the
     reel was cut without effects. Ask the human to run `eidetic engine
     install` and plan again, or add the effects by hand once it is in.
@@ -344,7 +357,10 @@ so a calm part on each side of a drop gets one each.
     top at 1.60 s: …`): the plan checks every frame the render will, so the
     note names the frame, with the same measure and limit as `add_effect`'s.
     `swap` that slot for a cleaner shot of the person and `add_effect`
-    again, or leave it.
+    again, or leave it. A subject-pop's refusals are `no person at 0.40 s`
+    (the matte found almost no one) and `the person fills the frame at
+    …` (no background left to treat): swap in a shot with one person at
+    a middle distance.
   - **Not tried** (too short, not cover-framed, a place name over 16
     characters): `retime` the slot, plan without `portrait: false` or
     with `frame: "cover"`, or type a shorter `text` by hand.
@@ -361,11 +377,13 @@ so a calm part on each side of a drop gets one each.
   on a single slot with one hit; a later `retime` or `swap` that leaves
   its range with no hit is refused. Remove the effect first
   (`remove_effect`), or retime the slot longer instead.
-- **A placed text was checked on every frame**, framed and sized as the
-  full-size render, so that render of the planned project accepts it. Each
-  checked shot costs about a third of a second per frame on a CPU (a 2 s
-  shot is about 20 s, at most 3 shots per text, per variation), so a plan
-  with a text can take minutes.
+- **A placed text or subject-pop was checked on every frame**, framed and
+  sized as the full-size render, so that render of the planned project
+  accepts it. Each checked shot costs about a third of a second per frame
+  on a CPU (a 2 s shot is about 20 s, an 8 s subject-pop shot about 80 s;
+  at most 3 shots per alternative, per variation), so a plan with either
+  can take minutes. A subject-pop tried after a text on the same shots
+  reuses the frames the text's check matted.
 - **An edited text can still fail the render.** An edit's check samples 5
   frames, a look or transition change is not re-checked, and a preview
   checks at half size. The project is saved before the render, so on a

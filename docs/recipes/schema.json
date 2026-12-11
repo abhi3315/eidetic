@@ -1,5 +1,25 @@
 {
   "$defs": {
+    "Background": {
+      "description": "What happens to the background behind the person.",
+      "oneOf": [
+        {
+          "const": "blur",
+          "description": "Soften it with a Gaussian blur.",
+          "type": "string"
+        },
+        {
+          "const": "mono",
+          "description": "Take its colour out.",
+          "type": "string"
+        },
+        {
+          "const": "dim",
+          "description": "Darken it.",
+          "type": "string"
+        }
+      ]
+    },
     "Kind": {
       "enum": [
         "any",
@@ -101,13 +121,13 @@
         "effect": {
           "anyOf": [
             {
-              "$ref": "#/$defs/SectionEffect"
+              "$ref": "#/$defs/SectionEffects"
             },
             {
               "type": "null"
             }
           ],
-          "description": "An effect to place in this section where its footage fits it\n(format 2): shape-split, text-behind-subject or punch-in, with that\neffect's params beside `use`."
+          "description": "An effect to place in this section where its footage fits it\n(format 2): shape-split, text-behind-subject, punch-in or\nsubject-pop, with that effect's params beside `use`. Or an array of\n1 to 3 of them: alternatives tried in order, the first that places\nwins and the rest are not tried."
         },
         "faces": {
           "$ref": "#/$defs/Lean",
@@ -265,6 +285,49 @@
             "use"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "subject-pop: The person stays as filmed while the background behind them blurs, turns grey or dims, fading in just after the slot opens, in one cover-framed shot. Needs one person who does not fill the frame: adding it, changing its params, or a swap, retime or rotate of its slot checks a few frames; the render checks every frame.",
+          "properties": {
+            "amount": {
+              "default": 0.6,
+              "description": "How strong the treatment is, 0 to 1 (default 0.6). 0 is the lightest\ntreatment that still reads: blur a soft 4 px (at 1080 px on the\nframe's short side), mono half the colour left, dim 80% of the light\nkept. 1 is the strongest: blur 36 px, mono fully grey, dim 30% of the\nlight kept.",
+              "format": "double",
+              "maximum": 1.0,
+              "minimum": 0.0,
+              "type": "number"
+            },
+            "background": {
+              "$ref": "#/$defs/Background",
+              "default": "blur",
+              "description": "blur, mono or dim (default blur): what happens to the background\nbehind the person, who stays as filmed."
+            },
+            "use": {
+              "const": "subject-pop",
+              "description": "The effect."
+            }
+          },
+          "required": [
+            "use"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "SectionEffects": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SectionEffect"
+        },
+        {
+          "description": "Alternatives tried in order: the first that places wins and the rest are not tried. Two of the same effect need different params.",
+          "items": {
+            "$ref": "#/$defs/SectionEffect"
+          },
+          "maxItems": 3,
+          "minItems": 1,
+          "type": "array"
         }
       ]
     },

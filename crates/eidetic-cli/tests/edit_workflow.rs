@@ -3320,6 +3320,10 @@ fn check_recipe_cli_validates_without_a_model_or_library() {
         // Only the postcard says its orientation, and the line shows it.
         if path.file_name().is_some_and(|f| f == "postcard.json") {
             assert!(stdout.contains("(format 2, portrait)"), "{stdout}");
+            assert!(
+                stdout.contains("[effect text-behind-subject, else subject-pop (blur)]"),
+                "{stdout}"
+            );
         } else {
             for o in [", portrait)", ", landscape)"] {
                 assert!(!stdout.contains(o), "{}: {stdout}", path.display());
@@ -3458,7 +3462,7 @@ fn validate_recipe_and_create_reel_take_recipes_over_mcp() {
     assert_eq!(
         effects,
         [
-            &json!("text-behind-subject"),
+            &json!(["text-behind-subject", "subject-pop (blur)"]),
             &json!("punch-in"),
             &json!("shape-split"),
             &json!("punch-in")
@@ -5942,7 +5946,7 @@ fn a_recipe_with_effects_renders_without_the_engine_and_says_why() {
     let want: Vec<usize> = (marked > 0).then_some(marked).into_iter().collect();
     assert_eq!(counted, want, "{stderr}");
     for want in [
-        "note: opening: text-behind-subject not placed: ",
+        "note: opening: text-behind-subject or subject-pop (blur) not placed: ",
         "note: calm: punch-in not placed: ",
         "note: drop: shape-split not placed: ",
         "note: closing: punch-in not placed: ",

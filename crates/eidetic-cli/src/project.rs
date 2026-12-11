@@ -1335,27 +1335,147 @@ pub fn effects_off(engine: reel::Engine, cache_dir: &Path) -> Option<String> {
 /// loaded yet, loaded, or why it could not be.
 type Matte = Option<std::result::Result<eidetic_ml::matte::PersonMatte, String>>;
 
+/// The plan's frame check of a text-behind-subject or subject-pop
+/// candidate for [`crate::recipe::place_effects`]: every visible frame
+/// ([`crate::recipe::check_candidate`], [`crate::recipe::check_pop_candidate`])
+/// of the slot framed under `fit` at `size` and `look`. The matte model is
+/// loaded (fetched, pinned and digest-checked, if missing) only for the
+/// first check that mattes, and a failure to load it skips the use rather
+/// than the reel. The person's share of every frame a check matted is kept
+/// per slot, so a subject-pop checked on a slot a text-behind-subject was
+/// checked on mattes only the frames that check did not reach, and none
+/// when those already decide it.
+fn matte_check<'a>(
+    matte: &'a mut Matte,
+    models_dir: &'a Path,
+    fit: reel::Fit,
+    size: (u32, u32),
+    look: reel::Look,
+) -> impl FnMut(&[Slot], usize, crate::recipe::Cutout<'_>) -> Result<(), crate::recipe::Refusal> + 'a
+{
+    use crate::recipe::{Cutout, Refusal};
+    let mut shares = Shares::new();
+    // The model comes back with the frames; with any error it is lost and
+    // `matte` stays empty, so the next check loads it again (from the
+    // cache, digest-checked).
+    move |slots, i, cutout| match cutout {
+        Cutout::Text(p) => {
+            let (ffmpeg, m) = matte_ready(matte, models_dir)?;
+            crate::recipe::check_candidate(slots, i, p, size, |picks| {
+                let (back, bands, fractions) =
+                    reel::matte_bands(ffmpeg, slots, i, fit, look, size, p, picks, m)?;
+                *matte = Some(Ok(back));
+                shares.insert(i, (joint_out(slots, i), fractions));
+                Ok(bands)
+            })
+        }
+        Cutout::Pop => pop_check(&mut shares, slots, i, |rest| {
+            let (ffmpeg, m) = matte_ready(matte, models_dir)?;
+            let (back, more) = reel::matte_fractions(ffmpeg, slots, i, fit, look, size, rest, m)
+                .map_err(|e| Refusal::Shot(format!("{e:#}")))?;
+            *matte = Some(Ok(back));
+            Ok(more)
+        }),
+    }
+}
+
+/// ffmpeg and the person-matte model, taken out of `matte` or loaded (and
+/// fetched, if missing) into it, or why no shot can be matted.
+fn matte_ready(
+    matte: &mut Matte,
+    models_dir: &Path,
+) -> Result<(&'static Path, eidetic_ml::matte::PersonMatte), crate::recipe::Refusal> {
+    use crate::recipe::Refusal;
+    let ffmpeg = eidetic_ingest::video::ffmpeg().ok_or_else(|| {
+        Refusal::Unavailable(
+            "ffmpeg was not found (install it, or set EIDETIC_FFMPEG_PATH), so no shot could be \
+             checked"
+                .into(),
+        )
+    })?;
+    let loaded = matte.take().unwrap_or_else(|| {
+        eidetic_ml::matte::PersonMatte::load(models_dir, eidetic_ml::Fetch::Download)
+            .map_err(|e| format!("{e:#}"))
+    });
+    match loaded {
+        Ok(m) => Ok((ffmpeg, m)),
+        Err(e) => {
+            let why = format!("the person-matte model could not be loaded: {e}");
+            *matte = Some(Err(e));
+            Err(Refusal::Unavailable(why))
+        }
+    }
+}
+
+/// Slot -> (the joint out of it its frames were framed with, the person's
+/// share of its first frames), as [`matte_check`] keeps them.
+type Shares = std::collections::HashMap<usize, (f64, Vec<f64>)>;
+
+/// The seconds of the joint out of slot `i`, which frames its last frames.
+fn joint_out(slots: &[Slot], i: usize) -> f64 {
+    slots.get(i + 1).map_or(0.0, |n| n.transition_in.secs())
+}
+
+/// A subject-pop's plan check of slot `i` ([`crate::recipe::check_pop_candidate`])
+/// on the person shares `shares` holds for it while the joint out of it is
+/// the one they were framed with. When those decide the check
+/// ([`pop_decided`]) nothing is matted; otherwise `matte` gives the share
+/// of the frames after them, and every share is kept for the slot.
+fn pop_check(
+    shares: &mut Shares,
+    slots: &[Slot],
+    i: usize,
+    matte: impl FnOnce(&[usize]) -> Result<Vec<f64>, crate::recipe::Refusal>,
+) -> Result<(), crate::recipe::Refusal> {
+    let joint = joint_out(slots, i);
+    let known = match shares.get(&i) {
+        Some((j, f)) if *j == joint => f.clone(),
+        _ => Vec::new(),
+    };
+    let picks = reel::Frames::Every.picks(slots[i].duration);
+    let all = if pop_decided(&known, picks.len()) {
+        known
+    } else {
+        // Every frame known passed, so only the rest are matted.
+        let more = matte(&picks[known.len().min(picks.len())..])?;
+        let mut all = known;
+        all.extend(more);
+        shares.insert(i, (joint, all.clone()));
+        all
+    };
+    crate::recipe::check_pop_candidate(slots, i, |picks| {
+        Ok(all.into_iter().take(picks.len()).collect())
+    })
+}
+
+/// Whether the person's share of a slot's first frames, `known`, already
+/// decides a subject-pop's every-frame check of its `visible` frames: one
+/// of them is refused (the check stops at the first refused frame, so the
+/// frames after it do not matter), or they are every frame.
+fn pop_decided(known: &[f64], visible: usize) -> bool {
+    known.len() >= visible
+        || known
+            .iter()
+            .enumerate()
+            .any(|(n, &f)| effects::subject_pop::check_frame(n as f64 / 30.0, f).is_err())
+}
+
 /// Place the effects `sections` ask for on `project`'s planned slots (see
-/// [`crate::recipe::place_effects`]) and return one note per use. A
-/// text-behind-subject candidate is checked on every visible frame with
-/// [`crate::recipe::check_candidate`] at the project's size and look; the
-/// matte model is loaded (fetched, pinned and digest-checked, if missing)
-/// only for the first such check, and a failure to load it skips the use
-/// rather than the reel. Punch-ins take their hits from the project's
-/// stored grid. The placed uses then pass the checks add_effect's would
-/// (beats included), so a planned project is one an edit could have made.
+/// [`crate::recipe::place_effects`]), each person-matte candidate judged by
+/// `check` (the plan's is [`matte_check`]), and return one note per
+/// section that asks for effects. Punch-ins take their hits from the
+/// project's stored grid. The placed uses then pass the checks add_effect's
+/// would (beats included), so a planned project is one an edit could have
+/// made.
 fn place_recipe_effects(
     project: &mut ReelProject,
     section_of: &[usize],
     sections: &[crate::recipe::Planned],
     places: &[Option<String>],
     off: Option<&str>,
-    matte: &mut Matte,
-    models_dir: &Path,
+    check: impl FnMut(&[Slot], usize, crate::recipe::Cutout<'_>) -> Result<(), crate::recipe::Refusal>,
 ) -> Result<Vec<String>> {
-    use crate::recipe::Refusal;
     let fit = reel::Fit::parse(&project.frame, project.height > project.width)?;
-    let (size, look) = ((project.width, project.height), project.look);
     let beats = project.grid.as_ref().map(|g| g.beats.as_slice());
     let (placed, notes) = crate::recipe::place_effects(
         &mut project.slots,
@@ -1365,36 +1485,7 @@ fn place_recipe_effects(
         fit,
         off,
         beats,
-        |slots, i, p| {
-            let ffmpeg = eidetic_ingest::video::ffmpeg().ok_or_else(|| {
-                Refusal::Unavailable(
-                    "ffmpeg was not found (install it, or set EIDETIC_FFMPEG_PATH), so no shot \
-                     could be checked"
-                        .into(),
-                )
-            })?;
-            let loaded = matte.take().unwrap_or_else(|| {
-                eidetic_ml::matte::PersonMatte::load(models_dir, eidetic_ml::Fetch::Download)
-                    .map_err(|e| format!("{e:#}"))
-            });
-            let m = match loaded {
-                Ok(m) => m,
-                Err(e) => {
-                    let why = format!("the person-matte model could not be loaded: {e}");
-                    *matte = Some(Err(e));
-                    return Err(Refusal::Unavailable(why));
-                }
-            };
-            // The model comes back with the bands; with any error it is
-            // lost and `matte` stays empty, so the next check loads it again
-            // (from the cache, digest-checked).
-            crate::recipe::check_candidate(slots, i, p, size, |picks| {
-                let (back, bands) =
-                    reel::matte_bands(ffmpeg, slots, i, fit, look, size, p, picks, m)?;
-                *matte = Some(Ok(back));
-                Ok(bands)
-            })
-        },
+        check,
     );
     if placed.is_empty() {
         return Ok(notes);
@@ -1433,16 +1524,20 @@ async fn plan_recipe(
     let (size, size_note) = crate::recipe::frame_size(Some(&use_.recipe), spec.size);
     let fit = reel::Fit::parse(&spec.frame, size.1 > size.0)?;
     // Whether effects can be placed at all, decided once for every variation.
-    let asks_effects = sections.iter().any(|s| s.effect.is_some());
+    let asks_effects = sections.iter().any(|s| !s.effects.is_empty());
     let off = if asks_effects {
         effects_off(spec.engine, &config.paths.cache_dir)
     } else {
         None
     };
-    // The sections whose text shows the shot's place name.
+    // The sections where a text alternative shows the shot's place name.
     let wants_place: Vec<bool> = sections
         .iter()
-        .map(|s| matches!(&s.effect, Some(EffectAsk::TextBehind(t)) if t.needs_place()))
+        .map(|s| {
+            s.effects
+                .iter()
+                .any(|e| matches!(e, EffectAsk::TextBehind(t) if t.needs_place()))
+        })
         .collect();
     let mut matte: Matte = None;
     let mut place_of: std::collections::HashMap<eidetic_core::AssetId, Option<String>> =
@@ -1732,6 +1827,7 @@ async fn plan_recipe(
             }
             let (section_of, sections) = (section_of.clone(), sections.clone());
             let (off, models_dir) = (off.clone(), config.paths.models_cache.clone());
+            let (size, look) = ((project.width, project.height), project.look);
             let (back, held, placed) = tokio::task::spawn_blocking(move || {
                 let mut project = project;
                 let mut matte = matte;
@@ -1741,8 +1837,7 @@ async fn plan_recipe(
                     &sections,
                     &places,
                     off.as_deref(),
-                    &mut matte,
-                    &models_dir,
+                    matte_check(&mut matte, &models_dir, fit, size, look),
                 );
                 (project, matte, placed)
             })
@@ -2979,7 +3074,7 @@ async fn check_cutouts(
             let checked = match &fx[k].effect {
                 Effect::TextBehindSubject(p) => {
                     reel::check_text_behind(secs, reel::Frames::Sample, p, size, |picks| {
-                        let (back, bands) =
+                        let (back, bands, _) =
                             reel::matte_bands(ffmpeg, &slots, i, fit, look, size, p, picks, m)?;
                         held = Some(back);
                         Ok(bands)
@@ -5278,6 +5373,7 @@ mod tests {
         let section_of = [0, 0, 1, 2, 2, 2, 2, 1, 3];
         let places = vec![Some("Rishikesh".to_string()); 9];
         let planned = serde_json::to_value(&p.slots).unwrap();
+        let (fit, size, look) = framing(&p);
         for (engine, why) in [
             (reel::Engine::Auto, "`eidetic engine install`"),
             (reel::Engine::Hyperframes, "`eidetic engine install`"),
@@ -5296,14 +5392,13 @@ mod tests {
                 &sections,
                 &places,
                 Some(&off),
-                &mut matte,
-                &models,
+                matte_check(&mut matte, &models, fit, size, look),
             )
             .unwrap();
             assert_eq!(
                 notes,
                 [
-                    format!("opening: text-behind-subject not placed: {off}"),
+                    format!("opening: text-behind-subject or subject-pop (blur) not placed: {off}"),
                     format!("calm: punch-in not placed: {off}"),
                     format!("drop: shape-split not placed: {off}"),
                     format!("closing: punch-in not placed: {off}"),
@@ -5329,16 +5424,20 @@ mod tests {
             &sections,
             &places,
             None,
-            &mut Some(Err("offline".into())),
-            &models,
+            matte_check(&mut Some(Err("offline".into())), &models, fit, size, look),
         )
         .unwrap();
+        // Both opening alternatives are skipped, each saying why.
         let skipped = &notes[0];
-        assert!(
-            skipped.ends_with("the person-matte model could not be loaded: offline")
-                || skipped.contains("ffmpeg was not found"),
-            "{skipped}"
-        );
+        for alt in ["text-behind-subject", "subject-pop (blur)"] {
+            let offline =
+                format!("{alt} not placed: the person-matte model could not be loaded: offline");
+            let no_ffmpeg = format!("{alt} not placed: ffmpeg was not found");
+            assert!(
+                skipped.contains(&offline) || skipped.contains(&no_ffmpeg),
+                "{alt} in {skipped}"
+            );
+        }
         let no_music = |role: &str| {
             format!(
                 "{role}: punch-in not placed: {}",
@@ -5372,14 +5471,14 @@ mod tests {
         p.grid = Some(beat_grid((0..=40).map(|i| f64::from(i) * 0.5).collect()));
         let section_of = [0, 0, 1, 2, 2, 2, 2, 1, 3];
         let places = vec![Some("Rishikesh".to_string()); 9];
+        let (fit, size, look) = framing(&p);
         let notes = place_recipe_effects(
             &mut p,
             &section_of,
             &sections,
             &places,
             None,
-            &mut Some(Err("offline".into())),
-            &models,
+            matte_check(&mut Some(Err("offline".into())), &models, fit, size, look),
         )
         .unwrap();
         assert_eq!(effect_ranges(&p), [(3, 3), (4, 7), (8, 8), (9, 9)]);
@@ -5417,6 +5516,159 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(back.effects, p.effects);
+    }
+
+    /// The framing a project's checks use: its fit, size and look.
+    fn framing(p: &ReelProject) -> (reel::Fit, (u32, u32), reel::Look) {
+        let fit = reel::Fit::parse(&p.frame, p.height > p.width).unwrap();
+        (fit, (p.width, p.height), p.look)
+    }
+
+    /// When the postcard's text is refused on every opening shot, its
+    /// subject-pop takes the first one that passes, and the saved project
+    /// is one later edits accept.
+    #[tokio::test]
+    async fn a_recipe_falls_back_to_a_subject_pop_the_edit_checks_accept() {
+        use crate::recipe::{Cutout, Refusal};
+        let sections = postcard();
+        let mut p = photos(9);
+        for (i, s) in p.slots.iter_mut().enumerate() {
+            s.duration = if (3..7).contains(&i) { 0.8 } else { 2.0 };
+            s.transition_in = Transition::Crossfade { secs: 0.3 };
+        }
+        p.width = 1080;
+        p.height = 1920;
+        p.grid = Some(beat_grid((0..=40).map(|i| f64::from(i) * 0.5).collect()));
+        let section_of = [0, 0, 1, 2, 2, 2, 2, 1, 3];
+        let places = vec![Some("Rishikesh".to_string()); 9];
+        let mut checked = Vec::new();
+        let notes = place_recipe_effects(
+            &mut p,
+            &section_of,
+            &sections,
+            &places,
+            None,
+            |slots: &[Slot], i, cutout: Cutout<'_>| {
+                assert!(
+                    slots[4].transition_in == Transition::Cut,
+                    "the split is placed before any frame check"
+                );
+                match cutout {
+                    Cutout::Text(_) => {
+                        checked.push(("text", i));
+                        Err(Refusal::Shot("the band above the head is busy".into()))
+                    }
+                    Cutout::Pop => {
+                        checked.push(("pop", i));
+                        Ok(())
+                    }
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(checked, [("text", 0), ("text", 1), ("pop", 0)]);
+        assert_eq!(
+            notes[0],
+            "opening: text-behind-subject not placed: slot 1 (Rishikesh): the band above the \
+             head is busy; slot 2 (Rishikesh): the band above the head is busy; subject-pop \
+             (blur) placed on slot 1"
+        );
+        assert_eq!(notes.len(), 4);
+        assert_eq!(effect_ranges(&p), [(1, 1), (3, 3), (4, 7), (8, 8), (9, 9)]);
+        let Effect::SubjectPop(pop) = &p.effects[0].effect else {
+            panic!("{:?}", p.effects[0]);
+        };
+        assert_eq!(
+            (pop.background, pop.amount),
+            (effects::Background::Blur, 0.6)
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.json");
+        p.save(&path).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(v["version"], 7);
+        assert_eq!(v["effects"][0]["effect"], "subject-pop");
+        let mut back = ReelProject::load(&path).unwrap();
+        assert_eq!(back.effects, p.effects);
+        back.validate().unwrap();
+        let fit = framing(&back).0;
+        reel::require_cover(&back.slots, &back.effects, fit).unwrap();
+        let beats = back.grid.as_ref().map(|g| g.beats.as_slice());
+        effects::check_beats(&back.effects, beats, &reel::effect_spans(&back.slots)).unwrap();
+        // An edit rechecks every effect on the final cut; a pin changes no
+        // footage, so the subject-pop's frames need no model.
+        apply(&mut back, serde_json::json!([{"op": "pin", "slot": 1}]))
+            .await
+            .unwrap();
+        assert_eq!(back.effects, p.effects);
+    }
+
+    /// The shares a text-behind-subject's check matted decide a
+    /// subject-pop's check only when they reach a refused frame or cover
+    /// every frame.
+    #[test]
+    fn known_person_shares_decide_a_subject_pop_only_when_they_suffice() {
+        let ok = 0.3;
+        assert!(!pop_decided(&[], 60));
+        assert!(!pop_decided(&[ok; 59], 60), "one frame is still unknown");
+        assert!(pop_decided(&[ok; 60], 60));
+        assert!(pop_decided(&[ok, ok, 0.001], 60), "no person at frame 2");
+        assert!(pop_decided(&[ok, 0.9], 60), "the person fills frame 1");
+    }
+
+    /// A subject-pop's check of a slot a text-behind-subject's check
+    /// matted mattes only the frames that check did not reach, in order,
+    /// while the joint out of the slot is the one they were framed with.
+    #[test]
+    fn a_subject_pop_check_reuses_the_shares_a_text_check_matted() {
+        use crate::recipe::Refusal;
+        let mut slots = photos(2).slots;
+        slots[0].duration = 2.0; // frames 0-59
+        slots[1].transition_in = Transition::Crossfade { secs: 0.3 };
+        let joint = joint_out(&slots, 0);
+        // The text check stopped at frame 19, which passes a subject-pop.
+        let mut shares = Shares::from([(0, (joint, vec![0.3; 20]))]);
+        let mut asked = Vec::new();
+        pop_check(&mut shares, &slots, 0, |rest| {
+            asked = rest.to_vec();
+            Ok(vec![0.4; rest.len()])
+        })
+        .unwrap();
+        assert_eq!(asked, (20..60).collect::<Vec<_>>());
+        let mut all = vec![0.3; 20];
+        all.extend([0.4; 40]);
+        assert_eq!(shares[&0], (joint, all));
+        pop_check(&mut shares, &slots, 0, |_| panic!("every frame is known")).unwrap();
+
+        // A refusal in the matted rest names its frame's time.
+        let mut shares = Shares::from([(0, (joint, vec![0.3; 20]))]);
+        let r = pop_check(&mut shares, &slots, 0, |_| Ok(vec![0.001]));
+        assert!(
+            matches!(&r, Err(Refusal::Shot(why)) if why.contains("no person at 0.67 s")),
+            "{r:?}"
+        );
+
+        // A refused known frame decides without matting.
+        let mut shares = Shares::from([(0, (joint, vec![0.3, 0.001]))]);
+        let r = pop_check(&mut shares, &slots, 0, |_| panic!("frame 1 decides"));
+        assert!(
+            matches!(&r, Err(Refusal::Shot(why)) if why.contains("no person at 0.03 s")),
+            "{r:?}"
+        );
+
+        // A changed joint frames the slot's last frames anew: every frame
+        // is matted again.
+        let mut shares = Shares::from([(0, (joint, vec![0.001; 60]))]);
+        slots[1].transition_in = Transition::Cut;
+        let mut asked = Vec::new();
+        pop_check(&mut shares, &slots, 0, |rest| {
+            asked = rest.to_vec();
+            Ok(vec![0.3; rest.len()])
+        })
+        .unwrap();
+        assert_eq!(asked, (0..60).collect::<Vec<_>>());
+        assert_eq!(shares[&0], (0.0, vec![0.3; 60]));
     }
 
     #[tokio::test]

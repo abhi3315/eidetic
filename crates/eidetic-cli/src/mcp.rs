@@ -473,9 +473,9 @@ impl EideticMcp {
 
     #[tool(
         description = "Check a reel recipe without planning anything: no model loads and the library is not opened. \
-            A recipe is a JSON object describing a reel's intent, never its clips: {\"recipe\": 1, \"name\", \"description\", \"params\": {name: {\"description\", \"default\"}}, \"transition\", \"orientation\": portrait|landscape (the reel's frame unless create_reel is given portrait), \"sections\": [{\"role\": opening|calm|drop|closing, \"queries\": [templates using {param}], \"kind\": any|photo|video, \"faces\": any|prefer|avoid, \"motion\": any|prefer|avoid, \"person\": a named person, \"transition\", \"effect\"}]}, \"recipe\" being 1, or 2 when a section has an effect: {\"use\": \"shape-split\"} (optionally with its params shapes, stroke, stroke_colour), {\"use\": \"text-behind-subject\", \"text\": a template such as \"{place}\"} (optionally kicker, colour) or {\"use\": \"punch-in\"} (optionally style, scale, every); text and kicker are templates over params plus {place}, the chosen shot's place name, so a recipe with effects cannot declare a param named place. \
+            A recipe is a JSON object describing a reel's intent, never its clips: {\"recipe\": 1, \"name\", \"description\", \"params\": {name: {\"description\", \"default\"}}, \"transition\", \"orientation\": portrait|landscape (the reel's frame unless create_reel is given portrait), \"sections\": [{\"role\": opening|calm|drop|closing, \"queries\": [templates using {param}], \"kind\": any|photo|video, \"faces\": any|prefer|avoid, \"motion\": any|prefer|avoid, \"person\": a named person, \"transition\", \"effect\"}]}, \"recipe\" being 1, or 2 when a section has an effect: {\"use\": \"shape-split\"} (optionally with its params shapes, stroke, stroke_colour), {\"use\": \"text-behind-subject\", \"text\": a template such as \"{place}\"} (optionally kicker, colour), {\"use\": \"punch-in\"} (optionally style, scale, every) or {\"use\": \"subject-pop\"} (optionally background blur|mono|dim, amount 0-1); text and kicker are templates over params plus {place}, the chosen shot's place name, so a recipe with effects cannot declare a param named place. A section's effect may also be an array of 1 to 3 such objects: alternatives tried in order, the first that places wins (two of one effect need different params). \
             Opening is about the first 15% of the reel and closing the last 15%; drop is the music's high-energy sections; calm the rest (a missing role is filled by calm, else the first section). \
-            Returns valid: true with the recipe's orientation (null when it has none) and the sections' queries filled in from params (or the defaults), or valid: false with every problem named by where it is (e.g. sections[1].queries[0]). \
+            Returns valid: true with the recipe's orientation (null when it has none) and the sections' queries filled in from params (or the defaults) and effect (its name, a list of names for alternatives, or null), or valid: false with every problem named by where it is (e.g. sections[1].queries[0]). \
             recipe is the object itself or the path of a recipe file (the repo ships recipes/*.json)."
     )]
     async fn validate_recipe(
@@ -506,11 +506,23 @@ impl EideticMcp {
                         "name": r.name,
                         "orientation": r.orientation,
                         "params": params,
-                        "sections": sections.iter().map(|s| json!({
-                            "role": s.role,
-                            "queries": s.queries,
-                            "effect": s.effect.as_ref().map(|e| e.kind()),
-                        })).collect::<Vec<_>>(),
+                        // `effect` in the recipe's shape: one effect's
+                        // name, or the alternatives' names in order.
+                        "sections": r.sections.iter().zip(&sections).map(|(written, s)| {
+                            let names: Vec<String> =
+                                s.effects.iter().map(|e| e.name()).collect();
+                            json!({
+                                "role": s.role,
+                                "queries": s.queries,
+                                "effect": match &written.effect {
+                                    None => Value::Null,
+                                    Some(crate::recipe::SectionEffects::One(_)) => json!(names[0]),
+                                    Some(crate::recipe::SectionEffects::Alternatives(_)) => {
+                                        json!(names)
+                                    }
+                                },
+                            })
+                        }).collect::<Vec<_>>(),
                     }),
                     // The recipe is fine; planning it needs more values.
                     Err(e) => json!({
@@ -529,7 +541,7 @@ impl EideticMcp {
     #[tool(
         description = "Plan a reel from a prompt (or a recipe: see validate_recipe): search, quality-gate, beat-sync (with audio), assign shots (high-energy spans prefer measured motion; near-duplicate scenes and shots that would not fill the frame are held back). Writes a project file per plan and returns the cut list(s) — nothing is rendered yet; each slot carries motion, similar_to, fills_frame and geometry fields explained in the cut list's signals note. Iterate with edit_reel, then call render. \
             The output, its preview, its .otio and the project file must not exist yet, must not be reached through a symbolic link, and must lie outside the library directory; each project gets an id that its renders and exports carry, so later calls can replace those files and nothing else. \
-            A recipe's effects are placed only when the effects engine is installed (`eidetic engine install`): a shape-split on the first run of 3-10 short, distinct slots of its section (the joints inside it become cuts), a punch-in on each stretch of its section's slots (up to 16 slots and 30 s each, skipping stretches no beat hits; only with music, since it zooms on the beat grid), a text-behind-subject on the first of its section's slots that passes the frame check (at most 3 shots are checked; the person-matte model, ~176 MB, is downloaded once for the first check). That check mattes every visible frame of a shot, as the full-size render of the project as planned does, so that render accepts a placed text; on a CPU it costs about a third of a second per frame, so a plan with a text can take minutes per variation. Each project's notes say where each effect went or why it was not placed, after an orientation: line when portrait overrode the recipe's orientation (leave portrait out to follow it) and a line counting the slots that still do not fill the frame (fills_frame false; prompt reels other than voiceover get that line too): tell the human, and add one by hand with edit_reel's add_effect where it did not fit."
+            A recipe's effects are placed only when the effects engine is installed (`eidetic engine install`): a shape-split on the first run of 3-10 short, distinct slots of its section (the joints inside it become cuts), a punch-in on each stretch of its section's slots (up to 16 slots and 30 s each, skipping stretches no beat hits; only with music, since it zooms on the beat grid), a text-behind-subject on the first of its section's slots that passes the frame check, a subject-pop on the first cover-framed slot of 1-8 s in its section whose every frame holds a person who does not fill it (at most 3 shots are checked per text or subject-pop; the person-matte model, ~176 MB, is downloaded once for the first check). That check mattes every visible frame of a shot, as the full-size render of the project as planned does, so that render accepts a placed text or subject-pop; on a CPU it costs about a third of a second per frame, so a plan with either can take minutes per variation. A section listing alternatives places the first that fits, effects placed in the order shape-splits, punch-ins, then texts and subject-pops. Each project's notes say, one line per section asking for effects, where its effect went or why it was not placed (with alternatives, each tried one in turn), after an orientation: line when portrait overrode the recipe's orientation (leave portrait out to follow it) and a line counting the slots that still do not fill the frame (fills_frame false; prompt reels other than voiceover get that line too): tell the human, and add one by hand with edit_reel's add_effect where it did not fit."
     )]
     async fn create_reel(
         &self,
