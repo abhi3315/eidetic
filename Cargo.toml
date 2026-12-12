@@ -41,7 +41,7 @@ rustfft = "6"
 # crate's Runtime/Model traits over the workspace ort instead. The crate
 # still pulls rten, symphonia and rubato unconditionally (pure Rust, unused
 # at runtime here) — the compile-time cost of not forking it.
-beat-this = { version = "=1.0.0", default-features = false }
+beat-this = { version = "=1.1.0", default-features = false }
 
 # HuggingFace Hub (model file download)
 hf-hub = "0.5"
