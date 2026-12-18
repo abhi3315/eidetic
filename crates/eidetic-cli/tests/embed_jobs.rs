@@ -77,13 +77,15 @@ fn embed_prints_its_worker_count_once() {
 }
 
 #[test]
-fn zero_jobs_is_refused_naming_the_flag() {
+fn out_of_range_jobs_are_refused_naming_the_flag() {
     let home = scratch();
-    let out = eidetic(home.path(), &["embed", "--jobs", "0"]);
-    assert!(!out.status.success());
-    let stderr = text(&out.stderr);
-    assert!(stderr.contains("--jobs"), "{stderr}");
-    assert!(!text(&out.stdout).contains("Decoding with"));
+    for jobs in ["0", "513", "18446744073709551615"] {
+        let out = eidetic(home.path(), &["embed", "--jobs", jobs]);
+        assert!(!out.status.success(), "--jobs {jobs} was taken");
+        let stderr = text(&out.stderr);
+        assert!(stderr.contains("--jobs"), "{stderr}");
+        assert!(!text(&out.stdout).contains("Decoding with"));
+    }
 }
 
 #[test]
@@ -471,7 +473,7 @@ async fn ctrl_c_ends_every_decode_worker_subprocess() {
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_eidetic"));
-    cmd.args(["embed", "--jobs", "4"]);
+    cmd.args(["embed", "--jobs", "2"]);
     hermetic(&mut cmd, dir);
     // Its own process group, led by eidetic, as a terminal's job is.
     cmd.env("EIDETIC_MODELS_CACHE", &models)
@@ -492,9 +494,10 @@ async fn ctrl_c_ends_every_decode_worker_subprocess() {
             })
             .collect()
     };
-    // Four workers each start a (hanging) scene detection at once.
+    // Two workers each start a (hanging) scene detection, and the other two
+    // videos wait for a worker: scene detection counts against --jobs.
     let start = Instant::now();
-    while recorded().len() < 4 {
+    while recorded().len() < 2 {
         if start.elapsed() > Duration::from_secs(60) || child.try_wait().unwrap().is_some() {
             let _ = Command::new("kill")
                 .args(["-s", "KILL", "--", &format!("-{pgid}")])
@@ -503,8 +506,9 @@ async fn ctrl_c_ends_every_decode_worker_subprocess() {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+    std::thread::sleep(Duration::from_secs(1));
     let started = recorded();
-    assert_eq!(started.len(), 4, "{started:?}");
+    assert_eq!(started.len(), 2, "{started:?} ran at once under --jobs 2");
 
     let sent = Command::new("kill")
         .args(["-s", "INT", "--", &format!("-{pgid}")])

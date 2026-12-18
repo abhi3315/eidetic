@@ -68,10 +68,15 @@ enum Command {
         /// half the available threads, at most 8. Each worker holds one
         /// full-size picture; scene detection is an ffmpeg decode that uses
         /// several cores itself, so lower it on a small machine. --jobs 1
-        /// decodes one asset at a time, in the order of earlier releases.
-        /// The backfills stay sequential.
-        #[arg(long, conflicts_with_all = ["backfill_motion", "backfill_sideways"])]
-        jobs: Option<std::num::NonZeroUsize>,
+        /// decodes one asset at a time, in the order of earlier releases; at
+        /// most 512 (tokio's blocking thread pool). The backfills stay
+        /// sequential.
+        #[arg(
+            long,
+            conflicts_with_all = ["backfill_motion", "backfill_sideways"],
+            value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=512),
+        )]
+        jobs: Option<usize>,
     },
     /// Generate missing thumbnails for previously-imported images.
     Thumbnail,

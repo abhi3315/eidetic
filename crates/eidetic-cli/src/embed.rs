@@ -12,8 +12,10 @@
 //! group, so the terminal's Ctrl-C reaches eidetic and all of them at once,
 //! and the default disposition ends them together. A handler (`watch_ctrl_c`,
 //! `kill_groups_on_ctrl_c`) would turn Ctrl-C into a flag nothing here reads.
-//! Each asset's rows are written together (a video's in one transaction), so
-//! an interrupted run leaves every asset either embedded or still pending.
+//! A video's rows are written in one transaction and a photo's vector in one
+//! write, so an interrupted run leaves every asset either embedded or still
+//! pending. A photo's orientation scores are a second write after its vector;
+//! if that one is lost, `--backfill-sideways` scores the photo later.
 
 use anyhow::Context;
 use eidetic_core::AssetId;
@@ -44,16 +46,16 @@ fn default_jobs(threads: usize) -> usize {
 }
 
 /// Embed every pending photo and video under the active model, decoding on
-/// `jobs` workers (the default from [`default_jobs`] when `None`).
+/// `jobs` workers (at least 1; the default from [`default_jobs`] when `None`).
 pub(crate) async fn run(
     repo: AssetsRepo,
     models_dir: PathBuf,
-    jobs: Option<NonZeroUsize>,
+    jobs: Option<usize>,
 ) -> anyhow::Result<()> {
     let jobs = match jobs {
         Some(n) => {
             println!("Decoding with {n} worker(s) (--jobs {n})");
-            n.get()
+            n
         }
         None => {
             let threads = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
@@ -1147,7 +1149,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn the_pool_never_decodes_more_than_jobs_at_once() {
         let (_tmp, repo) = temp_repo().await;
-        library(&repo, 12, &[]).await;
+        library(&repo, 6, &[Some(12.0); 6]).await;
         let stub = Arc::new(Stub {
             decode_pause: Duration::from_millis(30),
             ..Stub::default()
@@ -1284,6 +1286,45 @@ mod tests {
             photos + counts.len() > 0,
             "nothing finished before the model died"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_model_that_fails_to_load_stops_the_run_and_stores_nothing() {
+        let (_tmp, repo) = temp_repo().await;
+        library(&repo, 3, &[Some(12.0); 3]).await;
+        let stub = Arc::new(Stub {
+            decode_pause: Duration::from_millis(5),
+            ..Stub::default()
+        });
+        let settings = Settings {
+            jobs: 2,
+            queue: 2,
+            input_size: SIZE,
+            model_id: MODEL,
+            score_photos: true,
+        };
+        let run = pipeline(
+            repo.clone(),
+            pending(&repo).await,
+            settings,
+            stub.clone(),
+            || -> eidetic_ml::Result<StubModel> {
+                Err(eidetic_ml::Error::ModelLoad(
+                    "vision_model.onnx is truncated".into(),
+                ))
+            },
+        );
+        let Err(err) = tokio::time::timeout(Duration::from_secs(10), run)
+            .await
+            .expect("the run hung after the model failed to load")
+        else {
+            panic!("the run succeeded without a model");
+        };
+        assert!(
+            format!("{err:#}").contains("failed to load SigLIP 2 model"),
+            "{err:#}"
+        );
+        assert_eq!(pending(&repo).await.len(), 6);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
