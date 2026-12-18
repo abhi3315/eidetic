@@ -280,8 +280,6 @@ async fn require_in_scope(repo: &AssetsRepo, scope: &Scope, then: &str) -> Resul
     if scope.is_empty() {
         return Ok(());
     }
-    // A hand-edited project may hold a reversed window.
-    scope.check("scope.")?;
     let ids = repo
         .fetch_filtered_ids(&scope.filters(None, None))
         .await
@@ -496,7 +494,7 @@ impl ReelProject {
                 path.display(),
             );
         }
-        serde_json::from_slice(bytes).map_err(|e| match bad_effect(bytes) {
+        let project: Self = serde_json::from_slice(bytes).map_err(|e| match bad_effect(bytes) {
             Some((n, why)) => anyhow::anyhow!(
                 "{} holds an effect this build refuses (effect {n}: {why}); fix or delete \
                      it in the file by hand",
@@ -504,7 +502,13 @@ impl ReelProject {
             ),
             None => anyhow::Error::new(e)
                 .context(format!("{} is not a reel project file", path.display())),
-        })
+        })?;
+        // A hand-edited scope is refused here, so no edit re-saves it.
+        project
+            .scope
+            .check("scope.")
+            .with_context(|| format!("{} holds an unusable scope", path.display()))?;
+        Ok(project)
     }
 
     /// Atomically replace the project using a complete, synced sibling file.
@@ -3544,6 +3548,27 @@ mod tests {
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
         out.extend_from_slice(&data);
         std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn refuses_a_hand_edited_scope_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.eidetic.json");
+        let p = project("x", Path::new("/tmp/x.mp4"));
+        for (scope, want) in [
+            (
+                serde_json::json!({"after": "2025-03-01", "before": "2025-01-01"}),
+                "scope.before 2025-01-01 must be later than scope.after 2025-03-01",
+            ),
+            (serde_json::json!({"place": "  "}), "scope.place is empty"),
+        ] {
+            let mut v = serde_json::to_value(&p).unwrap();
+            v["scope"] = scope;
+            std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+            let err = format!("{:#}", ReelProject::load(&path).unwrap_err());
+            assert!(err.contains("holds an unusable scope"), "{err}");
+            assert!(err.contains(want), "want {want:?}: {err}");
+        }
     }
 
     #[test]
