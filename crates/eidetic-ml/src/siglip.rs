@@ -206,6 +206,30 @@ pub fn active_model() -> Result<(&'static str, usize)> {
     Ok((v.id, v.embed_dim))
 }
 
+/// Side of the square input the variant `EIDETIC_MODEL` selects takes, in
+/// pixels, without loading the model: the size to build a [`ModelInput`] at.
+pub fn active_input_size() -> Result<u32> {
+    Ok(current_variant()?.image_size)
+}
+
+/// A picture squashed to the model's square input, the only resize the
+/// embedder does. Building one is the costly part of preprocessing a large
+/// picture, and needs no model, so it can run on any thread.
+pub struct ModelInput(image::DynamicImage);
+
+impl ModelInput {
+    /// `img` resized to `size` x `size` with Lanczos3, keeping its colour
+    /// type ([`active_input_size`] gives `size`).
+    pub fn new(img: &image::DynamicImage, size: u32) -> Self {
+        Self(img.resize_exact(size, size, image::imageops::FilterType::Lanczos3))
+    }
+
+    /// The squashed picture.
+    pub fn image(&self) -> &image::DynamicImage {
+        &self.0
+    }
+}
+
 /// Produces L2-normalised embeddings for images and text. Variant selected
 /// via `EIDETIC_MODEL`: `so400m` (default, 1152-dim, best quality), `large`
 /// (1024-dim), or `base` (768-dim, about 3.5x cheaper per image: the CPU
@@ -290,8 +314,15 @@ impl SiglipEmbedder {
     /// Embed an already-decoded image — the entry point for video frames,
     /// which arrive from ffmpeg as pixels rather than files (ADR-0011).
     pub fn embed_image(&mut self, img: &image::DynamicImage) -> Result<Vec<f32>> {
+        self.embed_input(&ModelInput::new(img, self.variant.image_size))
+    }
+
+    /// Embed a picture already squashed to this model's input size. Gives
+    /// the same vector as [`Self::embed_image`] on the full-size picture.
+    pub fn embed_input(&mut self, input: &ModelInput) -> Result<Vec<f32>> {
+        self.check_input(input)?;
         let image_size = self.variant.image_size;
-        let pixels = preprocess_decoded(img, image_size);
+        let pixels = input_pixels(input);
         let shape = [1usize, 3, image_size as usize, image_size as usize];
         let tensor = Tensor::<f32>::from_array((shape, pixels))
             .map_err(|e| Error::Inference(format!("create tensor: {e}")))?;
@@ -321,10 +352,28 @@ impl SiglipEmbedder {
         img: &image::DynamicImage,
         as_is: &[f32],
     ) -> Result<Option<crate::orientation::SidewaysScores>> {
+        if !crate::orientation::calibrated(self.variant.id) {
+            return Ok(None);
+        }
+        // Squash to the model's square input once and turn that: the same
+        // pixels as turning first, give or take rounding, without three
+        // full-size copies of a 12-48 MP photo.
+        let input = ModelInput::new(img, self.variant.image_size);
+        self.sideways_scores_input(&input, as_is)
+    }
+
+    /// [`Self::sideways_scores`] for a picture already squashed to this
+    /// model's input size: the same scores.
+    pub fn sideways_scores_input(
+        &mut self,
+        input: &ModelInput,
+        as_is: &[f32],
+    ) -> Result<Option<crate::orientation::SidewaysScores>> {
         use crate::orientation as o;
         if !o::calibrated(self.variant.id) {
             return Ok(None);
         }
+        self.check_input(input)?;
         if self.orientation_directions.is_none() {
             let embed_all = |e: &mut Self, prompts: &[&str]| -> Result<Vec<Vec<f32>>> {
                 prompts.iter().map(|p| e.embed_text(p)).collect()
@@ -337,11 +386,7 @@ impl SiglipEmbedder {
                 o::direction(&upside_down, &upright),
             ));
         }
-        // Squash to the model's square input once and turn that: the same
-        // pixels as turning first, give or take rounding, without three
-        // full-size copies of a 12-48 MP photo.
-        let size = self.variant.image_size;
-        let small = img.resize_exact(size, size, image::imageops::FilterType::Lanczos3);
+        let small = &input.0;
         let cw = self.embed_image(&small.rotate90())?;
         let ccw = self.embed_image(&small.rotate270())?;
         let half = self.embed_image(&small.rotate180())?;
@@ -355,6 +400,20 @@ impl SiglipEmbedder {
             ccw: o::dot(&ccw, side),
             upside_down: o::dot(as_is, down) - o::dot(&half, down),
         }))
+    }
+
+    /// Refuse an input built for another variant's size.
+    fn check_input(&self, input: &ModelInput) -> Result<()> {
+        let size = self.variant.image_size;
+        if input.0.width() == size && input.0.height() == size {
+            Ok(())
+        } else {
+            Err(Error::Inference(format!(
+                "input is {}x{}, but this model takes {size}x{size}",
+                input.0.width(),
+                input.0.height()
+            )))
+        }
     }
 
     pub fn embed_text(&mut self, text: &str) -> Result<Vec<f32>> {
@@ -583,22 +642,14 @@ fn build_session(model_path: &Path, mode: Mode, coreml_cache_dir: &Path) -> Resu
         .map_err(|e| Error::ModelLoad(format!("{}: {e}", model_path.display())))
 }
 
-fn preprocess_decoded(img: &image::DynamicImage, image_size: u32) -> Vec<f32> {
-    let rgb = img
-        .resize_exact(
-            image_size,
-            image_size,
-            image::imageops::FilterType::Lanczos3,
-        )
-        .into_rgb8();
-
-    // Convert HWC -> CHW layout, normalize pixel values to [-1.0, 1.0].
-    // SigLIP 2 expects: (pixel / 255.0 - 0.5) / 0.5 per channel.
-    let size = image_size as usize;
-    let raw = rgb.as_raw(); // contiguous HWC, length 3*size*size
-    debug_assert_eq!(raw.len(), 3 * size * size);
-    let mut chw = vec![0.0f32; 3 * size * size];
-    let plane = size * size;
+/// The model's pixel tensor for `input`: 8-bit RGB in CHW layout, each value
+/// normalised to [-1.0, 1.0] as SigLIP 2 expects, (pixel / 255.0 - 0.5) / 0.5.
+fn input_pixels(input: &ModelInput) -> Vec<f32> {
+    let rgb = input.0.to_rgb8();
+    let raw = rgb.as_raw(); // contiguous HWC, length 3*w*h
+    let plane = rgb.width() as usize * rgb.height() as usize;
+    debug_assert_eq!(raw.len(), 3 * plane);
+    let mut chw = vec![0.0f32; 3 * plane];
     for i in 0..plane {
         let r = raw[3 * i] as f32;
         let g = raw[3 * i + 1] as f32;
@@ -713,48 +764,59 @@ mod tests {
     // Note: tokenize() requires a real tokenizer file and is tested end-to-end
     // by the #[ignore] integration test below (image_embedding_is_768_dim_and_normalized).
 
+    /// The model's tensor for a [`ModelInput`] equals resizing the full
+    /// picture straight to 8-bit RGB and laying it out pixel by pixel, bit
+    /// for bit, whatever the source's colour type or shape.
     #[test]
     fn preprocess_image_chw_layout_matches_naive() {
-        use image::{ImageBuffer, Rgb};
+        use image::{DynamicImage, ImageBuffer, Rgb, Rgba};
 
-        // Build a synthetic 4x4 RGB image with deterministic per-channel gradients.
-        let size = 4usize;
-        let mut img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::new(size as u32, size as u32);
-        for y in 0..size {
-            for x in 0..size {
-                img.put_pixel(
-                    x as u32,
-                    y as u32,
-                    Rgb([(x * 17) as u8, (y * 23) as u8, ((x + y) * 11) as u8]),
-                );
-            }
-        }
-
-        // Naive (old) HWC -> CHW with per-pixel get_pixel.
-        let mut naive = vec![0.0f32; 3 * size * size];
-        for y in 0..size {
-            for x in 0..size {
-                let pixel = img.get_pixel(x as u32, y as u32);
-                for c in 0..3usize {
-                    naive[c * size * size + y * size + x] = (pixel.0[c] as f32 / 255.0 - 0.5) / 0.5;
+        let (w, h) = (13u32, 9u32);
+        let rgb8 = ImageBuffer::from_fn(w, h, |x, y| {
+            Rgb([(x * 17) as u8, (y * 23) as u8, ((x + y) * 11) as u8])
+        });
+        let rgba8 = ImageBuffer::from_fn(w, h, |x, y| {
+            Rgba([
+                (x * 19) as u8,
+                (y * 7) as u8,
+                (x * y) as u8,
+                (200 + x) as u8,
+            ])
+        });
+        let rgb16 = ImageBuffer::from_fn(w, h, |x, y| {
+            Rgb([
+                (x * 4099) as u16,
+                (y * 7001) as u16,
+                ((x + y) * 2503) as u16,
+            ])
+        });
+        let sources = [
+            DynamicImage::ImageRgb8(rgb8.clone()),
+            DynamicImage::ImageRgba8(rgba8),
+            DynamicImage::ImageRgb16(rgb16),
+            // Already square and at the input size: resized all the same.
+            DynamicImage::ImageRgb8(ImageBuffer::from_fn(6, 6, |x, y| *rgb8.get_pixel(x, y))),
+        ];
+        for img in &sources {
+            for size in [4u32, 6] {
+                // The formula before the resize moved into ModelInput.
+                let s = size as usize;
+                let rgb = img
+                    .resize_exact(size, size, image::imageops::FilterType::Lanczos3)
+                    .into_rgb8();
+                let mut naive = vec![0.0f32; 3 * s * s];
+                for y in 0..s {
+                    for x in 0..s {
+                        let pixel = rgb.get_pixel(x as u32, y as u32);
+                        for c in 0..3usize {
+                            naive[c * s * s + y * s + x] = (pixel.0[c] as f32 / 255.0 - 0.5) / 0.5;
+                        }
+                    }
                 }
+                let got = input_pixels(&ModelInput::new(img, size));
+                assert_eq!(got, naive, "{:?} at {size}", img.color());
             }
         }
-
-        // New (linear) HWC -> CHW from as_raw().
-        let raw = img.as_raw();
-        let mut linear = vec![0.0f32; 3 * size * size];
-        let plane = size * size;
-        for i in 0..plane {
-            let r = raw[3 * i] as f32;
-            let g = raw[3 * i + 1] as f32;
-            let b = raw[3 * i + 2] as f32;
-            linear[i] = (r / 255.0 - 0.5) / 0.5;
-            linear[plane + i] = (g / 255.0 - 0.5) / 0.5;
-            linear[2 * plane + i] = (b / 255.0 - 0.5) / 0.5;
-        }
-
-        assert_eq!(naive, linear, "linear walk must match naive get_pixel");
     }
 
     #[test]
@@ -928,7 +990,7 @@ mod tests {
         let src = make_synthetic_heic(tmp.path(), 64, 64);
 
         let img = crate::image_io::load_oriented_image(&src).expect("decode HEIC");
-        let pixels = preprocess_decoded(&img, 224);
+        let pixels = input_pixels(&ModelInput::new(&img, 224));
         assert_eq!(pixels.len(), 3 * 224 * 224);
     }
 
