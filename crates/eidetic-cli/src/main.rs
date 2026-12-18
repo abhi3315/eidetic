@@ -1,4 +1,5 @@
 mod dupes;
+mod embed;
 mod eval;
 mod mcp;
 mod otio;
@@ -51,7 +52,7 @@ enum Command {
         /// Only measure motion for already-embedded video moments that
         /// have none (embedded before motion scoring existed, or whose
         /// companion frame failed to decode). Needs ffmpeg; loads no model
-        /// and changes no embedding.
+        /// and changes no embedding. Sequential; --jobs does not apply.
         #[arg(long)]
         backfill_motion: bool,
         /// Only score already-embedded video moments, and photos under a
@@ -59,8 +60,23 @@ enum Command {
         /// content (a picture on its side or upside down while its metadata
         /// says upright): embedded before the scores existed. Loads the
         /// embedding model, and needs ffmpeg for videos; changes no embedding.
+        /// Sequential; --jobs does not apply.
         #[arg(long, conflicts_with = "backfill_motion")]
         backfill_sideways: bool,
+        /// Assets decoded at once (photo decoding, scene detection, frame
+        /// extraction and motion) while one model embeds them. Defaults to
+        /// half the available threads, at most 8. Each worker holds one
+        /// full-size picture; scene detection is an ffmpeg decode that uses
+        /// several cores itself, so lower it on a small machine. --jobs 1
+        /// decodes one asset at a time, in the order of earlier releases; at
+        /// most 512 (tokio's blocking thread pool). The backfills stay
+        /// sequential.
+        #[arg(
+            long,
+            conflicts_with_all = ["backfill_motion", "backfill_sideways"],
+            value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=512),
+        )]
+        jobs: Option<usize>,
     },
     /// Generate missing thumbnails for previously-imported images.
     Thumbnail,
@@ -688,6 +704,7 @@ async fn main() -> anyhow::Result<()> {
         Command::Embed {
             backfill_motion,
             backfill_sideways,
+            jobs,
         } => {
             let config = Config::from_env()?;
 
@@ -704,375 +721,7 @@ async fn main() -> anyhow::Result<()> {
             if backfill_sideways {
                 return backfill_sideways_scores(&repo, &models_dir).await;
             }
-            let motion_backlog = repo
-                .fetch_motion_backlog()
-                .await
-                .context("failed to count unmeasured video moments")?
-                .len();
-            if motion_backlog > 0 {
-                eprintln!(
-                    "{motion_backlog} embedded video(s) have moments without a motion score; \
-                     `eidetic embed --backfill-motion` measures them (reels treat them as \
-                     unknown until then)."
-                );
-            }
-
-            // Resolved from EIDETIC_MODEL without loading the model: a row
-            // produced by another model is pending work, not a finished
-            // asset, and only the id — not the width — can say which is
-            // which.
-            let (model_id, _dim) = eidetic_ml::active_model()
-                .context("failed to resolve the active embedding model")?;
-            // After a model change everything is "to embed" again. Say so
-            // before the model loads, while stopping still keeps the old rows:
-            // each asset embedded replaces its row from the other model.
-            if let Err(eidetic_db::Error::ModelMismatch { active, stored }) =
-                repo.check_model(model_id).await
-            {
-                println!(
-                    "The library is embedded by {stored}; this run re-embeds it under {active}, \
-                     replacing each asset's embedding as it goes. Press Ctrl-C now to keep the \
-                     old ones, and set EIDETIC_MODEL to the variant that produced them (an id \
-                     without @revision predates pinned revisions and needs re-embedding anyway)."
-                );
-            }
-            if eidetic_ml::orientation::calibrated(model_id) {
-                let unscored = repo
-                    .fetch_sideways_backlog(model_id)
-                    .await
-                    .context("failed to count unscored video moments")?
-                    .len();
-                let photos = if eidetic_ml::orientation::photo_calibration(model_id).is_some() {
-                    repo.fetch_photo_sideways_backlog(model_id)
-                        .await
-                        .context("failed to count unscored photos")?
-                        .len()
-                } else {
-                    0
-                };
-                if unscored + photos > 0 {
-                    eprintln!(
-                        "{unscored} embedded video(s) and {photos} photo(s) have not been checked \
-                         for sideways or upside-down content; `eidetic embed --backfill-sideways` \
-                         scores them (reels cannot turn them upright until then)."
-                    );
-                }
-            }
-
-            let unembedded = repo
-                .fetch_unembedded(model_id)
-                .await
-                .context("failed to fetch unembedded assets")?;
-            let videos_unembedded = repo
-                .fetch_videos_unembedded(model_id)
-                .await
-                .context("failed to fetch unembedded videos")?;
-
-            // Videos need ffmpeg for frame extraction AND ffprobe for
-            // durations (ADR-0011) — sampling without a duration would store
-            // a lone t=0 frame and never revisit. Without either binary they
-            // are skipped loudly, not failed.
-            let ffmpeg_ok = eidetic_ingest::video::ffmpeg().is_some()
-                && eidetic_ingest::video::ffprobe().is_some();
-            if !videos_unembedded.is_empty() && !ffmpeg_ok {
-                eprintln!(
-                    "Skipping {} video(s): ffmpeg/ffprobe not found. Install ffmpeg (or set \
-                     EIDETIC_FFMPEG_PATH / EIDETIC_FFPROBE_PATH) and re-run `eidetic embed`.",
-                    videos_unembedded.len()
-                );
-            }
-            let videos_unembedded = if ffmpeg_ok {
-                videos_unembedded
-            } else {
-                Vec::new()
-            };
-
-            if unembedded.is_empty() && videos_unembedded.is_empty() {
-                println!("Nothing to do.");
-                return Ok(());
-            }
-
-            println!(
-                "Loading model (downloads ~4.3 GiB on first run; 1.4 GiB with EIDETIC_MODEL=base)…"
-            );
-
-            // Channel of (path, reply) jobs sent to the worker thread. The
-            // worker owns the embedder; the async loop sends paths and awaits
-            // results via per-job oneshot replies. Channel capacity 1 keeps
-            // the worker tightly coupled to the async loop, so no large queue
-            // of pending embeds builds up if the DB write side stalls.
-            /// A video's sampled frames (embedding + measured motion), or a
-            /// display-ready reason the whole video was skipped.
-            type FrameReply = oneshot::Sender<Result<Vec<eidetic_db::NewFrame>, String>>;
-            // The embedding, and the photo's orientation scores when the model
-            // has photo thresholds.
-            type PhotoReply = oneshot::Sender<eidetic_ml::Result<(Vec<f32>, Option<[f32; 4]>)>>;
-            enum EmbedJob {
-                Image(PathBuf, PhotoReply),
-                // Sampled timestamps (and the duration, for motion's
-                // companion frame) in, frames out. Frame extraction runs on
-                // the worker too — it is subprocess-bound, and interleaving
-                // it with inference keeps one job in flight.
-                Video(PathBuf, Vec<f64>, Option<f64>, FrameReply),
-            }
-            let (job_tx, mut job_rx) = mpsc::channel::<EmbedJob>(1);
-
-            let worker = tokio::task::spawn_blocking(move || -> eidetic_ml::Result<()> {
-                let mut embedder = eidetic_ml::SiglipEmbedder::load(&models_dir)?;
-                while let Some(job) = job_rx.blocking_recv() {
-                    // If a receiver was dropped (e.g. caller gave up), keep
-                    // serving the next job rather than aborting the worker.
-                    match job {
-                        EmbedJob::Image(path, reply) => {
-                            let scored =
-                                eidetic_ml::orientation::photo_calibration(embedder.model_id())
-                                    .is_some();
-                            let result =
-                                eidetic_ml::image_io::load_oriented_image(&path).and_then(|img| {
-                                    let v = embedder.embed_image(&img)?;
-                                    // A score that fails or is not finite
-                                    // leaves the photo unscored, never
-                                    // unembedded.
-                                    let sideways = if scored {
-                                        embedder
-                                            .sideways_scores(&img, &v)
-                                            .ok()
-                                            .flatten()
-                                            .and_then(|s| s.row())
-                                    } else {
-                                        None
-                                    };
-                                    Ok((v, sideways))
-                                });
-                            let _ = reply.send(result);
-                        }
-                        EmbedJob::Video(path, timestamps, duration, reply) => {
-                            // Frames that embedded stay embedded: a container
-                            // whose tail is unreadable (truncated file, audio
-                            // outlasting video) still contributes its good
-                            // frames. Only a video with NO usable frame is
-                            // reported as an error, and retried next run.
-                            let mut frames = Vec::with_capacity(timestamps.len());
-                            let mut first_err = None;
-                            let sdr = eidetic_ingest::video::sdr_filter(&path);
-                            for ts in timestamps {
-                                let frame =
-                                    match eidetic_ingest::video::extract_frame(&path, ts, sdr) {
-                                        // The file wedges the decoder: every
-                                        // remaining timestamp would wait out the
-                                        // same deadline.
-                                        Err(
-                                            e @ eidetic_ingest::Error::SubprocessTimeout { .. },
-                                        ) => {
-                                            first_err = first_err.or(Some(e.to_string()));
-                                            break;
-                                        }
-                                        other => other,
-                                    };
-                                let result = frame
-                                    .map_err(|e| e.to_string())
-                                    .and_then(|f| {
-                                        f.ok_or_else(|| "ffmpeg disappeared mid-run".to_string())
-                                    })
-                                    .and_then(|frame| {
-                                        let v = embedder
-                                            .embed_image(&frame)
-                                            .map_err(|e| e.to_string())?;
-                                        // An unmeasurable companion leaves
-                                        // motion NULL; it never fails the
-                                        // frame or reads as a still shot.
-                                        let motion = eidetic_ingest::motion::motion_at(
-                                            &path, &frame, ts, duration, sdr,
-                                        )
-                                        .ok()
-                                        .flatten();
-                                        // Same rule: an unscored frame is
-                                        // NULL, never a failed frame.
-                                        let sideways = match embedder
-                                            .sideways_scores(&frame, &v)
-                                        {
-                                            Ok(s) => s.and_then(|s| s.row()),
-                                            Err(e) => {
-                                                tracing::warn!(
-                                                    "sideways scoring failed at {ts:.1}s of {}: {e}",
-                                                    path.display()
-                                                );
-                                                None
-                                            }
-                                        };
-                                        Ok((v, motion, sideways))
-                                    });
-                                match result {
-                                    Ok((vector, motion, sideways)) => {
-                                        frames.push(eidetic_db::NewFrame {
-                                            ts_secs: ts,
-                                            vector,
-                                            motion,
-                                            sideways,
-                                        })
-                                    }
-                                    Err(e) => first_err = first_err.or(Some(e)),
-                                }
-                            }
-                            let _ = reply.send(match (frames.is_empty(), first_err) {
-                                (true, Some(e)) => Err(e),
-                                (_, _) => Ok(frames),
-                            });
-                        }
-                    }
-                }
-                Ok(())
-            });
-
-            let total = unembedded.len() + videos_unembedded.len();
-            println!(
-                "Found {} image(s) and {} video(s) to embed",
-                unembedded.len(),
-                videos_unembedded.len()
-            );
-
-            let mut embedded = 0u32;
-            let mut skipped = 0u32;
-            let mut failed = 0u32;
-
-            for (i, (id, path)) in unembedded.into_iter().enumerate() {
-                let (reply_tx, reply_rx) = oneshot::channel();
-                // If `send` fails, the worker died. Surface its error below.
-                if job_tx
-                    .send(EmbedJob::Image(path.clone(), reply_tx))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-                let result = reply_rx.await.context(
-                    "embed worker panicked or died mid-job; check for OOM or ONNX error above",
-                )?;
-
-                match result {
-                    Ok((emb, sideways)) => match repo.store_embedding(id, &emb, model_id).await {
-                        Ok(()) => {
-                            // Unstored scores stay in the backfill's backlog.
-                            if let Some(s) = sideways
-                                && let Err(e) = repo.store_photo_sideways(id, model_id, s).await
-                            {
-                                eprintln!("  failed to store orientation scores: {e}");
-                            }
-                            println!("[{}/{}] {}", i + 1, total, path.display());
-                            embedded += 1;
-                        }
-                        Err(e) => {
-                            // Keep going. Rows with NULL embedding are retried on the next run.
-                            eprintln!("  failed to store {}: {e}", path.display());
-                            failed += 1;
-                        }
-                    },
-                    Err(e) => {
-                        eprintln!("  skipped {}: {e}", path.display());
-                        skipped += 1;
-                    }
-                }
-            }
-
-            let images_attempted = total - videos_unembedded.len();
-            for (i, (id, path, duration)) in videos_unembedded.into_iter().enumerate() {
-                // A video imported without ffprobe has no stored duration;
-                // re-probe now and backfill the metadata while we are here.
-                let duration = match duration {
-                    Some(d) => Some(d),
-                    None => {
-                        let probe_path = path.clone();
-                        let probed = tokio::task::spawn_blocking(move || {
-                            eidetic_ingest::video::probe(&probe_path)
-                        })
-                        .await
-                        .context("probe thread panicked")?;
-                        match probed {
-                            Ok(Some(p)) => {
-                                repo.update_video_probe(
-                                    id,
-                                    p.duration_secs,
-                                    p.video_codec.as_deref(),
-                                    p.width,
-                                    p.height,
-                                )
-                                .await
-                                .context("failed to store probe metadata")?;
-                                p.duration_secs
-                            }
-                            Ok(None) => None,
-                            Err(e) => {
-                                eprintln!("  skipped {}: {e}", path.display());
-                                skipped += 1;
-                                continue;
-                            }
-                        }
-                    }
-                };
-
-                let started = std::time::Instant::now();
-                let scenes = video_scenes(&repo, id, &path).await?;
-                let timestamps = eidetic_ingest::video::embed_sample_timestamps(duration, &scenes);
-                let (reply_tx, reply_rx) = oneshot::channel();
-                if job_tx
-                    .send(EmbedJob::Video(
-                        path.clone(),
-                        timestamps,
-                        duration,
-                        reply_tx,
-                    ))
-                    .await
-                    .is_err()
-                {
-                    break;
-                }
-                let result = reply_rx.await.context(
-                    "embed worker panicked or died mid-job; check for OOM or ONNX error above",
-                )?;
-
-                match result {
-                    Ok(frames) => match repo.store_frame_embeddings(id, &frames, model_id).await {
-                        Ok(()) => {
-                            println!(
-                                "[{}/{}] {} ({} frame(s), {:.1} s)",
-                                images_attempted + i + 1,
-                                total,
-                                path.display(),
-                                frames.len(),
-                                started.elapsed().as_secs_f64()
-                            );
-                            embedded += 1;
-                        }
-                        Err(e) => {
-                            eprintln!("  failed to store {}: {e}", path.display());
-                            failed += 1;
-                        }
-                    },
-                    Err(e) => {
-                        eprintln!("  skipped {}: {e}", path.display());
-                        skipped += 1;
-                    }
-                }
-            }
-
-            // Drop the sender so the worker's `blocking_recv` returns `None`
-            // and the worker exits. Then await the worker's result so a load
-            // or panic during embed surfaces here instead of being lost.
-            drop(job_tx);
-            worker
-                .await
-                .context("embed worker thread panicked")?
-                .context("failed to load SigLIP 2 model; check your internet connection and that ~/.cache/eidetic/models is intact")?;
-
-            if failed > 0 {
-                println!(
-                    "Done. Embedded {embedded}, skipped {skipped}, failed {failed}. \
-                     Re-run `eidetic embed` to retry the failed rows."
-                );
-                std::process::exit(1);
-            } else {
-                println!("Done. Embedded {embedded}, skipped {skipped}.");
-            }
+            embed::run(repo, models_dir, jobs).await?;
         }
 
         Command::Thumbnail => {
