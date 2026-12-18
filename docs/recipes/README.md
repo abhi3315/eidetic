@@ -75,7 +75,9 @@ code and checked by a test so the two cannot drift.
    Validation lists every problem a check finds by its JSON path; malformed
    JSON, an unknown field or a wrong type is reported first, on its own.
 3. Each section searches its queries (with its `kind` and `person` filters) into
-   its own pool, sharp shots only unless that would leave it nothing.
+   its own pool, sharp shots only unless that would leave it nothing. When the
+   planner was given a scope, every one of those searches also stays inside it
+   (see [below](#scoping-a-recipe-to-a-trip-or-a-year)).
 4. Spans are filled best-first: each drop's hero span, then the first span (the
    hook), then the last, then the rest in order. A shot's value is its rank in
    its section's pool plus the section's motion and face leanings. One diversity
@@ -95,6 +97,29 @@ previews to pick from, as for prompt reels. Against a track with no stable
 tempo (narration, or music the beat tracker cannot follow) a recipe is cut in
 fixed three-second shots; voiceover mode is not used for recipes: a recipe
 describes shots by role in the music, and narration has no drops or bars.
+
+### Scoping a recipe to a trip or a year
+
+A recipe has no date or place field. The scope comes from the planner call,
+so one recipe serves every trip:
+
+```bash
+eidetic reel --recipe recipes/trip-montage.json \
+    --after 2025-03-01 --before 2025-03-15 --place Goa --audio song.mp3 -o goa.mp4
+# a recipe whose queries say {place}, like the one at the top of this page
+eidetic reel --recipe my-trip.json --param place=Goa \
+    --after 2025-03-01 --before 2025-03-15 --place Goa --audio song.mp3 -o goa.mp4
+```
+
+Over MCP, `create_reel` takes the same `after`, `before` and `place` next to
+`recipe`. Each section's queries search within the scope, combined with the
+section's own `kind` and `person`, so a `"person": "Maa"` closing finds Maa
+only in those two weeks. With too few shots in the scope, sections borrow and
+the reel shortens as on a small library. `--param place=` is something else:
+it fills `{place}` in the recipe's text and filters nothing, which is why the
+second example passes both. What the flags mean, what the project saves and
+how swaps keep to the scope is in the `--after`/`--before`/`--place` entry of
+[What works today](../../README.md#what-works-today).
 
 ## Format version 2: effects
 

@@ -131,17 +131,8 @@ enum Command {
         #[arg(long)]
         person: Option<String>,
 
-        /// Only assets taken on/after this date (YYYY-MM-DD).
-        #[arg(long)]
-        after: Option<String>,
-
-        /// Only assets taken before this date (YYYY-MM-DD, exclusive).
-        #[arg(long)]
-        before: Option<String>,
-
-        /// Only assets whose place/state/country matches this substring.
-        #[arg(long)]
-        place: Option<String>,
+        #[command(flatten)]
+        scope: ScopeArgs,
 
         /// Only this kind of asset: image or video.
         #[arg(long)]
@@ -150,10 +141,18 @@ enum Command {
     /// Cut a short reel from the library for a prompt (needs ffmpeg).
     /// Every render writes a project file next to the output; `reel edit`
     /// mutates it.
+    ///
+    /// --after, --before and --place limit every search the plan makes,
+    /// the prompt's or each recipe section's (with the section's own kind
+    /// and person). The scope is saved in the project file, and
+    /// `reel edit --swap` searches within it.
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Reel {
         #[command(subcommand)]
         action: Option<ReelAction>,
+
+        #[command(flatten)]
+        scope: ScopeArgs,
 
         /// What the reel is about, e.g. "sunset at the beach". Not used with
         /// --recipe, whose sections carry their own queries.
@@ -166,7 +165,8 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         recipe: Option<PathBuf>,
 
-        /// A recipe parameter: --param place=Rishikesh. Repeatable.
+        /// A recipe parameter: --param place=Rishikesh. Repeatable. It only
+        /// fills the recipe's text; --place limits what the searches find.
         #[arg(long = "param", value_name = "NAME=VALUE", requires = "recipe")]
         params: Vec<String>,
 
@@ -302,6 +302,34 @@ enum Command {
         #[command(subcommand)]
         action: EngineAction,
     },
+}
+
+/// The date window and place `search` and `reel` limit their searches to
+/// (see [`project::Scope`]).
+#[derive(clap::Args)]
+struct ScopeArgs {
+    /// Only assets taken on/after this date (YYYY-MM-DD).
+    #[arg(long)]
+    after: Option<String>,
+
+    /// Only assets taken before this date (YYYY-MM-DD, exclusive).
+    #[arg(long)]
+    before: Option<String>,
+
+    /// Only assets whose place/state/country matches this substring.
+    #[arg(long)]
+    place: Option<String>,
+}
+
+impl ScopeArgs {
+    fn parse(self) -> anyhow::Result<project::Scope> {
+        project::Scope::parse(
+            self.after.as_deref(),
+            self.before.as_deref(),
+            self.place,
+            "--",
+        )
+    }
 }
 
 #[derive(Subcommand)]
@@ -1613,7 +1641,9 @@ async fn main() -> anyhow::Result<()> {
             variations,
             engine,
             dry_run,
+            scope,
         } => {
+            let scope = scope.parse()?;
             // clap excuses `requires` here once the prompt is present, so
             // check by hand: parameters without a recipe would vanish.
             anyhow::ensure!(
@@ -1681,8 +1711,10 @@ async fn main() -> anyhow::Result<()> {
                 min_sharpness,
                 variations,
                 engine,
+                scope,
             };
-            let projects = project::plan_projects(&spec, &config).await?;
+            let embed = project::siglip(config.paths.models_cache.clone());
+            let projects = project::plan_projects(&spec, &config, &embed).await?;
             // Previews trade pixels for speed and land beside the output
             // (reel.v1.preview.mp4); the project files keep the real
             // geometry and output so the winner re-renders full-res.
@@ -2313,9 +2345,7 @@ async fn main() -> anyhow::Result<()> {
             fields,
             json,
             person,
-            after,
-            before,
-            place,
+            scope,
             kind,
         } => {
             // Validate fields early to fail fast before any model loading.
@@ -2329,6 +2359,9 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
             }
+            let filters = scope
+                .parse()?
+                .filters(person, project::parse_kind(kind, "--kind")?);
 
             let config = Config::from_env()?;
             let pool = eidetic_db::connect(&config)
@@ -2339,46 +2372,11 @@ async fn main() -> anyhow::Result<()> {
             // would otherwise download it just to be told to re-embed.
             repo.check_model(eidetic_ml::active_model()?.0).await?;
 
-            let models_dir = config.paths.models_cache.clone();
-            let query_clone = query.clone();
-            let (model_id, query_emb) = tokio::task::spawn_blocking(
-                move || -> eidetic_ml::Result<(&'static str, Vec<f32>)> {
-                    let mut embedder = eidetic_ml::SiglipEmbedder::load(&models_dir)?;
-                    Ok((embedder.model_id(), embedder.embed_text(&query_clone)?))
-                },
-            )
-            .await
-            .context("embedder thread panicked")?
-            .context("text embedding failed; check your internet connection and that the SigLIP 2 model is downloaded")?;
-
-            let parse_day =
-                |s: &str, label: &str| -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
-                    let date = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
-                        .with_context(|| format!("invalid --{label} {s:?}, expected YYYY-MM-DD"))?;
-                    Ok(chrono::DateTime::from_naive_utc_and_offset(
-                        date.and_hms_opt(0, 0, 0).expect("midnight exists"),
-                        chrono::Utc,
-                    ))
-                };
-            if let Some(k) = &kind
-                && k != "image"
-                && k != "video"
-            {
-                anyhow::bail!("invalid --kind {k:?}; valid values: image, video");
-            }
-            let filters = eidetic_db::SearchFilters {
-                person,
-                after: after
-                    .as_deref()
-                    .map(|s| parse_day(s, "after"))
-                    .transpose()?,
-                before: before
-                    .as_deref()
-                    .map(|s| parse_day(s, "before"))
-                    .transpose()?,
-                place,
-                kind,
-            };
+            let embed = project::siglip(config.paths.models_cache.clone());
+            let (model_id, embs) = project::embed_texts(&embed, vec![query.clone()])
+                .await?
+                .context("text embedding failed; check your internet connection and that the SigLIP 2 model is downloaded")?;
+            let query_emb = embs.concat();
 
             let results = repo
                 .search(&query, query_emb.as_slice(), model_id, limit, &filters)
@@ -2634,7 +2632,8 @@ async fn reel_edit(
     if !dry_run {
         engine.check_installed(&config.paths.cache_dir)?;
     }
-    let notes = project::apply_ops(&mut proj, &ops, &config).await?;
+    let embed = project::siglip(config.paths.models_cache.clone());
+    let notes = project::apply_ops(&mut proj, &ops, &config, &embed).await?;
     // What renders the edited project (effects may have come or gone), so
     // a render that would be refused saves nothing either.
     let engine = if dry_run {
