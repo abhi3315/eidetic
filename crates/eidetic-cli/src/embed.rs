@@ -381,8 +381,9 @@ enum Embedded {
 /// Embed `assets`, decoded on `settings.jobs` workers through `media`, on the
 /// one model `load` gives, storing each asset as soon as it is done. Returns
 /// once every asset is done, or the error that stopped the run (the model
-/// failed to load or died, or a database error before an asset decoded)
-/// after storing what had finished.
+/// failed to load or died, or a database error before an asset decoded).
+/// Assets stored before the error stay stored; those still in flight are
+/// left pending, whole, for the next run.
 pub(crate) async fn pipeline<D: Media, M: Model>(
     repo: Arc<AssetsRepo>,
     assets: Vec<Asset>,
