@@ -391,6 +391,44 @@ of a drop gets one each.
   `eidetic reel edit <project> --remove-effect N`), or `swap` its slot,
   and render again.
 
+## Scope a reel to a trip or a year
+
+When the user asks for "Goa last March" or "our 2025", don't hope the
+prompt finds it: scope the plan. `create_reel` takes `after` and `before`
+(YYYY-MM-DD) and `place` (part of a place, state or country name); on the
+CLI they are `eidetic reel --after … --before … --place …`, the same flags
+and meaning as `eidetic search`.
+
+- A year: `after: "2025-01-01"`, `before: "2026-01-01"`. `before` is
+  exclusive, so the window is every day up to the 31st.
+- A trip: its first day, the day after its last, and its place:
+  `after: "2025-03-01"`, `before: "2025-03-15"`, `place: "Goa"`. Scout the
+  dates first with `search_library` and the same three parameters.
+- `place` limits what the searches find. A recipe's `params.place` (CLI
+  `--param place=`), for a recipe that declares one, only fills the
+  recipe's text; pass both for such a recipe.
+
+Every search the plan makes uses the scope: the prompt's, each recipe
+section's (together with its own `kind` and `person`), the narration's. The
+project saves it; the cut list returns it as `scope` (the CLI prints a
+`Scope:` line under the cut list's title). A `swap` searches within it, so
+it can't bring in a shot from another year. No op changes it: to widen or
+move the window, plan a new reel.
+
+A scope nothing in the library falls inside is refused naming it, before
+any model loads. A scope with too few shots plans like a small library
+does: shots repeat (`similar_to`), the reel can come out shorter, and the
+error for a swap or plan that finds nothing names the scope. Those repeats
+show in the cut list, not in `notes`, so check `similar_to` and tell the
+human the scope is thin rather than the library.
+
+Two things the dates can't do. An undated asset counts by the day it was
+imported, so a scope around the import day takes in every undated shot.
+Photo times are camera-local and video times UTC
+([#99](https://github.com/abhi3315/eidetic/issues/99)), so a day boundary
+can be a few hours off: give a trip a day of margin on each side when its
+edges matter.
+
 ## Editing conventions
 
 - **One look for the whole reel.** Phone clips rarely match; `look` grades

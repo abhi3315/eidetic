@@ -243,8 +243,23 @@ fn edit_reel_descriptions_state_the_contract_the_tests_check() {
         "set_effect_params",
         "At most one effect per slot",
         "refused naming the effect",
+        "A swap searches within the project's saved scope",
+        "no op changes the scope",
     ] {
         assert!(edit.contains(claim), "edit_reel description lost {claim:?}");
+    }
+    let plan = describe("create_reel");
+    for claim in [
+        "after and before (YYYY-MM-DD, before exclusive) and place",
+        "every search the plan makes uses them",
+        "saved in the project and returned as scope",
+        "refused naming it",
+        "Photo times are camera-local and video times UTC",
+    ] {
+        assert!(
+            plan.contains(claim),
+            "create_reel description lost {claim:?}"
+        );
     }
     assert!(describe("render").contains("reel.mp4 → reel.preview.mp4"));
     assert!(describe("render").contains("hyperframes when the project has effects"));
@@ -6091,4 +6106,261 @@ fn a_recipes_orientation_sizes_the_reel_unless_the_caller_gives_one() {
         let project = saved(Path::new(p["project"].as_str().unwrap()));
         assert_eq!(project["frame"], json!("auto"), "{args}");
     }
+}
+
+/// create_reel plans within after/before and saves the scope in the project
+/// and its cut list. The synthetic media carry no capture date, so they
+/// count by their import time: today, inside a window a day either side.
+#[test]
+fn create_reel_saves_the_scope_it_planned_within() {
+    let Some(models) = plan_setup() else {
+        return;
+    };
+    let home = scratch();
+    let dir = home.path();
+    recipe_library(dir, &models);
+    let today = chrono::Utc::now().date_naive();
+    let (after, before) = (
+        (today - chrono::Days::new(1)).to_string(),
+        (today + chrono::Days::new(2)).to_string(),
+    );
+    let mut mcp = Mcp::start_env(dir, &[], &[("EIDETIC_MODELS_CACHE", models.as_path())]);
+    let output = dir.join("scoped.mp4");
+    let out = mcp
+        .call(
+            "create_reel",
+            json!({"prompt": "a colourful pattern", "duration": 6, "output": output,
+                   "after": after, "before": before}),
+        )
+        .unwrap();
+    let want = json!({"after": after, "before": before});
+    let p = &out["projects"][0];
+    assert_eq!(p["scope"], want, "{out}");
+    assert!(!p["slots"].as_array().unwrap().is_empty(), "{out}");
+    assert_eq!(saved(&output.with_extension("eidetic.json"))["scope"], want);
+}
+
+// ---------------------------------------------------------------------------
+// Reel scope (--after / --before / --place)
+// ---------------------------------------------------------------------------
+
+/// `search` and `reel` (prompt or recipe) refuse a bad date or an empty
+/// window with one message, before any library or model is touched.
+#[test]
+fn search_and_reel_refuse_a_bad_scope_alike_before_any_model() {
+    let home = scratch();
+    let dir = home.path();
+    let recipe = repo_recipe("trip-montage.json");
+    let recipe = recipe.to_str().unwrap();
+    for (scope, want) in [
+        (
+            vec!["--after", "2025-13-01"],
+            "invalid --after \"2025-13-01\", expected YYYY-MM-DD",
+        ),
+        (
+            vec!["--before", "2025-01-01", "--after", "2025-03-01"],
+            "--before 2025-01-01 must be later than --after 2025-03-01; the date window is empty",
+        ),
+    ] {
+        for command in [
+            vec!["search", "x"],
+            vec!["reel", "x", "--dry-run"],
+            vec!["reel", "--recipe", recipe, "--dry-run"],
+        ] {
+            let args: Vec<&str> = command.iter().chain(&scope).copied().collect();
+            let out = eidetic(dir, &args);
+            assert!(!out.status.success(), "{args:?}");
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains(want), "{args:?}: {err}");
+        }
+    }
+    assert_no_model_touched(dir);
+    assert!(!dir.join("eidetic.db").exists());
+}
+
+/// A scope nothing in the library falls inside fails the plan naming it,
+/// for a prompt and for a recipe, with no model loaded.
+#[test]
+fn a_reel_scoped_to_nothing_fails_naming_the_scope() {
+    let home = scratch();
+    let dir = home.path();
+    seed_mixed_library(dir);
+    let recipe = repo_recipe("trip-montage.json");
+    let scope = [
+        "--after",
+        "2000-01-01",
+        "--before",
+        "2000-02-01",
+        "--place",
+        "Goa",
+    ];
+    for command in [
+        vec!["reel", "beach", "--dry-run"],
+        vec!["reel", "--recipe", recipe.to_str().unwrap(), "--dry-run"],
+    ] {
+        let args: Vec<&str> = command.iter().chain(&scope).copied().collect();
+        let out = eidetic(dir, &args);
+        assert!(!out.status.success(), "{args:?}");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains(
+                "nothing in the library is within the scope (taken on or after 2000-01-01 and \
+                 before 2000-02-01, place matching \"Goa\"); nothing was planned"
+            ),
+            "{args:?}: {err}"
+        );
+    }
+    assert_no_model_touched(dir);
+}
+
+/// `four_photos` with `scope` written into the file, as a scoped plan
+/// saves it.
+fn scoped_photos(dir: &Path, scope: Value) -> PathBuf {
+    let project = four_photos(dir);
+    let mut v = saved(&project);
+    v["scope"] = scope;
+    std::fs::write(&project, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    project
+}
+
+/// The cut list's header names a saved scope on the line after its title,
+/// and an edit keeps it; an unscoped project prints and saves none.
+#[test]
+fn reel_edit_prints_the_scope_and_keeps_it() {
+    let home = scratch();
+    let dir = home.path();
+    let goa = json!({"after": "2025-03-01", "before": "2025-04-01", "place": "Goa"});
+    for scope in [Some(goa), None] {
+        let project = match &scope {
+            Some(s) => scoped_photos(dir, s.clone()),
+            None => four_photos(dir),
+        };
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_eidetic"));
+        cmd.args(["reel", "edit"])
+            .arg(&project)
+            .args(["--pin", "1", "--dry-run"]);
+        hermetic(&mut cmd, dir);
+        let out = cmd.output().expect("run eidetic reel edit");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let lines: Vec<&str> = stdout.lines().collect();
+        let title = lines
+            .iter()
+            .position(|l| l.starts_with("Cut list for"))
+            .expect("a cut list");
+        match &scope {
+            Some(s) => {
+                assert_eq!(
+                    lines[title + 1],
+                    "Scope: taken on or after 2025-03-01 and before 2025-04-01, place matching \
+                     \"Goa\"",
+                    "{stdout}"
+                );
+                assert_eq!(&saved(&project)["scope"], s);
+            }
+            None => {
+                assert!(!stdout.contains("Scope:"), "{stdout}");
+                assert!(saved(&project).get("scope").is_none());
+            }
+        }
+    }
+    assert_no_model_touched(dir);
+}
+
+/// create_reel takes after/before/place: a bad date or an empty window is
+/// refused with search_library's wording, and a scope nothing falls inside
+/// fails naming it, all before any model loads.
+#[test]
+fn create_reel_takes_a_scope_and_refuses_bad_ones() {
+    let home = scratch();
+    let dir = home.path();
+    seed_mixed_library(dir);
+    let mut mcp = Mcp::start(dir);
+    let out_dir = dir.join("out");
+    std::fs::create_dir_all(&out_dir).unwrap();
+    let output = out_dir.join("reel.mp4");
+    for (scope, want) in [
+        (
+            json!({"after": "2025-13-01"}),
+            "invalid after \"2025-13-01\", expected YYYY-MM-DD",
+        ),
+        (
+            json!({"after": "2025-03-01", "before": "2025-01-01"}),
+            "before 2025-01-01 must be later than after 2025-03-01; the date window is empty",
+        ),
+        (
+            json!({"after": "2000-01-01", "before": "2000-02-01", "place": "Goa"}),
+            "nothing in the library is within the scope (taken on or after 2000-01-01 and \
+             before 2000-02-01, place matching \"Goa\"); nothing was planned",
+        ),
+    ] {
+        let with_scope = |mut args: Value| {
+            let o = args.as_object_mut().unwrap();
+            o.extend(scope.as_object().unwrap().clone());
+            args
+        };
+        let err = mcp
+            .call(
+                "create_reel",
+                with_scope(json!({"prompt": "beach", "output": output})),
+            )
+            .unwrap_err();
+        assert!(err.contains(want), "{scope}: {err}");
+        // search_library parses dates the same way, in the same words.
+        if scope.get("place").is_none() {
+            let err = mcp
+                .call("search_library", with_scope(json!({"query": "beach"})))
+                .unwrap_err();
+            assert!(err.contains(want), "{scope}: {err}");
+        }
+    }
+    drop(mcp);
+    assert!(listing(&out_dir).is_empty(), "{:?}", listing(&out_dir));
+    assert_no_model_touched(dir);
+}
+
+/// edit_reel's cut list carries a saved scope (null without one), and a
+/// swap on a project whose scope nothing in the library falls inside is
+/// refused naming it, changing nothing and loading no model.
+#[test]
+fn edit_reel_swaps_within_the_saved_scope() {
+    let home = scratch();
+    let dir = home.path();
+    seed_mixed_library(dir);
+    let mut mcp = Mcp::start(dir);
+
+    let project = four_photos(dir);
+    let out = mcp
+        .call("edit_reel", json!({"project": project, "ops": []}))
+        .unwrap();
+    assert!(out["scope"].is_null(), "{out}");
+
+    let scope = json!({"after": "2000-01-01", "before": "2000-02-01", "place": "Goa"});
+    let project = scoped_photos(dir, scope.clone());
+    let out = mcp
+        .call("edit_reel", json!({"project": project, "ops": []}))
+        .unwrap();
+    assert_eq!(out["scope"], scope);
+
+    let before = std::fs::read(&project).unwrap();
+    let err = mcp
+        .call(
+            "edit_reel",
+            json!({"project": project, "ops": [{"op": "swap", "slot": 1, "query": "beach"}]}),
+        )
+        .unwrap_err();
+    assert!(
+        err.contains(
+            "nothing in the library is within the scope (taken on or after 2000-01-01 and \
+             before 2000-02-01, place matching \"Goa\"); nothing was changed"
+        ),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(&project).unwrap(), before);
+    drop(mcp);
+    assert_no_model_touched(dir);
 }

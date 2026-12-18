@@ -22,7 +22,8 @@ use std::path::{Path, PathBuf};
 /// [`format_for`] its effects, else 2 with a mid-track start, else 1), so
 /// older builds keep reading every project that means the same to them and
 /// refuse the ones they would mis-render. A new effect kind bumps it, so a build that does not know
-/// the kind says the project is newer rather than unreadable.
+/// the kind says the project is newer rather than unreadable. `scope` needs no
+/// bump: it changes what swaps search, not what renders.
 const VERSION: u32 = 7;
 
 /// The oldest project format that holds an effect of `kind`. The match is
@@ -147,6 +148,178 @@ pub struct ReelProject {
     /// a recipe with fields this build does not know still loads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipe: Option<serde_json::Value>,
+    /// The date window and place every search of the plan was limited to;
+    /// swaps search within it too. Empty = the whole library.
+    #[serde(default, skip_serializing_if = "Scope::is_empty")]
+    pub scope: Scope,
+}
+
+/// The part of the library a reel is cut from: assets taken on or after
+/// `after` and before `before` (midnight UTC; an undated asset counts by its
+/// import time), whose place, state or country contains `place`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Scope {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<chrono::NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<chrono::NaiveDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+}
+
+impl Scope {
+    /// Parse the scope a search or reel was given. `prefix` spells the
+    /// names in errors the way the caller's surface does: `"--"` for the
+    /// CLI's flags, `""` for MCP's parameters.
+    pub fn parse(
+        after: Option<&str>,
+        before: Option<&str>,
+        place: Option<String>,
+        prefix: &str,
+    ) -> Result<Scope> {
+        let day = |s: &str, name: &str| {
+            chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                .with_context(|| format!("invalid {prefix}{name} {s:?}, expected YYYY-MM-DD"))
+        };
+        let scope = Scope {
+            after: after.map(|s| day(s, "after")).transpose()?,
+            before: before.map(|s| day(s, "before")).transpose()?,
+            // A trailing space would pass the check and then match nothing.
+            place: place.map(|p| p.trim().to_string()),
+        };
+        scope.check(prefix)?;
+        Ok(scope)
+    }
+
+    /// Refuse an empty date window or an empty place, named as in
+    /// [`parse`](Self::parse).
+    pub fn check(&self, prefix: &str) -> Result<()> {
+        if let (Some(a), Some(b)) = (self.after, self.before) {
+            anyhow::ensure!(
+                b > a,
+                "{prefix}before {b} must be later than {prefix}after {a}; the date window is empty"
+            );
+        }
+        if let Some(p) = &self.place {
+            anyhow::ensure!(
+                !p.trim().is_empty(),
+                "{prefix}place is empty; give part of a place, state or country name"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.after.is_none() && self.before.is_none() && self.place.is_none()
+    }
+
+    /// The search filters for this scope combined with a search's own
+    /// person and kind.
+    pub fn filters(
+        &self,
+        person: Option<String>,
+        kind: Option<String>,
+    ) -> eidetic_db::SearchFilters {
+        let midnight = |d: chrono::NaiveDate| {
+            DateTime::from_naive_utc_and_offset(
+                d.and_hms_opt(0, 0, 0).expect("midnight exists"),
+                Utc,
+            )
+        };
+        eidetic_db::SearchFilters {
+            person,
+            after: self.after.map(midnight),
+            before: self.before.map(midnight),
+            place: self.place.clone(),
+            kind,
+        }
+    }
+
+    /// `" within the scope (…)"`, or nothing for the whole library: the
+    /// suffix every "nothing matched" message carries.
+    pub fn within(&self) -> String {
+        if self.is_empty() {
+            String::new()
+        } else {
+            format!(" within the scope ({self})")
+        }
+    }
+}
+
+impl std::fmt::Display for Scope {
+    /// `taken on or after 2025-03-01 and before 2025-04-01, place matching "Goa"`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let dates = match (self.after, self.before) {
+            (Some(a), Some(b)) => Some(format!("taken on or after {a} and before {b}")),
+            (Some(a), None) => Some(format!("taken on or after {a}")),
+            (None, Some(b)) => Some(format!("taken before {b}")),
+            (None, None) => None,
+        };
+        let place = self.place.as_ref().map(|p| format!("place matching {p:?}"));
+        let parts: Vec<String> = dates.into_iter().chain(place).collect();
+        f.write_str(&parts.join(", "))
+    }
+}
+
+/// A search's asset kind, `image` or `video`; `name` spells the parameter
+/// in the refusal (`--kind` on the CLI, `kind` over MCP).
+pub fn parse_kind(kind: Option<String>, name: &str) -> Result<Option<String>> {
+    if let Some(k) = &kind
+        && k != "image"
+        && k != "video"
+    {
+        anyhow::bail!("invalid {name} {k:?}; valid values: image, video");
+    }
+    Ok(kind)
+}
+
+/// When a scope is set and no asset in the library falls inside it, refuse
+/// with `then` (what the refusal left undone), so the caller loads no model
+/// for a search that cannot find anything.
+async fn require_in_scope(repo: &AssetsRepo, scope: &Scope, then: &str) -> Result<()> {
+    if scope.is_empty() {
+        return Ok(());
+    }
+    // A hand-edited project may hold a reversed window.
+    scope.check("scope.")?;
+    let ids = repo
+        .fetch_filtered_ids(&scope.filters(None, None))
+        .await
+        .context("failed to look up the scope")?;
+    anyhow::ensure!(
+        ids.is_some_and(|ids| !ids.is_empty()),
+        "nothing in the library is within the scope ({scope}); {then}"
+    );
+    Ok(())
+}
+
+/// Embeds text queries, returning the model's id with one vector per text.
+/// The planner and swaps take one so tests can stand in for SigLIP.
+pub type TextEmbedder = std::sync::Arc<
+    dyn Fn(Vec<String>) -> eidetic_ml::Result<(&'static str, Vec<Vec<f32>>)> + Send + Sync,
+>;
+
+/// SigLIP from `models_dir`, loaded afresh for each batch of texts.
+pub fn siglip(models_dir: PathBuf) -> TextEmbedder {
+    std::sync::Arc::new(move |texts: Vec<String>| {
+        let mut e = eidetic_ml::SiglipEmbedder::load(&models_dir)?;
+        let embs = texts
+            .iter()
+            .map(|t| e.embed_text(t))
+            .collect::<eidetic_ml::Result<_>>()?;
+        Ok((e.model_id(), embs))
+    })
+}
+
+/// Run `embed` over `texts` off the async executor.
+pub(crate) async fn embed_texts(
+    embed: &TextEmbedder,
+    texts: Vec<String>,
+) -> Result<eidetic_ml::Result<(&'static str, Vec<Vec<f32>>)>> {
+    let embed = std::sync::Arc::clone(embed);
+    tokio::task::spawn_blocking(move || embed(texts))
+        .await
+        .context("embedder thread panicked")
 }
 
 fn is_zero(x: &f64) -> bool {
@@ -383,6 +556,7 @@ impl ReelProject {
             slots,
             effects: Vec::new(),
             recipe: None,
+            scope: Scope::default(),
         }
     }
 
@@ -395,6 +569,9 @@ impl ReelProject {
             self.total_secs(),
             self.slots.len()
         );
+        if !self.scope.is_empty() {
+            println!("Scope: {}", self.scope);
+        }
         // An invalid frame style marks nothing; rendering names the error.
         let fit = reel::Fit::parse(&self.frame, self.height > self.width).ok();
         for (i, slot) in self.slots.iter().enumerate() {
@@ -896,6 +1073,8 @@ pub struct ReelSpec {
     /// The engine the reel will render with: a recipe's effects are placed
     /// only when it can draw them.
     pub engine: reel::Engine,
+    /// Limits every search the plan makes; saved in the project.
+    pub scope: Scope,
 }
 
 impl ReelSpec {
@@ -1016,10 +1195,12 @@ async fn analyze_track(
 /// `<output>.vN.mp4`. Each comes with its plan notes: that a size given
 /// overrode the recipe's orientation, how many slots still do not fill the
 /// frame (see [`reel::fill_note`]), and where each effect a recipe asked
-/// for went or why it was not placed.
+/// for went or why it was not placed. Every search runs within
+/// `spec.scope`, and the queries are embedded by `embed`.
 pub async fn plan_projects(
     spec: &ReelSpec,
     config: &Config,
+    embed: &TextEmbedder,
 ) -> Result<Vec<(ReelProject, Vec<String>)>> {
     let repo = AssetsRepo::new(
         eidetic_db::connect(config)
@@ -1029,20 +1210,17 @@ pub async fn plan_projects(
     // Before the model loads: a library embedded by another model would
     // otherwise download it just to be told to re-embed.
     repo.check_model(eidetic_ml::active_model()?.0).await?;
+    require_in_scope(&repo, &spec.scope, "nothing was planned").await?;
     if let Some(recipe) = &spec.recipe {
-        return plan_recipe(spec, recipe, config, repo).await;
+        return plan_recipe(spec, recipe, config, repo, embed).await;
     }
     let (size, _) = crate::recipe::frame_size(None, spec.size);
-    let models_dir = config.paths.models_cache.clone();
-    let prompt = spec.prompt.clone();
-    let (model_id, query_emb) =
-        tokio::task::spawn_blocking(move || -> eidetic_ml::Result<(&'static str, Vec<f32>)> {
-            let mut embedder = eidetic_ml::SiglipEmbedder::load(&models_dir)?;
-            Ok((embedder.model_id(), embedder.embed_text(&prompt)?))
-        })
-        .await
-        .context("embedder thread panicked")?
+    let within = spec.scope.within();
+    let (model_id, embs) = embed_texts(embed, vec![spec.prompt.clone()])
+        .await?
         .context("text embedding failed")?;
+    // One text, so one vector.
+    let query_emb = embs.concat();
 
     let results = repo
         .search(
@@ -1050,7 +1228,7 @@ pub async fn plan_projects(
             query_emb.as_slice(),
             model_id,
             reel::candidate_pool(spec.duration),
-            &eidetic_db::SearchFilters::default(),
+            &spec.scope.filters(None, None),
         )
         .await
         .context("search failed")?;
@@ -1160,20 +1338,10 @@ pub async fn plan_projects(
     if let Some(segments) = &voiceover_segments {
         let spans = reel::speech_spans(segments, 2.5, 8.0, total);
         let texts: Vec<String> = spans.iter().map(|s| s.2.clone()).collect();
-        let models_dir = config.paths.models_cache.clone();
-        let (model_id, embs) = tokio::task::spawn_blocking(
-            move || -> eidetic_ml::Result<(&'static str, Vec<Vec<f32>>)> {
-                let mut e = eidetic_ml::SiglipEmbedder::load(&models_dir)?;
-                let embs = texts
-                    .iter()
-                    .map(|t| e.embed_text(t))
-                    .collect::<eidetic_ml::Result<_>>()?;
-                Ok((e.model_id(), embs))
-            },
-        )
-        .await
-        .context("embedder thread panicked")?
-        .context("failed to embed narration")?;
+        let (model_id, embs) = embed_texts(embed, texts)
+            .await?
+            .context("failed to embed narration")?;
+        let filters = spec.scope.filters(None, None);
 
         let mut pairs = Vec::with_capacity(spans.len());
         let mut prev: Option<eidetic_core::AssetId> = None;
@@ -1181,13 +1349,7 @@ pub async fn plan_projects(
         let mut placed: Vec<reel::MomentRef> = Vec::new();
         for ((start, end, text), emb) in spans.iter().zip(&embs) {
             let hits = repo
-                .search(
-                    text,
-                    emb,
-                    model_id,
-                    5,
-                    &eidetic_db::SearchFilters::default(),
-                )
+                .search(text, emb, model_id, 5, &filters)
                 .await
                 .context("voiceover search failed")?;
             // Only this span's hits are new; placed moments are loaded.
@@ -1231,10 +1393,10 @@ pub async fn plan_projects(
                 None => reel::plan(&pool, total, &config.paths.library_dir, &scenes, &signals),
             };
             reel::restyle(&mut slots, v - 1);
-            finish_slots(&repo, model_id, &mut slots, &results).await?;
+            finish_slots(&repo, model_id, &mut slots, &results, &within).await?;
             anyhow::ensure!(
                 !slots.is_empty(),
-                "nothing in the library matches {:?} confidently enough for a reel",
+                "nothing in the library matches {:?}{within} confidently enough for a reel",
                 spec.prompt
             );
             let mut project = ReelProject::new(
@@ -1248,6 +1410,7 @@ pub async fn plan_projects(
             );
             project.audio_start = audio_start;
             project.look = spec.look.unwrap_or_default();
+            project.scope = spec.scope.clone();
             let notes = reel::fill_note(&project.slots, fit, size)
                 .into_iter()
                 .collect();
@@ -1264,7 +1427,7 @@ pub async fn plan_projects(
             focus.extend(framing_focus(config, &repo, &chosen).await?);
             scenes.extend(fetch_scenes(&repo, &chosen).await?);
             let mut slots = reel::plan_assigned(pairs, &config.paths.library_dir, &scenes, &focus);
-            finish_slots(&repo, model_id, &mut slots, &chosen).await?;
+            finish_slots(&repo, model_id, &mut slots, &chosen, &within).await?;
             slots
         }
         (None, Some(g)) => reel::plan_synced(
@@ -1285,11 +1448,11 @@ pub async fn plan_projects(
         ),
     };
     if voiceover_pairs.is_none() {
-        finish_slots(&repo, model_id, &mut slots, &results).await?;
+        finish_slots(&repo, model_id, &mut slots, &results, &within).await?;
     }
     anyhow::ensure!(
         !slots.is_empty(),
-        "nothing in the library matches {:?} confidently enough for a reel",
+        "nothing in the library matches {:?}{within} confidently enough for a reel",
         spec.prompt
     );
 
@@ -1304,6 +1467,7 @@ pub async fn plan_projects(
     );
     project.audio_start = audio_start;
     project.look = spec.look.unwrap_or_default();
+    project.scope = spec.scope.clone();
     // Only the choosers that defer misfits can say none was left to use.
     let notes = match voiceover_pairs {
         Some(_) => Vec::new(),
@@ -1512,14 +1676,17 @@ fn place_recipe_effects(
 /// pool, and [`reel::plan_sections`] fills the spans — the drops' heroes,
 /// then the opening and closing shots, then the rest — with one diversity
 /// rule across the whole reel. A narration track (no stable tempo) gets the
-/// fixed-length cut: recipes are planned against music or silence.
+/// fixed-length cut: recipes are planned against music or silence. Each
+/// section searches within `spec.scope` as well as its own kind and person.
 async fn plan_recipe(
     spec: &ReelSpec,
     use_: &RecipeUse,
     config: &Config,
     repo: AssetsRepo,
+    embed: &TextEmbedder,
 ) -> Result<Vec<(ReelProject, Vec<String>)>> {
     use crate::recipe::{EffectAsk, Kind};
+    let within = spec.scope.within();
     let sections = crate::recipe::plan(&use_.recipe, &use_.params)?;
     let (size, size_note) = crate::recipe::frame_size(Some(&use_.recipe), spec.size);
     let fit = reel::Fit::parse(&spec.frame, size.1 > size.0)?;
@@ -1584,21 +1751,9 @@ async fn plan_recipe(
         .iter()
         .flat_map(|&k| sections[k].queries.iter().cloned())
         .collect();
-    let models_dir = config.paths.models_cache.clone();
-    let to_embed = queries.clone();
-    let (model_id, embeddings) = tokio::task::spawn_blocking(
-        move || -> eidetic_ml::Result<(&'static str, Vec<Vec<f32>>)> {
-            let mut e = eidetic_ml::SiglipEmbedder::load(&models_dir)?;
-            let v = to_embed
-                .iter()
-                .map(|q| e.embed_text(q))
-                .collect::<eidetic_ml::Result<_>>()?;
-            Ok((e.model_id(), v))
-        },
-    )
-    .await
-    .context("embedder thread panicked")?
-    .context("failed to embed the recipe's queries")?;
+    let (model_id, embeddings) = embed_texts(embed, queries)
+        .await?
+        .context("failed to embed the recipe's queries")?;
 
     // One pool per section: its queries' hits merged (an asset found by
     // several keeps its best score and moment), best first, sharp ones only
@@ -1614,15 +1769,14 @@ async fn plan_recipe(
             .map(|(sp, _)| sp.end - sp.start)
             .sum();
         let per_query = reel::candidate_pool(secs).div_ceil(s.queries.len() as u32) + 5;
-        let filters = eidetic_db::SearchFilters {
-            person: s.person.clone(),
-            kind: match s.kind {
+        let filters = spec.scope.filters(
+            s.person.clone(),
+            match s.kind {
                 Kind::Any => None,
                 Kind::Photo => Some("image".into()),
                 Kind::Video => Some("video".into()),
             },
-            ..Default::default()
-        };
+        );
         let mut merged: Vec<SearchResult> = Vec::new();
         for q in &s.queries {
             let emb = next.next().expect("one embedding per query");
@@ -1656,7 +1810,7 @@ async fn plan_recipe(
         }
         if merged.is_empty() {
             eprintln!(
-                "Recipe section {:?} found nothing for {:?}; other sections' shots fill it.",
+                "Recipe section {:?} found nothing for {:?}{within}; other sections' shots fill it.",
                 s.role, s.queries
             );
         }
@@ -1666,7 +1820,7 @@ async fn plan_recipe(
     let union: Vec<SearchResult> = pools.iter().flatten().cloned().collect();
     anyhow::ensure!(
         !union.is_empty(),
-        "nothing in the library matches the recipe {:?}",
+        "nothing in the library matches the recipe {:?}{within}",
         use_.recipe.name
     );
     // Fewer cuts when the footage is thin (reel::fit_supply). Merging moves
@@ -1748,18 +1902,18 @@ async fn plan_recipe(
         if borrowed > 0 && use_.recipe.order != crate::recipe::Order::Time {
             eprintln!(
                 "{borrowed} shot(s) came from another section's pool: their own section ran \
-                 out of distinct matches."
+                 out of distinct matches{within}."
             );
         }
-        finish_slots(&repo, model_id, &mut slots, &union).await?;
+        finish_slots(&repo, model_id, &mut slots, &union, &within).await?;
         anyhow::ensure!(
             !slots.is_empty(),
-            "nothing in the library matches the recipe {:?} confidently enough for a reel",
+            "nothing in the library matches the recipe {:?}{within} confidently enough for a reel",
             use_.recipe.name
         );
         if slots.len() < spans.len() {
             eprintln!(
-                "The library had {} distinct shot(s) for {} span(s); the reel runs {:.1}s.",
+                "The library had {} distinct shot(s){within} for {} span(s); the reel runs {:.1}s.",
                 slots.len(),
                 spans.len(),
                 reel::total_secs(&slots)
@@ -1799,6 +1953,7 @@ async fn plan_recipe(
         project.recipe = Some(serde_json::to_value(use_).context("record the recipe")?);
         project.audio_start = audio_start;
         project.look = spec.look.or(use_.recipe.look).unwrap_or_default();
+        project.scope = spec.scope.clone();
 
         // The orientation note first: it may explain an effect's note.
         let mut notes: Vec<String> = size_note.iter().cloned().collect();
@@ -2088,12 +2243,14 @@ async fn extend_signals(
 /// Everything a planned cut list carries besides its shots: motion and
 /// repeat annotations read at each slot's own moment (one batched lookup),
 /// and probed geometry (the photo's original comes from `results`, for its
-/// EXIF rotation). Scarcity that forced a repeat in is reported, not hidden.
+/// EXIF rotation). Scarcity that forced a repeat in is reported, not hidden,
+/// with `within` naming the plan's scope ([`Scope::within`]).
 async fn finish_slots(
     repo: &AssetsRepo,
     model_id: &str,
     slots: &mut [Slot],
     results: &[SearchResult],
+    within: &str,
 ) -> Result<()> {
     let signals = load_signals(repo, model_id, &slot_keys(slots)).await?;
     reel::annotate(slots, &signals);
@@ -2110,7 +2267,7 @@ async fn finish_slots(
     if repeats > 0 {
         eprintln!(
             "{repeats} slot(s) are near-duplicates of another shot (not enough distinct \
-             candidates); see similar_to in the cut list."
+             candidates{within}); see similar_to in the cut list."
         );
     }
     Ok(())
@@ -2577,11 +2734,13 @@ pub(crate) fn choose_voiceover<'a>(
 /// decisions go to stderr; what the caller should report about the edit
 /// (an effect removed or shrunk, a clamped retime, an ignored transition)
 /// is returned as notes, and the caller prints (or returns) the new cut
-/// list.
+/// list. Swaps search within the project's scope, their queries embedded by
+/// `embed`.
 pub async fn apply_ops(
     proj: &mut ReelProject,
     ops: &[EditOp],
     config: &Config,
+    embed: &TextEmbedder,
 ) -> Result<Vec<String>> {
     use std::collections::{HashMap, HashSet};
 
@@ -2879,33 +3038,18 @@ pub async fn apply_ops(
         }
         let queries: Vec<String> = swaps.iter().map(|(_, q)| q.clone()).collect();
         repo.check_model(eidetic_ml::active_model()?.0).await?;
-        let models_dir = config.paths.models_cache.clone();
-        let (model_id, embs) = tokio::task::spawn_blocking(
-            move || -> eidetic_ml::Result<(&'static str, Vec<Vec<f32>>)> {
-                let mut e = eidetic_ml::SiglipEmbedder::load(&models_dir)?;
-                let embs = queries
-                    .iter()
-                    .map(|q| e.embed_text(q))
-                    .collect::<eidetic_ml::Result<_>>()?;
-                Ok((e.model_id(), embs))
-            },
-        )
-        .await
-        .context("embedder thread panicked")?
-        .context("failed to embed swap queries")?;
+        require_in_scope(repo, &proj.scope, "nothing was changed").await?;
+        let (model_id, embs) = embed_texts(embed, queries)
+            .await?
+            .context("failed to embed swap queries")?;
 
         let mut used: std::collections::HashSet<eidetic_core::AssetId> =
             proj.slots.iter().map(|s| s.asset).collect();
+        let (filters, within) = (proj.scope.filters(None, None), proj.scope.within());
 
         for ((i, query), emb) in swaps.iter().zip(&embs) {
             let hits = repo
-                .search(
-                    query,
-                    emb,
-                    model_id,
-                    20,
-                    &eidetic_db::SearchFilters::default(),
-                )
+                .search(query, emb, model_id, 20, &filters)
                 .await
                 .context("swap search failed")?;
             // Near-duplicate screening compares each hit's matched moment
@@ -2929,7 +3073,7 @@ pub async fn apply_ops(
             let hit = choose_swap(&hits, &used, &other_moments, replaced, &signals, |h| {
                 reel::sharp_enough(h, &lib, reel::MIN_SHARPNESS)
             })
-            .with_context(|| format!("nothing in the library matches {query:?}"))?;
+            .with_context(|| format!("nothing in the library matches {query:?}{within}"))?;
             let scenes = fetch_scenes(repo, std::slice::from_ref(hit)).await?;
             let focus = framing_focus(config, repo, std::slice::from_ref(hit)).await?;
             let old = &proj.slots[*i];
@@ -3602,10 +3746,16 @@ mod tests {
         p.slots.iter().map(|s| s.asset).collect()
     }
 
+    /// An embedder for edits that must never embed: reaching it fails the
+    /// test.
+    fn no_model() -> TextEmbedder {
+        std::sync::Arc::new(|texts: Vec<String>| panic!("embedded {texts:?}"))
+    }
+
     async fn apply(p: &mut ReelProject, ops: serde_json::Value) -> Result<Vec<String>> {
         let dir = tempfile::tempdir().unwrap();
         let ops: Vec<EditOp> = serde_json::from_value(ops).unwrap();
-        apply_ops(p, &ops, &config(dir.path())).await
+        apply_ops(p, &ops, &config(dir.path()), &no_model()).await
     }
 
     #[tokio::test]
@@ -4828,7 +4978,9 @@ mod tests {
     async fn apply_without_models(p: &mut ReelProject, ops: serde_json::Value) -> String {
         let dir = tempfile::tempdir().unwrap();
         let ops: Vec<EditOp> = serde_json::from_value(ops).unwrap();
-        let err = apply_ops(p, &ops, &config(dir.path())).await.unwrap_err();
+        let err = apply_ops(p, &ops, &config(dir.path()), &no_model())
+            .await
+            .unwrap_err();
         assert!(
             !dir.path().join("models").exists(),
             "a refused edit touched the models dir: {err:#}"
@@ -4935,7 +5087,7 @@ mod tests {
             {"op": "reorder", "order": [3, 1, 2, 4]},
         ]))
         .unwrap();
-        apply_ops(&mut p, &ops, &config).await.unwrap();
+        apply_ops(&mut p, &ops, &config, &no_model()).await.unwrap();
         assert_eq!(effect_ranges(&p), [(1, 1)]);
         assert_eq!(p.effects[0].effect.kind(), EffectKind::TextBehindSubject);
         assert!(!dir.path().join("models").exists());
@@ -4952,7 +5104,12 @@ mod tests {
             let mut q = videos((1080, 1920), "cover");
             q.effects = vec![behind("Ladakh", 3)];
             let ops: Vec<EditOp> = serde_json::from_value(serde_json::json!([op])).unwrap();
-            let err = format!("{:#}", apply_ops(&mut q, &ops, &config).await.unwrap_err());
+            let err = format!(
+                "{:#}",
+                apply_ops(&mut q, &ops, &config, &no_model())
+                    .await
+                    .unwrap_err()
+            );
             // Without ffmpeg (a build without native deps) the check stops
             // one step earlier; either way the shot is checked again.
             assert!(
@@ -5097,7 +5254,7 @@ mod tests {
             {"op": "reorder", "order": [3, 1, 2, 4]},
         ]))
         .unwrap();
-        apply_ops(&mut p, &ops, &config).await.unwrap();
+        apply_ops(&mut p, &ops, &config, &no_model()).await.unwrap();
         assert_eq!(effect_ranges(&p), [(1, 1)]);
         assert_eq!(p.effects[0].effect.kind(), EffectKind::SubjectPop);
         assert!(!dir.path().join("models").exists());
@@ -5115,7 +5272,12 @@ mod tests {
             let mut q = videos((1080, 1920), "cover");
             q.effects = vec![popped(3)];
             let ops: Vec<EditOp> = serde_json::from_value(serde_json::json!([op])).unwrap();
-            let err = format!("{:#}", apply_ops(&mut q, &ops, &config).await.unwrap_err());
+            let err = format!(
+                "{:#}",
+                apply_ops(&mut q, &ops, &config, &no_model())
+                    .await
+                    .unwrap_err()
+            );
             // Without ffmpeg the check stops one step earlier; either way
             // the shot is checked again.
             assert!(
@@ -5940,6 +6102,7 @@ mod tests {
             &mut p,
             &ops(serde_json::json!([{"op": "retime", "slot": 1, "secs": 38.0}])),
             &config,
+            &no_model(),
         )
         .await
         .unwrap();
@@ -5956,6 +6119,7 @@ mod tests {
             &mut p,
             &ops(serde_json::json!([{"op": "retime", "slot": 1, "secs": 2.0}])),
             &config,
+            &no_model(),
         )
         .await
         .unwrap();
@@ -6620,5 +6784,501 @@ mod tests {
         save(&p);
         let err = refusal(&path, &lib, Claim::ProjectFile { loaded: &as_loaded });
         assert!(err.contains("no longer the project"), "{err}");
+    }
+
+    // -- scope -----------------------------------------------------------------
+
+    fn day(s: &str) -> chrono::NaiveDate {
+        chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
+    }
+
+    /// March 2025 in Goa.
+    fn goa_march() -> Scope {
+        Scope {
+            after: Some(day("2025-03-01")),
+            before: Some(day("2025-04-01")),
+            place: Some("Goa".into()),
+        }
+    }
+
+    #[test]
+    fn scope_parses_dates_and_names_the_flag_it_refuses() {
+        assert_eq!(
+            Scope::parse(
+                Some("2025-03-01"),
+                Some("2025-04-01"),
+                Some(" Goa ".into()),
+                "--"
+            )
+            .unwrap(),
+            goa_march(),
+            "the place is stored trimmed"
+        );
+        assert_eq!(
+            Scope::parse(None, None, None, "--").unwrap(),
+            Scope::default()
+        );
+        assert!(Scope::default().is_empty());
+        for (prefix, after, before, place, want) in [
+            (
+                "--",
+                Some("2025-13-01"),
+                None,
+                None,
+                "invalid --after \"2025-13-01\", expected YYYY-MM-DD",
+            ),
+            (
+                "--",
+                None,
+                Some("March"),
+                None,
+                "invalid --before \"March\", expected YYYY-MM-DD",
+            ),
+            (
+                "",
+                Some("2025-13-01"),
+                None,
+                None,
+                "invalid after \"2025-13-01\", expected YYYY-MM-DD",
+            ),
+            (
+                "--",
+                Some("2025-03-01"),
+                Some("2025-01-01"),
+                None,
+                "--before 2025-01-01 must be later than --after 2025-03-01; the date window is empty",
+            ),
+            (
+                "",
+                Some("2025-03-01"),
+                Some("2025-03-01"),
+                None,
+                "before 2025-03-01 must be later than after 2025-03-01",
+            ),
+            (
+                "--",
+                None,
+                None,
+                Some("  "),
+                "--place is empty; give part of a place, state or country name",
+            ),
+        ] {
+            let err = Scope::parse(after, before, place.map(String::from), prefix).unwrap_err();
+            assert!(format!("{err:#}").contains(want), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn scope_reads_as_one_phrase_and_filters_with_the_searchs_own() {
+        assert_eq!(
+            goa_march().to_string(),
+            "taken on or after 2025-03-01 and before 2025-04-01, place matching \"Goa\""
+        );
+        let after = Scope {
+            after: Some(day("2025-03-01")),
+            ..Scope::default()
+        };
+        assert_eq!(after.to_string(), "taken on or after 2025-03-01");
+        let place = Scope {
+            place: Some("Goa".into()),
+            ..Scope::default()
+        };
+        assert_eq!(place.within(), " within the scope (place matching \"Goa\")");
+        assert_eq!(Scope::default().within(), "");
+
+        let f = goa_march().filters(Some("Maa".into()), Some("image".into()));
+        assert_eq!(f.person.as_deref(), Some("Maa"));
+        assert_eq!(f.kind.as_deref(), Some("image"));
+        assert_eq!(f.place.as_deref(), Some("Goa"));
+        assert_eq!(f.after.unwrap().to_rfc3339(), "2025-03-01T00:00:00+00:00");
+        assert_eq!(f.before.unwrap().to_rfc3339(), "2025-04-01T00:00:00+00:00");
+        assert!(Scope::default().filters(None, None).is_empty());
+    }
+
+    #[test]
+    fn a_scope_round_trips_and_an_old_project_stays_unscoped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reel.eidetic.json");
+        let mut p = four();
+        p.scope = goa_march();
+        p.save(&path).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            json["scope"],
+            serde_json::json!({"after": "2025-03-01", "before": "2025-04-01", "place": "Goa"})
+        );
+        // A scope renders nothing, so older builds may keep reading it.
+        assert_eq!(json["version"], 1, "{json}");
+        assert_eq!(ReelProject::load(&path).unwrap().scope, goa_march());
+
+        // A project saved before scopes existed: no key at all.
+        let mut old = json.clone();
+        old.as_object_mut().unwrap().remove("scope");
+        std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+        let loaded = ReelProject::load(&path).unwrap();
+        assert_eq!(loaded.scope, Scope::default());
+        loaded.save(&path).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(
+            json.get("scope").is_none(),
+            "re-saving invents no scope: {json}"
+        );
+    }
+
+    /// An embedder that gives every text the same vector, under the active
+    /// model's id (the one the library below is stored under).
+    fn fixed_embedder(vector: [f32; 2]) -> TextEmbedder {
+        let (model_id, _) = eidetic_ml::active_model().unwrap();
+        std::sync::Arc::new(move |texts: Vec<String>| {
+            Ok((model_id, texts.iter().map(|_| vector.to_vec()).collect()))
+        })
+    }
+
+    /// One synthetic asset: what search and planning read of it. No file
+    /// exists, so the sharpness gate (off in these plans) and geometry
+    /// probes see nothing.
+    struct Fixture<'a> {
+        name: &'a str,
+        video: bool,
+        taken: &'a str,
+        place: &'a str,
+        vector: [f32; 2],
+    }
+
+    /// Insert the fixtures, each embedded under the active model, into the
+    /// database `config` names, and return their ids in order.
+    async fn library(config: &Config, items: &[Fixture<'_>]) -> Vec<AssetId> {
+        let repo = AssetsRepo::new(eidetic_db::connect(config).await.unwrap());
+        let (model_id, _) = eidetic_ml::active_model().unwrap();
+        let mut ids = Vec::new();
+        for (n, f) in items.iter().enumerate() {
+            let taken = day(f.taken).and_hms_opt(12, 0, 0).unwrap().and_utc();
+            let asset = eidetic_db::NewAsset {
+                hash: format!("{n:064x}"),
+                original_filename: f.name.into(),
+                storage_path: config.paths.library_dir.join(f.name),
+                file_size: 1,
+                mime_type: Some(if f.video { "video/mp4" } else { "image/jpeg" }.into()),
+                date_taken: Some(taken),
+                latitude: None,
+                longitude: None,
+                camera_make: None,
+                camera_model: None,
+                lens_make: None,
+                lens_model: None,
+                focal_length: None,
+                focal_length_35mm: None,
+                aperture: None,
+                shutter: None,
+                iso: None,
+                orientation: None,
+                altitude: None,
+                gps_direction: None,
+                exif_raw: None,
+                country_code: None,
+                country_name: None,
+                admin1: None,
+                place: Some(f.place.into()),
+                place_distance_m: None,
+                thumbnails_generated: false,
+                duration_secs: f.video.then_some(20.0),
+                video_codec: None,
+                pixel_width: None,
+                pixel_height: None,
+            };
+            let id = match repo.insert_asset(asset).await.unwrap() {
+                eidetic_db::InsertOutcome::Inserted(id) => id,
+                eidetic_db::InsertOutcome::Existing(_) => panic!("fixture hashes are unique"),
+            };
+            if f.video {
+                let frame = eidetic_db::NewFrame {
+                    ts_secs: 5.0,
+                    vector: f.vector.to_vec(),
+                    motion: None,
+                    sideways: None,
+                };
+                repo.store_frame_embeddings(id, &[frame], model_id)
+                    .await
+                    .unwrap();
+            } else {
+                repo.store_embedding(id, &f.vector, model_id).await.unwrap();
+            }
+            ids.push(id);
+        }
+        ids
+    }
+
+    fn photo_at<'a>(
+        name: &'a str,
+        taken: &'a str,
+        place: &'a str,
+        vector: [f32; 2],
+    ) -> Fixture<'a> {
+        Fixture {
+            name,
+            video: false,
+            taken,
+            place,
+            vector,
+        }
+    }
+
+    /// A spec for a silent, ungated, effect-free plan of `secs` seconds.
+    fn spec(dir: &Path, scope: Scope, recipe: Option<RecipeUse>, secs: f64) -> ReelSpec {
+        ReelSpec {
+            prompt: "beach".into(),
+            recipe,
+            audio_start: None,
+            look: None,
+            duration: secs,
+            output: dir.join("reel.mp4"),
+            size: None,
+            frame: "auto".into(),
+            audio: None,
+            min_sharpness: 0.0,
+            variations: 1,
+            engine: reel::Engine::Ffmpeg,
+            scope,
+        }
+    }
+
+    fn planned_assets(projects: &[(ReelProject, Vec<String>)]) -> Vec<Vec<AssetId>> {
+        projects.iter().map(|(p, _)| assets(p)).collect()
+    }
+
+    /// The query's best match was taken in 2024; inside March 2025 a shot
+    /// from Manali outranks the Goa ones. A plan scoped to Goa in March 2025
+    /// uses only the Goa shots, in every variation, and records the scope.
+    #[tokio::test]
+    async fn a_scoped_prompt_reel_plans_only_inside_the_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let ids = library(
+            &config,
+            &[
+                photo_at("out.jpg", "2024-03-10", "Goa", [1.0, 0.0]),
+                photo_at("manali.jpg", "2025-03-10", "Manali", [0.99, 0.141]),
+                photo_at("in1.jpg", "2025-03-02", "Goa", [0.9, 0.436]),
+                photo_at("in2.jpg", "2025-03-15", "North Goa", [0.8, 0.6]),
+                photo_at("in3.jpg", "2025-03-31", "Goa", [0.6, 0.8]),
+            ],
+        )
+        .await;
+        let (out, manali, inside) = (ids[0], ids[1], &ids[2..]);
+        let embed = fixed_embedder([1.0, 0.0]);
+
+        let unscoped = plan_projects(
+            &spec(dir.path(), Scope::default(), None, 9.0),
+            &config,
+            &embed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            unscoped[0].0.slots[0].asset, out,
+            "out ranks first unscoped"
+        );
+        assert!(unscoped[0].0.scope.is_empty());
+
+        for variations in [1, 2] {
+            let mut s = spec(dir.path(), goa_march(), None, 9.0);
+            s.variations = variations;
+            let projects = plan_projects(&s, &config, &embed).await.unwrap();
+            assert_eq!(projects.len(), variations as usize);
+            for (p, slots) in projects
+                .iter()
+                .map(|(p, _)| p)
+                .zip(planned_assets(&projects))
+            {
+                assert!(!slots.is_empty());
+                assert!(
+                    slots.iter().all(|a| inside.contains(a)),
+                    "variations {variations}: {slots:?} (out {out}, manali {manali})"
+                );
+                assert_eq!(p.scope, goa_march());
+            }
+        }
+    }
+
+    /// Each recipe section searches within the scope and with its own
+    /// filters: the calm section takes photos, the closing one shots of
+    /// Maa. An in-scope video without Maa and an out-of-scope photo of Maa
+    /// both top every query, and neither is ever picked.
+    #[tokio::test]
+    async fn a_scoped_recipe_plans_each_section_inside_the_scope_with_its_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let ids = library(
+            &config,
+            &[
+                Fixture {
+                    name: "clip.mp4",
+                    video: true,
+                    taken: "2025-03-05",
+                    place: "Goa",
+                    vector: [1.0, 0.0],
+                },
+                photo_at("maa-2024.jpg", "2024-12-25", "Goa", [1.0, 0.0]),
+                // Below the calm section's score floor, so only the closing
+                // section takes it.
+                photo_at("maa.jpg", "2025-03-20", "Goa", [0.3, 0.954]),
+                photo_at("in1.jpg", "2025-03-02", "Goa", [0.9, 0.436]),
+                photo_at("in2.jpg", "2025-03-15", "Goa", [0.8, 0.6]),
+                photo_at("in3.jpg", "2025-03-28", "Goa", [0.6, 0.8]),
+            ],
+        )
+        .await;
+        let (clip, maa_2024, maa) = (ids[0], ids[1], ids[2]);
+        let faces = eidetic_db::FacesRepo::new(eidetic_db::connect(&config).await.unwrap());
+        let person = faces.create_person().await.unwrap();
+        faces.name_person(person, "Maa").await.unwrap();
+        for asset_id in [maa_2024, maa] {
+            let face = eidetic_db::NewFace {
+                asset_id,
+                bbox: (10.0, 10.0, 50.0, 50.0),
+                landmarks: [(20.0, 20.0); 5],
+                score: 0.9,
+                embedding: vec![0.0; 512],
+                ts_secs: None,
+            };
+            let found = faces
+                .record_detection(asset_id, &[face], "test-detector", "test-embedder")
+                .await
+                .unwrap();
+            faces.assign_face(found[0], person, true).await.unwrap();
+        }
+        let recipe = crate::recipe::parse(
+            serde_json::json!({
+                "recipe": 1,
+                "name": "Goa",
+                "sections": [
+                    {"role": "calm", "queries": ["the beach"], "kind": "photo"},
+                    {"role": "closing", "queries": ["Maa smiling"], "person": "Maa"},
+                ],
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let use_ = RecipeUse {
+            recipe,
+            params: Default::default(),
+        };
+        let embed = fixed_embedder([1.0, 0.0]);
+        let plan = |scope| {
+            let s = spec(dir.path(), scope, Some(use_.clone()), 12.0);
+            let (config, embed) = (&config, &embed);
+            async move { plan_projects(&s, config, embed).await.unwrap() }
+        };
+
+        let unscoped = planned_assets(&plan(Scope::default()).await).concat();
+        assert!(unscoped.contains(&maa_2024), "unscoped, 2024's Maa wins");
+
+        let projects = plan(goa_march()).await;
+        let slots = planned_assets(&projects).concat();
+        assert!(slots.len() >= 2, "{slots:?}");
+        assert!(
+            slots.iter().all(|a| ids[2..].contains(a)),
+            "{slots:?} (clip {clip}, maa 2024 {maa_2024})"
+        );
+        assert_eq!(slots.last(), Some(&maa), "the closing section's Maa");
+        assert_eq!(projects[0].0.scope, goa_march());
+    }
+
+    /// A scope nothing in the library falls inside fails naming it, before
+    /// any text is embedded.
+    #[tokio::test]
+    async fn a_scope_that_matches_nothing_is_refused_naming_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        library(
+            &config,
+            &[photo_at("in1.jpg", "2025-03-02", "Goa", [1.0, 0.0])],
+        )
+        .await;
+        let empty = Scope {
+            after: Some(day("2000-01-01")),
+            before: Some(day("2000-02-01")),
+            place: Some("Goa".into()),
+        };
+        let err = plan_projects(
+            &spec(dir.path(), empty.clone(), None, 9.0),
+            &config,
+            &no_model(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "nothing in the library is within the scope (taken on or after 2000-01-01 and before \
+             2000-02-01, place matching \"Goa\"); nothing was planned"
+        );
+
+        let mut p = four();
+        p.scope = empty;
+        let ops: Vec<EditOp> =
+            serde_json::from_value(serde_json::json!([{"op": "swap", "slot": 1, "query": "x"}]))
+                .unwrap();
+        let err = apply_ops(&mut p, &ops, &config, &no_model())
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains(&format!(
+                "within the scope ({}); nothing was changed",
+                p.scope
+            )),
+            "{err:#}"
+        );
+    }
+
+    /// A swap on a scoped project takes its shot from inside the scope; the
+    /// same swap unscoped takes the 2024 shot that matches best.
+    #[tokio::test]
+    async fn a_swap_searches_within_the_projects_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let ids = library(
+            &config,
+            &[
+                photo_at("out.jpg", "2024-03-10", "Goa", [1.0, 0.0]),
+                photo_at("manali.jpg", "2025-03-10", "Manali", [0.99, 0.141]),
+                photo_at("in1.jpg", "2025-03-02", "Goa", [0.9, 0.436]),
+                photo_at("in2.jpg", "2025-03-15", "Goa", [0.8, 0.6]),
+                photo_at("in3.jpg", "2025-03-31", "Goa", [0.6, 0.8]),
+            ],
+        )
+        .await;
+        let project = |scope: Scope| {
+            let mut p = four();
+            p.slots.truncate(2);
+            p.slots[0].asset = ids[3];
+            p.slots[1].asset = ids[4];
+            p.scope = scope;
+            p
+        };
+        let ops: Vec<EditOp> = serde_json::from_value(
+            serde_json::json!([{"op": "swap", "slot": 1, "query": "the beach"}]),
+        )
+        .unwrap();
+        let embed = fixed_embedder([1.0, 0.0]);
+
+        let mut unscoped = project(Scope::default());
+        apply_ops(&mut unscoped, &ops, &config, &embed)
+            .await
+            .unwrap();
+        assert_eq!(
+            unscoped.slots[0].asset, ids[0],
+            "unscoped, the 2024 shot wins"
+        );
+
+        let mut scoped = project(goa_march());
+        apply_ops(&mut scoped, &ops, &config, &embed).await.unwrap();
+        assert_eq!(
+            scoped.slots[0].asset, ids[2],
+            "the best shot inside the scope"
+        );
+        assert_eq!(scoped.scope, goa_march(), "a swap keeps the scope");
     }
 }

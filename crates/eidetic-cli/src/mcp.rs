@@ -19,10 +19,10 @@
 //! stdout belongs to the protocol. Anything human-facing goes to stderr
 //! (tracing already does).
 
-use crate::project::{self, EditOp, ProjectId, ReelProject, ReelSpec};
+use crate::project::{self, EditOp, ProjectId, ReelProject, ReelSpec, Scope};
 use crate::{otio, preview, reel};
 use eidetic_core::Config;
-use eidetic_db::{AssetsRepo, FacesRepo, SearchFilters};
+use eidetic_db::{AssetsRepo, FacesRepo};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig};
 use rmcp::{ErrorData, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
@@ -189,6 +189,18 @@ struct CreateReelParams {
     /// Output path for the future render (default reel-<timestamp>.mp4 in
     /// the working directory). The project file sits next to it.
     output: Option<String>,
+    /// Only shots taken on/after this date, YYYY-MM-DD. Every search the
+    /// plan makes (the prompt's, each recipe section's, the narration's)
+    /// uses it; it is saved in the project and edit_reel's swap searches
+    /// within it.
+    after: Option<String>,
+    /// Only shots taken before this date (exclusive), YYYY-MM-DD. Like
+    /// after, it limits every search of the plan and its later swaps.
+    before: Option<String>,
+    /// Only shots whose place/state/country matches this substring. Like
+    /// after, it limits every search of the plan and its later swaps. Not
+    /// params.place, which only fills a recipe's text.
+    place: Option<String>,
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -540,6 +552,7 @@ impl EideticMcp {
 
     #[tool(
         description = "Plan a reel from a prompt (or a recipe: see validate_recipe): search, quality-gate, beat-sync (with audio), assign shots (high-energy spans prefer measured motion; near-duplicate scenes and shots that would not fill the frame are held back). Writes a project file per plan and returns the cut list(s) — nothing is rendered yet; each slot carries motion, similar_to, fills_frame and geometry fields explained in the cut list's signals note. Iterate with edit_reel, then call render. \
+            after and before (YYYY-MM-DD, before exclusive) and place (a place/state/country substring) scope the reel: every search the plan makes uses them, the prompt's, each recipe section's (together with the section's kind and person) and the narration's. The scope is saved in the project and returned as scope in the cut list, and edit_reel's swaps search within it; a scope nothing in the library falls inside is refused naming it. Photo times are camera-local and video times UTC, so a day boundary can be a few hours off. \
             The output, its preview, its .otio and the project file must not exist yet, must not be reached through a symbolic link, and must lie outside the library directory; each project gets an id that its renders and exports carry, so later calls can replace those files and nothing else. \
             A recipe's effects are placed only when the effects engine is installed (`eidetic engine install`): a shape-split on the first run of 3-10 short, distinct slots of its section (the joints inside it become cuts), a punch-in on each stretch of its section's slots (up to 16 slots and 30 s each, skipping stretches no beat hits; only with music, since it zooms on the beat grid), a text-behind-subject on the first of its section's slots that passes the frame check, a subject-pop on the first cover-framed slot of 1-8 s in its section whose every frame holds a person who does not fill it (at most 3 shots are checked per text or subject-pop; the person-matte model, ~176 MB, is downloaded once for the first check). That check mattes every visible frame of a shot, as the full-size render of the project as planned does, so that render accepts a placed text or subject-pop; on a CPU it costs about a third of a second per frame, so a plan with either can take minutes per variation. A section listing alternatives places the first that fits, effects placed in the order shape-splits, punch-ins, then texts and subject-pops. Each project's notes say, one line per section asking for effects, where its effect went or why it was not placed (with alternatives, each tried one in turn), after an orientation: line when portrait overrode the recipe's orientation (leave portrait out to follow it) and a line counting the slots that still do not fill the frame (fills_frame false; prompt reels other than voiceover get that line too): tell the human, and add one by hand with edit_reel's add_effect where it did not fit."
     )]
@@ -552,6 +565,7 @@ impl EideticMcp {
 
     #[tool(
         description = "Mutate a reel project: swap a slot for a fresh search, drop, pin/unpin, retime, set transitions (cut/crossfade/dip/slide/whip, e.g. \"crossfade:0.8\"), rotate, reorder, and add, re-param or remove effects such as titles. \
+            A swap searches within the project's saved scope (scope in the cut list: the date window and place create_reel was given), so it cannot bring in a shot from outside it; no op changes the scope. \
             Index basis: every slot number in one call — reorder included — is the 1-based \"n\" from the cut list BEFORE the call; a drop does not renumber later ops. \
             Ops apply in a fixed order regardless of how they are listed: pin/unpin, retime, transition, swap, rotate, drop, reorder. \
             look grades the whole reel (natural, vivid, warm, cool, film, mono; {\"op\":\"look\",\"look\":\"warm\"}, no slot). \
@@ -589,7 +603,8 @@ impl EideticMcp {
                     }
                 };
                 blocking(check.clone()).await?;
-                let notes = project::apply_ops(&mut proj, &p.ops, &self.config).await?;
+                let embed = project::siglip(self.config.paths.models_cache.clone());
+                let notes = project::apply_ops(&mut proj, &p.ops, &self.config, &embed).await?;
                 // An edit must not save what the next load would refuse.
                 proj.validate()
                     .context("the edit would leave the project out of range; nothing was saved")?;
@@ -789,35 +804,8 @@ impl EideticMcp {
 impl EideticMcp {
     async fn search_impl(&self, p: SearchParams) -> anyhow::Result<Value> {
         use anyhow::Context;
-        let parse_day = |s: &str, label: &str| -> anyhow::Result<chrono::DateTime<chrono::Utc>> {
-            let date = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
-                .with_context(|| format!("invalid {label} {s:?}, expected YYYY-MM-DD"))?;
-            Ok(chrono::DateTime::from_naive_utc_and_offset(
-                date.and_hms_opt(0, 0, 0).expect("midnight exists"),
-                chrono::Utc,
-            ))
-        };
-        if let Some(k) = &p.kind
-            && k != "image"
-            && k != "video"
-        {
-            anyhow::bail!("invalid kind {k:?}; valid values: image, video");
-        }
-        let filters = SearchFilters {
-            person: p.person,
-            after: p
-                .after
-                .as_deref()
-                .map(|s| parse_day(s, "after"))
-                .transpose()?,
-            before: p
-                .before
-                .as_deref()
-                .map(|s| parse_day(s, "before"))
-                .transpose()?,
-            place: p.place,
-            kind: p.kind,
-        };
+        let filters = Scope::parse(p.after.as_deref(), p.before.as_deref(), p.place, "")?
+            .filters(p.person, project::parse_kind(p.kind, "kind")?);
         let (model_id, emb) = self.embed(p.query.clone()).await?;
         let limit = p.limit.unwrap_or(10).min(50);
         let results = self
@@ -892,6 +880,7 @@ impl EideticMcp {
 
     async fn create_impl(&self, p: CreateReelParams) -> anyhow::Result<Value> {
         use crate::recipe::Orientation;
+        let scope = Scope::parse(p.after.as_deref(), p.before.as_deref(), p.place, "")?;
         let size = p.portrait.map(|on| {
             if on {
                 Orientation::Portrait.size()
@@ -962,6 +951,7 @@ impl EideticMcp {
             // render's default: a recipe's effects are placed when the
             // effects engine is installed.
             engine: reel::Engine::Auto,
+            scope,
         };
         // Claimed before planning, so a refusal costs no model load, and
         // again before saving, in case a path was taken meanwhile.
@@ -972,7 +962,8 @@ impl EideticMcp {
             move || outputs.iter().try_for_each(|o| claim_new(o, &lib))
         })
         .await?;
-        let projects = project::plan_projects(&spec, &self.config).await?;
+        let embed = project::siglip(self.config.paths.models_cache.clone());
+        let projects = project::plan_projects(&spec, &self.config, &embed).await?;
         blocking(move || {
             for (proj, _) in &projects {
                 // Every other tool refuses a project out of range; never save one.
@@ -1084,6 +1075,7 @@ fn cut_list_json(proj: &ReelProject, project_path: &Path) -> Value {
         "audio": proj.audio,
         "audio_start": round2(proj.audio_start),
         "look": proj.look,
+        "scope": (!proj.scope.is_empty()).then_some(&proj.scope),
         "bpm": proj.grid.as_ref().map(|g| round2(g.bpm)),
         "beat_grid": proj.grid.as_ref().map(grid_provenance),
         "signals": SIGNALS_NOTE,
