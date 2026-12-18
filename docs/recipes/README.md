@@ -112,17 +112,14 @@ eidetic reel --recipe my-trip.json --param place=Goa \
 ```
 
 Over MCP, `create_reel` takes the same `after`, `before` and `place` next to
-`recipe`. `--before` is exclusive and `--place` matches the place, state or
-country, as in `eidetic search`. Each section's queries search within the
-scope, combined with the section's own `kind` and `person`, so a
-`"person": "Maa"` closing finds Maa only in those two weeks. `--param place=`
-is something else: it fills `{place}` in the recipe's text and filters
-nothing, which is why the second example passes both. The scope is saved in the
-project, and `reel edit --swap` searches within it. With too few shots in the
-scope, sections borrow and the reel shortens as on a small library, and those
-messages name the scope. Photo times are camera-local and video times UTC
-([#99](https://github.com/abhi3315/eidetic/issues/99)), so a day boundary can
-be a few hours off.
+`recipe`. Each section's queries search within the scope, combined with the
+section's own `kind` and `person`, so a `"person": "Maa"` closing finds Maa
+only in those two weeks. With too few shots in the scope, sections borrow and
+the reel shortens as on a small library. `--param place=` is something else:
+it fills `{place}` in the recipe's text and filters nothing, which is why the
+second example passes both. What the flags mean, what the project saves and
+how swaps keep to the scope is in the `--after`/`--before`/`--place` entry of
+[What works today](../../README.md#what-works-today).
 
 ## Format version 2: effects
 

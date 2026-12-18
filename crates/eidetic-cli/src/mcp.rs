@@ -30,10 +30,38 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::sync::{OnceCell, mpsc, oneshot};
 
 /// A text-embedding request and the channel its vector comes back on.
 type EmbedJob = (String, oneshot::Sender<eidetic_ml::Result<Vec<f32>>>);
+
+/// The resident SigLIP worker: the loaded model's `model_id` and its queue.
+type Worker = (&'static str, mpsc::Sender<EmbedJob>);
+
+/// The session's worker, loading SigLIP from `models_dir` on the first call.
+async fn worker<'a>(cell: &'a OnceCell<Worker>, models_dir: &Path) -> anyhow::Result<&'a Worker> {
+    use anyhow::Context;
+    cell.get_or_try_init(|| async {
+        let models_dir = models_dir.to_path_buf();
+        let embedder =
+            tokio::task::spawn_blocking(move || eidetic_ml::SiglipEmbedder::load(&models_dir))
+                .await
+                .context("embedder thread panicked")?
+                .context("failed to load SigLIP 2 model")?;
+        let model_id = embedder.model_id();
+
+        let (tx, mut rx) = mpsc::channel::<EmbedJob>(8);
+        tokio::task::spawn_blocking(move || {
+            let mut embedder = embedder;
+            while let Some((text, reply)) = rx.blocking_recv() {
+                let _ = reply.send(embedder.embed_text(&text));
+            }
+        });
+        Ok::<_, anyhow::Error>((model_id, tx))
+    })
+    .await
+}
 
 pub struct EideticMcp {
     config: Config,
@@ -47,8 +75,9 @@ pub struct EideticMcp {
     /// only reads metadata (`scenes`, `transcript`, `library_stats`) should never
     /// pay for it at all. Same resident-worker shape as `eidetic-server`,
     /// with the eager load traded for a `OnceCell`.
-    /// Paired with the loaded model's `model_id`.
-    embedder: OnceCell<(&'static str, mpsc::Sender<EmbedJob>)>,
+    /// Paired with the loaded model's `model_id`. Shared with the planner's
+    /// and swaps' embedder ([`EideticMcp::text_embedder`]).
+    embedder: Arc<OnceCell<Worker>>,
     /// `eidetic mcp --allow-previews`: may a tool return pixels?
     allow_previews: bool,
 }
@@ -71,7 +100,7 @@ pub async fn serve(allow_previews: bool) -> anyhow::Result<()> {
         config,
         repo: AssetsRepo::new(pool),
         faces,
-        embedder: OnceCell::new(),
+        embedder: Arc::default(),
         allow_previews,
     };
     let service = server
@@ -284,28 +313,7 @@ impl EideticMcp {
         // later one is a channel round trip to the worker that already owns
         // the session. Reloading per call made an agent's second search cost
         // as much as its first.
-        let &(model_id, ref tx) = self
-            .embedder
-            .get_or_try_init(|| async {
-                let models_dir = self.config.paths.models_cache.clone();
-                let embedder = tokio::task::spawn_blocking(move || {
-                    eidetic_ml::SiglipEmbedder::load(&models_dir)
-                })
-                .await
-                .context("embedder thread panicked")?
-                .context("failed to load SigLIP 2 model")?;
-                let model_id = embedder.model_id();
-
-                let (tx, mut rx) = mpsc::channel::<EmbedJob>(8);
-                tokio::task::spawn_blocking(move || {
-                    let mut embedder = embedder;
-                    while let Some((text, reply)) = rx.blocking_recv() {
-                        let _ = reply.send(embedder.embed_text(&text));
-                    }
-                });
-                Ok::<_, anyhow::Error>((model_id, tx))
-            })
-            .await?;
+        let &(model_id, ref tx) = worker(&self.embedder, &self.config.paths.models_cache).await?;
 
         let (reply_tx, reply_rx) = oneshot::channel();
         tx.send((text, reply_tx))
@@ -316,6 +324,31 @@ impl EideticMcp {
             .context("embed worker panicked or died mid-job")?
             .context("text embedding failed")?;
         Ok((model_id, emb))
+    }
+
+    /// The session's worker as the planner's and swaps' embedder. The model
+    /// loads at the first text, not here, so an edit without a swap never
+    /// loads it.
+    fn text_embedder(&self) -> project::TextEmbedder {
+        let cell = Arc::clone(&self.embedder);
+        let models_dir = self.config.paths.models_cache.clone();
+        let runtime = tokio::runtime::Handle::current();
+        Arc::new(move |texts: Vec<String>| {
+            // Runs off the executor (project::embed_texts), so it may block.
+            let &(model_id, ref tx) = runtime
+                .block_on(worker(&cell, &models_dir))
+                .map_err(|e| eidetic_ml::Error::ModelLoad(format!("{e:#}")))?;
+            let gone = || eidetic_ml::Error::Inference("the embed worker is gone".into());
+            let embs = texts
+                .into_iter()
+                .map(|text| {
+                    let (reply, rx) = oneshot::channel();
+                    tx.blocking_send((text, reply)).map_err(|_| gone())?;
+                    rx.blocking_recv().map_err(|_| gone())?
+                })
+                .collect::<eidetic_ml::Result<_>>()?;
+            Ok((model_id, embs))
+        })
     }
 
     #[tool(
@@ -603,8 +636,9 @@ impl EideticMcp {
                     }
                 };
                 blocking(check.clone()).await?;
-                let embed = project::siglip(self.config.paths.models_cache.clone());
-                let notes = project::apply_ops(&mut proj, &p.ops, &self.config, &embed).await?;
+                let notes =
+                    project::apply_ops(&mut proj, &p.ops, &self.config, &self.text_embedder())
+                        .await?;
                 // An edit must not save what the next load would refuse.
                 proj.validate()
                     .context("the edit would leave the project out of range; nothing was saved")?;
@@ -962,8 +996,7 @@ impl EideticMcp {
             move || outputs.iter().try_for_each(|o| claim_new(o, &lib))
         })
         .await?;
-        let embed = project::siglip(self.config.paths.models_cache.clone());
-        let projects = project::plan_projects(&spec, &self.config, &embed).await?;
+        let projects = project::plan_projects(&spec, &self.config, &self.text_embedder()).await?;
         blocking(move || {
             for (proj, _) in &projects {
                 // Every other tool refuses a project out of range; never save one.

@@ -3746,6 +3746,56 @@ mod tests {
         p.slots.iter().map(|s| s.asset).collect()
     }
 
+    /// An asset row with only its hash, path (named after the path's file
+    /// name) and MIME type known; set the rest with struct-update syntax.
+    fn new_asset(hash: String, path: PathBuf, mime: &str) -> eidetic_db::NewAsset {
+        eidetic_db::NewAsset {
+            hash,
+            original_filename: path
+                .file_name()
+                .expect("fixture paths name a file")
+                .to_string_lossy()
+                .into_owned(),
+            storage_path: path,
+            file_size: 1,
+            mime_type: Some(mime.into()),
+            date_taken: None,
+            latitude: None,
+            longitude: None,
+            camera_make: None,
+            camera_model: None,
+            lens_make: None,
+            lens_model: None,
+            focal_length: None,
+            focal_length_35mm: None,
+            aperture: None,
+            shutter: None,
+            iso: None,
+            orientation: None,
+            altitude: None,
+            gps_direction: None,
+            exif_raw: None,
+            country_code: None,
+            country_name: None,
+            admin1: None,
+            place: None,
+            place_distance_m: None,
+            thumbnails_generated: false,
+            duration_secs: None,
+            video_codec: None,
+            pixel_width: None,
+            pixel_height: None,
+        }
+    }
+
+    /// Insert `asset`, which the library must not hold yet, and return its id.
+    async fn insert_new(repo: &AssetsRepo, asset: eidetic_db::NewAsset) -> AssetId {
+        match repo.insert_asset(asset).await.unwrap() {
+            eidetic_db::InsertOutcome::Inserted(id) => id,
+            eidetic_db::InsertOutcome::Existing(_) => panic!("fixture hashes are unique"),
+        }
+    }
+
     /// An embedder for edits that must never embed: reaching it fails the
     /// test.
     fn no_model() -> TextEmbedder {
@@ -4019,43 +4069,9 @@ mod tests {
         let repo = AssetsRepo::new(eidetic_db::connect(&config).await.unwrap());
         let mut ids = Vec::new();
         for n in 0..2u8 {
-            let asset = eidetic_db::NewAsset {
-                hash: format!("{n:02x}").repeat(32),
-                original_filename: format!("p{n}.jpg"),
-                storage_path: dir.path().join(format!("p{n}.jpg")),
-                file_size: 1,
-                mime_type: Some("image/jpeg".into()),
-                date_taken: None,
-                latitude: None,
-                longitude: None,
-                camera_make: None,
-                camera_model: None,
-                lens_make: None,
-                lens_model: None,
-                focal_length: None,
-                focal_length_35mm: None,
-                aperture: None,
-                shutter: None,
-                iso: None,
-                orientation: None,
-                altitude: None,
-                gps_direction: None,
-                exif_raw: None,
-                country_code: None,
-                country_name: None,
-                admin1: None,
-                place: None,
-                place_distance_m: None,
-                thumbnails_generated: false,
-                duration_secs: None,
-                video_codec: None,
-                pixel_width: None,
-                pixel_height: None,
-            };
-            match repo.insert_asset(asset).await.unwrap() {
-                eidetic_db::InsertOutcome::Inserted(id) => ids.push(id),
-                eidetic_db::InsertOutcome::Existing(_) => panic!("fresh database"),
-            }
+            let path = dir.path().join(format!("p{n}.jpg"));
+            let asset = new_asset(format!("{n:02x}").repeat(32), path, "image/jpeg");
+            ids.push(insert_new(&repo, asset).await);
         }
         // [as_is, cw, ccw, upside_down]: margins +0.0263 (sure) and +0.0151 (the cat).
         for (id, row) in ids
@@ -4128,43 +4144,12 @@ mod tests {
         let model_id = eidetic_ml::orientation::BASE_MODEL;
         let mut ids = Vec::new();
         for n in 0..7u8 {
+            let path = dir.path().join(format!("v{n}"));
             let asset = eidetic_db::NewAsset {
-                hash: format!("{n:02x}").repeat(32),
-                original_filename: format!("v{n}"),
-                storage_path: dir.path().join(format!("v{n}")),
-                file_size: 1,
-                mime_type: Some("video/mp4".into()),
-                date_taken: None,
-                latitude: None,
-                longitude: None,
-                camera_make: None,
-                camera_model: None,
-                lens_make: None,
-                lens_model: None,
-                focal_length: None,
-                focal_length_35mm: None,
-                aperture: None,
-                shutter: None,
-                iso: None,
-                orientation: None,
-                altitude: None,
-                gps_direction: None,
-                exif_raw: None,
-                country_code: None,
-                country_name: None,
-                admin1: None,
-                place: None,
-                place_distance_m: None,
-                thumbnails_generated: false,
                 duration_secs: Some(10.0),
-                video_codec: None,
-                pixel_width: None,
-                pixel_height: None,
+                ..new_asset(format!("{n:02x}").repeat(32), path, "video/mp4")
             };
-            match repo.insert_asset(asset).await.unwrap() {
-                eidetic_db::InsertOutcome::Inserted(id) => ids.push(id),
-                eidetic_db::InsertOutcome::Existing(_) => panic!("fresh database"),
-            }
+            ids.push(insert_new(&repo, asset).await);
         }
         // [as_is, cw, ccw] per frame; each clip averages its two frames.
         let scores: [Option<[[f32; 3]; 2]>; 7] = [
@@ -6020,45 +6005,14 @@ mod tests {
         let (model_id, _) = eidetic_ml::active_model().unwrap();
         let insert = |n: u8, mime: &str| {
             let asset = eidetic_db::NewAsset {
-                hash: format!("{n:02x}").repeat(32),
-                original_filename: format!("f{n}"),
-                storage_path: dir.path().join(format!("f{n}")),
-                file_size: 1,
-                mime_type: Some(mime.to_string()),
-                date_taken: None,
-                latitude: None,
-                longitude: None,
-                camera_make: None,
-                camera_model: None,
-                lens_make: None,
-                lens_model: None,
-                focal_length: None,
-                focal_length_35mm: None,
-                aperture: None,
-                shutter: None,
-                iso: None,
-                orientation: None,
-                altitude: None,
-                gps_direction: None,
-                exif_raw: None,
-                country_code: None,
-                country_name: None,
-                admin1: None,
-                place: None,
-                place_distance_m: None,
-                thumbnails_generated: false,
                 duration_secs: mime.starts_with("video/").then_some(60.0),
-                video_codec: None,
-                pixel_width: None,
-                pixel_height: None,
+                ..new_asset(
+                    format!("{n:02x}").repeat(32),
+                    dir.path().join(format!("f{n}")),
+                    mime,
+                )
             };
-            let repo = &repo;
-            async move {
-                match repo.insert_asset(asset).await.unwrap() {
-                    eidetic_db::InsertOutcome::Inserted(id) => id,
-                    eidetic_db::InsertOutcome::Existing(_) => panic!("fresh database"),
-                }
-            }
+            insert_new(&repo, asset)
         };
         let video = insert(1, "video/mp4").await;
         let photo = insert(2, "image/jpeg").await;
@@ -6955,43 +6909,18 @@ mod tests {
         let mut ids = Vec::new();
         for (n, f) in items.iter().enumerate() {
             let taken = day(f.taken).and_hms_opt(12, 0, 0).unwrap().and_utc();
+            let mime = if f.video { "video/mp4" } else { "image/jpeg" };
             let asset = eidetic_db::NewAsset {
-                hash: format!("{n:064x}"),
-                original_filename: f.name.into(),
-                storage_path: config.paths.library_dir.join(f.name),
-                file_size: 1,
-                mime_type: Some(if f.video { "video/mp4" } else { "image/jpeg" }.into()),
                 date_taken: Some(taken),
-                latitude: None,
-                longitude: None,
-                camera_make: None,
-                camera_model: None,
-                lens_make: None,
-                lens_model: None,
-                focal_length: None,
-                focal_length_35mm: None,
-                aperture: None,
-                shutter: None,
-                iso: None,
-                orientation: None,
-                altitude: None,
-                gps_direction: None,
-                exif_raw: None,
-                country_code: None,
-                country_name: None,
-                admin1: None,
                 place: Some(f.place.into()),
-                place_distance_m: None,
-                thumbnails_generated: false,
                 duration_secs: f.video.then_some(20.0),
-                video_codec: None,
-                pixel_width: None,
-                pixel_height: None,
+                ..new_asset(
+                    format!("{n:064x}"),
+                    config.paths.library_dir.join(f.name),
+                    mime,
+                )
             };
-            let id = match repo.insert_asset(asset).await.unwrap() {
-                eidetic_db::InsertOutcome::Inserted(id) => id,
-                eidetic_db::InsertOutcome::Existing(_) => panic!("fixture hashes are unique"),
-            };
+            let id = insert_new(&repo, asset).await;
             if f.video {
                 let frame = eidetic_db::NewFrame {
                     ts_secs: 5.0,
@@ -7280,5 +7209,24 @@ mod tests {
             "the best shot inside the scope"
         );
         assert_eq!(scoped.scope, goa_march(), "a swap keeps the scope");
+
+        // The scope holds shots, but none scores above zero: the refusal
+        // names the scope, and nothing changes.
+        let mut refused = project(goa_march());
+        let err = apply_ops(&mut refused, &ops, &config, &fixed_embedder([-1.0, 0.0]))
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains(
+                "nothing in the library matches \"the beach\" within the scope (taken on or \
+                 after 2025-03-01 and before 2025-04-01, place matching \"Goa\")"
+            ),
+            "{err:#}"
+        );
+        assert_eq!(
+            assets(&refused),
+            vec![ids[3], ids[4]],
+            "a failed swap changes no slot"
+        );
     }
 }
