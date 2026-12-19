@@ -9,7 +9,9 @@
 //! (it draws over them or inside their panels); a covering effect composes
 //! them itself, so its inner joints must be cuts and every slot in its range
 //! keeps playing until the effect covers it ([`holds`]). [`check_beats`]
-//! holds the rule for effects that follow the music's beats.
+//! holds the rule for effects that follow the music's beats. A freeze-title
+//! ends the reel: [`check`] keeps it on the last slot, its hold inside the
+//! slot and clear of the joint into it.
 
 use crate::{Error, Result};
 use schemars::JsonSchema;
@@ -17,10 +19,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::ops::RangeInclusive;
 
+pub mod freeze_title;
 pub mod punch_in;
 pub mod shape_split;
 pub mod subject_pop;
 pub mod text_behind;
+pub use freeze_title::FreezeTitleParams;
 pub use punch_in::{PunchInParams, Style};
 pub use shape_split::{Shape, ShapeSplitParams};
 pub use subject_pop::{Background, SubjectPopParams};
@@ -46,6 +50,10 @@ pub enum EffectKind {
     /// The footage of a run of slots zooms in on the music's beats.
     #[serde(rename = "punch-in")]
     PunchIn,
+    /// The reel's last shot freezes on one frame, a flash marks it, and a
+    /// title rises in behind the person.
+    #[serde(rename = "freeze-title")]
+    FreezeTitle,
 }
 
 /// How an effect relates to the slots it covers.
@@ -73,15 +81,16 @@ pub struct Limits {
 }
 
 impl EffectKind {
-    pub const ALL: [EffectKind; 5] = [
+    pub const ALL: [EffectKind; 6] = [
         EffectKind::Title,
         EffectKind::ShapeSplit,
         EffectKind::TextBehindSubject,
         EffectKind::SubjectPop,
         EffectKind::PunchIn,
+        EffectKind::FreezeTitle,
     ];
     pub const NAMES: &'static str =
-        "title, shape-split, text-behind-subject, subject-pop, punch-in";
+        "title, shape-split, text-behind-subject, subject-pop, punch-in, freeze-title";
 
     /// The effect named `name`, or the valid names.
     pub fn parse(name: &str) -> Result<EffectKind> {
@@ -97,6 +106,7 @@ impl EffectKind {
             EffectKind::TextBehindSubject => "text-behind-subject",
             EffectKind::SubjectPop => "subject-pop",
             EffectKind::PunchIn => "punch-in",
+            EffectKind::FreezeTitle => "freeze-title",
         }
     }
 
@@ -107,7 +117,8 @@ impl EffectKind {
             | EffectKind::ShapeSplit
             | EffectKind::TextBehindSubject
             | EffectKind::SubjectPop
-            | EffectKind::PunchIn => 1,
+            | EffectKind::PunchIn
+            | EffectKind::FreezeTitle => 1,
         }
     }
 
@@ -117,7 +128,8 @@ impl EffectKind {
             EffectKind::Title
             | EffectKind::TextBehindSubject
             | EffectKind::SubjectPop
-            | EffectKind::PunchIn => Role::Overlay,
+            | EffectKind::PunchIn
+            | EffectKind::FreezeTitle => Role::Overlay,
             EffectKind::ShapeSplit => Role::Covering,
         }
     }
@@ -128,7 +140,10 @@ impl EffectKind {
     pub fn places_faces(self) -> bool {
         match self {
             EffectKind::ShapeSplit | EffectKind::PunchIn => true,
-            EffectKind::Title | EffectKind::TextBehindSubject | EffectKind::SubjectPop => false,
+            EffectKind::Title
+            | EffectKind::TextBehindSubject
+            | EffectKind::SubjectPop
+            | EffectKind::FreezeTitle => false,
         }
     }
 
@@ -138,7 +153,9 @@ impl EffectKind {
     /// ([`EffectKind::limits`]), which [`cutout_uses`] relies on.
     pub fn cutout(self) -> bool {
         match self {
-            EffectKind::TextBehindSubject | EffectKind::SubjectPop => true,
+            EffectKind::TextBehindSubject | EffectKind::SubjectPop | EffectKind::FreezeTitle => {
+                true
+            }
             EffectKind::Title | EffectKind::ShapeSplit | EffectKind::PunchIn => false,
         }
     }
@@ -183,6 +200,18 @@ impl EffectKind {
                  planned with music); a range with no hit at all is refused with the reason. \
                  Retimes, swaps and reorders move the hits on the next render."
             }
+            EffectKind::FreezeTitle => {
+                "Ends the reel: over the last slot's last `hold` seconds (default 1.5, 1 to 3) \
+                 the footage freezes on one frame, a white flash marks the freeze, and a big \
+                 upper-case title rises in behind the person matted from that frame, with an \
+                 optional subtitle fading in at the bottom of the safe zone, over the person. \
+                 The title is sized from its length and the frame's width, so it never wraps \
+                 or leaves the frame. Only on the reel's last slot (cover-framed), and the \
+                 freeze must come after the transition into it. Needs a person and room above \
+                 the head on the freeze frame, and a plain band behind the title there: adding \
+                 it, changing its params, or a swap, retime or rotate of its slot checks that \
+                 frame, and the render checks it again."
+            }
         }
     }
 
@@ -213,6 +242,11 @@ impl EffectKind {
                 slot_secs: 0.0..=30.0,
                 total_secs: 0.0..=30.0,
             },
+            EffectKind::FreezeTitle => Limits {
+                slots: 1..=1,
+                slot_secs: 1.0..=12.0,
+                total_secs: 1.0..=12.0,
+            },
         }
     }
 
@@ -224,6 +258,7 @@ impl EffectKind {
             EffectKind::TextBehindSubject => schemars::schema_for!(TextBehindParams),
             EffectKind::SubjectPop => schemars::schema_for!(SubjectPopParams),
             EffectKind::PunchIn => schemars::schema_for!(PunchInParams),
+            EffectKind::FreezeTitle => schemars::schema_for!(FreezeTitleParams),
         };
         serde_json::to_value(schema).expect("a schema serializes")
     }
@@ -236,6 +271,7 @@ impl EffectKind {
             EffectKind::TextBehindSubject => include_str!("../effects/text-behind-subject.js"),
             EffectKind::SubjectPop => include_str!("../effects/subject-pop.js"),
             EffectKind::PunchIn => include_str!("../effects/punch-in.js"),
+            EffectKind::FreezeTitle => include_str!("../effects/freeze-title.js"),
         }
     }
 }
@@ -254,6 +290,7 @@ pub enum Effect {
     TextBehindSubject(TextBehindParams),
     SubjectPop(SubjectPopParams),
     PunchIn(PunchInParams),
+    FreezeTitle(FreezeTitleParams),
 }
 
 impl Effect {
@@ -289,6 +326,11 @@ impl Effect {
                     serde_json::from_value(params).map_err(|e| invalid(format!("params: {e}")))?;
                 Ok(Effect::PunchIn(p.checked().map_err(invalid)?))
             }
+            EffectKind::FreezeTitle => {
+                let p: FreezeTitleParams =
+                    serde_json::from_value(params).map_err(|e| invalid(format!("params: {e}")))?;
+                Ok(Effect::FreezeTitle(p.checked().map_err(invalid)?))
+            }
         }
     }
 
@@ -299,6 +341,7 @@ impl Effect {
             Effect::TextBehindSubject(_) => EffectKind::TextBehindSubject,
             Effect::SubjectPop(_) => EffectKind::SubjectPop,
             Effect::PunchIn(_) => EffectKind::PunchIn,
+            Effect::FreezeTitle(_) => EffectKind::FreezeTitle,
         }
     }
 
@@ -310,18 +353,26 @@ impl Effect {
             Effect::TextBehindSubject(p) => serde_json::to_value(p).expect("params serialize"),
             Effect::SubjectPop(p) => serde_json::to_value(p).expect("params serialize"),
             Effect::PunchIn(p) => serde_json::to_value(p).expect("params serialize"),
+            Effect::FreezeTitle(p) => serde_json::to_value(p).expect("params serialize"),
         }
     }
 
-    /// Refuse params that do not fit the range `first..=last`, e.g. a
-    /// shape-split `shapes` list of the wrong length.
-    fn check_range(&self, first: usize, last: usize) -> std::result::Result<(), String> {
+    /// Refuse params that do not fit the range `first..=last` of the cut
+    /// list `slots`: a shape-split `shapes` list of the wrong length, a
+    /// freeze-title off the last slot or whose hold does not fit it.
+    fn check_range(
+        &self,
+        first: usize,
+        last: usize,
+        slots: &[SlotSpan],
+    ) -> std::result::Result<(), String> {
         match self {
             Effect::Title(_)
             | Effect::TextBehindSubject(_)
             | Effect::SubjectPop(_)
             | Effect::PunchIn(_) => Ok(()),
             Effect::ShapeSplit(p) => p.check_range(first, last),
+            Effect::FreezeTitle(p) => p.check_slot(last, slots),
         }
     }
 
@@ -332,7 +383,8 @@ impl Effect {
             Effect::Title(_)
             | Effect::TextBehindSubject(_)
             | Effect::SubjectPop(_)
-            | Effect::PunchIn(_) => None,
+            | Effect::PunchIn(_)
+            | Effect::FreezeTitle(_) => None,
             Effect::ShapeSplit(p) => p.fit_range(first, last),
         }
     }
@@ -345,7 +397,8 @@ impl Effect {
             Effect::Title(_)
             | Effect::TextBehindSubject(_)
             | Effect::SubjectPop(_)
-            | Effect::PunchIn(_) => vec![None; slots],
+            | Effect::PunchIn(_)
+            | Effect::FreezeTitle(_) => vec![None; slots],
             Effect::ShapeSplit(p) => p.covered_by(slots - 1, seed),
         }
     }
@@ -369,6 +422,7 @@ impl Effect {
             Effect::TextBehindSubject(p) => p.describe(),
             Effect::SubjectPop(p) => p.describe(),
             Effect::PunchIn(p) => p.describe(),
+            Effect::FreezeTitle(p) => p.describe(),
         }
     }
 }
@@ -596,15 +650,19 @@ pub fn cutout_uses(fx: &[EffectUse]) -> Vec<(usize, usize)> {
 pub struct SlotSpan {
     /// Seconds on screen.
     pub secs: f64,
-    /// Whether the joint into this slot is a cut.
+    /// Whether the joint into this slot is a hard cut (a cut or a flash).
     pub cut_in: bool,
+    /// Seconds of the joint into this slot (0 for a hard cut).
+    pub joint: f64,
 }
 
 /// Check `effects` against a cut list: [`check_limits`], then the rules
 /// that depend on the joints and on the range itself. A covering effect's
 /// slots after its first must join with cuts (its shapes are those
-/// joints); the joint into its first slot and out of its last are free.
-/// Messages name the effect by its 1-based place.
+/// joints); the joint into its first slot and out of its last are free. A
+/// freeze-title sits on the last slot, its hold within the slot after the
+/// joint into it ([`FreezeTitleParams::check_slot`]). Messages name the
+/// effect by its 1-based place.
 pub fn check(effects: &[EffectUse], slots: &[SlotSpan]) -> Result<()> {
     let secs: Vec<f64> = slots.iter().map(|s| s.secs).collect();
     check_limits(effects, &secs)?;
@@ -626,7 +684,7 @@ pub fn check(effects: &[EffectUse], slots: &[SlotSpan]) -> Result<()> {
             });
         }
         u.effect
-            .check_range(first, last)
+            .check_range(first, last, slots)
             .map_err(|reason| Error::InvalidEffect {
                 reason: format!("{who}: {reason}"),
             })?;
@@ -940,7 +998,11 @@ mod tests {
     /// A cut list of `secs` joined by cuts.
     fn cuts(secs: &[f64]) -> Vec<SlotSpan> {
         secs.iter()
-            .map(|&secs| SlotSpan { secs, cut_in: true })
+            .map(|&secs| SlotSpan {
+                secs,
+                cut_in: true,
+                joint: 0.0,
+            })
             .collect()
     }
 
@@ -1394,11 +1456,15 @@ mod tests {
     }
 
     #[test]
-    fn the_cutout_effects_are_text_behind_and_subject_pop() {
+    fn the_cutout_effects_are_text_behind_subject_pop_and_freeze_title() {
         let cutout: Vec<EffectKind> = EffectKind::ALL.into_iter().filter(|k| k.cutout()).collect();
         assert_eq!(
             cutout,
-            [EffectKind::TextBehindSubject, EffectKind::SubjectPop]
+            [
+                EffectKind::TextBehindSubject,
+                EffectKind::SubjectPop,
+                EffectKind::FreezeTitle
+            ]
         );
         let fx = [use_of(1, 1), behind_over(2, 2), pop_over(4, 4)];
         assert_eq!(cutout_uses(&fx), [(1, 1), (2, 3)]);

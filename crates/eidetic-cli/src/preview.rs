@@ -394,6 +394,7 @@ pub fn label_lines(tile: &Tile, opens: bool) -> [String; 2] {
         // The first shot has no predecessor, so no joint is ever rendered.
         _ if opens => "OPEN".to_string(),
         Transition::Cut => "CUT".to_string(),
+        Transition::Flash { fade, .. } => format!("FLASH {fade:.2}s"),
         Transition::Crossfade { secs } => format!("XFADE {secs:.2}s"),
         Transition::DipToBlack { secs } => format!("DIP {secs:.2}s"),
         Transition::Slide { secs } => format!("SLIDE {secs:.2}s"),

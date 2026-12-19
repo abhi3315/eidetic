@@ -22,8 +22,8 @@ use crate::reel::{self, Slot, Transition};
 use anyhow::Result;
 use eidetic_render::effects::text_behind::FrameBand;
 use eidetic_render::effects::{
-    Effect, EffectKind, EffectUse, PunchInParams, ShapeSplitParams, SubjectPopParams,
-    TextBehindParams, punch_in,
+    Effect, EffectKind, EffectUse, FreezeTitleParams, PunchInParams, ShapeSplitParams,
+    SubjectPopParams, TextBehindParams, punch_in,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -55,8 +55,10 @@ pub struct Recipe {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, Param>,
     /// The joint between shots inside a section unless the section sets its
-    /// own: cut, crossfade, dip, slide or whip, optionally `:secs`. Default
-    /// cut. Joints between sections are always a short crossfade.
+    /// own: cut, crossfade, dip, slide or whip, optionally `:secs`, or
+    /// flash (a cut under a white flash), optionally `:FADE` or
+    /// `:FADE:STRENGTH`. Default cut. Joints between sections are always a
+    /// short crossfade.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition: Option<String>,
     /// One colour grade over the whole reel: natural, vivid, warm, cool,
@@ -194,8 +196,9 @@ pub struct Section {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transition: Option<String>,
     /// An effect to place in this section where its footage fits it
-    /// (format 2): shape-split, text-behind-subject, punch-in or
-    /// subject-pop, with that effect's params beside `use`. Or an array of
+    /// (format 2): shape-split, text-behind-subject, punch-in, subject-pop
+    /// or freeze-title (only ever on the reel's last slot, so in practice
+    /// the closing section's), with that effect's params beside `use`. Or an array of
     /// 1 to 3 of them: alternatives tried in order, the first that places
     /// wins and the rest are not tried.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -280,15 +283,25 @@ impl JsonSchema for SectionEffects {
 }
 
 /// The effects a recipe section may ask for.
-const PLACEABLE: [EffectKind; 4] = [
+const PLACEABLE: [EffectKind; 5] = [
     EffectKind::ShapeSplit,
     EffectKind::TextBehindSubject,
     EffectKind::PunchIn,
     EffectKind::SubjectPop,
+    EffectKind::FreezeTitle,
 ];
 
-/// The fields of a text-behind-subject that are templates in a recipe.
-const TEXT_FIELDS: [&str; 2] = ["text", "kicker"];
+/// The fields of the text effects (text-behind-subject, freeze-title) that
+/// are templates in a recipe; each effect has some of them.
+const TEXT_FIELDS: [&str; 3] = ["text", "kicker", "subtitle"];
+
+/// Whether `kind` is a text effect whose [`TEXT_FIELDS`] are templates.
+fn is_text(kind: EffectKind) -> bool {
+    matches!(
+        kind,
+        EffectKind::TextBehindSubject | EffectKind::FreezeTitle
+    )
+}
 
 /// The placeholder a text template may use without declaring it: the place
 /// name of the shot the text lands on.
@@ -309,6 +322,7 @@ impl JsonSchema for SectionEffect {
                 EffectKind::TextBehindSubject => TextBehindParams::json_schema(generator),
                 EffectKind::PunchIn => PunchInParams::json_schema(generator),
                 EffectKind::SubjectPop => SubjectPopParams::json_schema(generator),
+                EffectKind::FreezeTitle => FreezeTitleParams::json_schema(generator),
                 EffectKind::Title => unreachable!("{kind} is not in PLACEABLE"),
             };
             let obj = schema
@@ -425,7 +439,8 @@ pub struct Planned {
 #[derive(Debug, Clone, PartialEq)]
 pub enum EffectAsk {
     ShapeSplit(ShapeSplitParams),
-    TextBehind(TextAsk),
+    /// A text-behind-subject or a freeze-title, its text still templates.
+    Text(TextAsk),
     PunchIn(PunchInParams),
     SubjectPop(SubjectPopParams),
 }
@@ -434,7 +449,7 @@ impl EffectAsk {
     pub fn kind(&self) -> EffectKind {
         match self {
             EffectAsk::ShapeSplit(_) => EffectKind::ShapeSplit,
-            EffectAsk::TextBehind(_) => EffectKind::TextBehindSubject,
+            EffectAsk::Text(t) => t.kind,
             EffectAsk::PunchIn(_) => EffectKind::PunchIn,
             EffectAsk::SubjectPop(_) => EffectKind::SubjectPop,
         }
@@ -455,7 +470,7 @@ impl EffectAsk {
         match self {
             EffectAsk::ShapeSplit(_) => 0,
             EffectAsk::PunchIn(_) => 1,
-            EffectAsk::TextBehind(_) | EffectAsk::SubjectPop(_) => 2,
+            EffectAsk::Text(_) | EffectAsk::SubjectPop(_) => 2,
         }
     }
 }
@@ -473,17 +488,19 @@ fn pop_name(p: &SubjectPopParams) -> String {
     }
 }
 
-/// A text-behind-subject whose `text` and `kicker` are still templates:
-/// they are filled once the shot, and so its place name, is known.
+/// A text effect (text-behind-subject, freeze-title) whose text fields are
+/// still templates: they are filled once the shot, and so its place name,
+/// is known.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TextAsk {
+    kind: EffectKind,
     params: Map<String, Value>,
     /// The recipe's param values.
     values: BTreeMap<String, String>,
 }
 
 impl TextAsk {
-    /// Whether the text or kicker shows the shot's place name.
+    /// Whether any text field shows the shot's place name.
     pub fn needs_place(&self) -> bool {
         TEXT_FIELDS.iter().any(|f| {
             self.params
@@ -494,10 +511,10 @@ impl TextAsk {
         })
     }
 
-    /// The params with the templates filled from the recipe's values and
-    /// `place`, checked as add_effect checks them; or why they are refused
-    /// (a place name too long, say).
-    pub fn text_for(&self, place: Option<&str>) -> std::result::Result<TextBehindParams, String> {
+    /// The effect with its templates filled from the recipe's values and
+    /// `place`, checked as add_effect checks it; or why it is refused (a
+    /// place name too long, say).
+    pub fn text_for(&self, place: Option<&str>) -> std::result::Result<Effect, String> {
         let mut values = self.values.clone();
         match place {
             Some(p) => {
@@ -512,11 +529,7 @@ impl TextAsk {
                 *t = fill(t, &values);
             }
         }
-        match Effect::new(EffectKind::TextBehindSubject, Value::Object(params)) {
-            Ok(Effect::TextBehindSubject(p)) => Ok(p),
-            Ok(_) => unreachable!("Effect::new returns the kind it is given"),
-            Err(e) => Err(e.to_string()),
-        }
+        Effect::new(self.kind, Value::Object(params)).map_err(|e| e.to_string())
     }
 }
 
@@ -756,7 +769,7 @@ fn check_effect(
         return None;
     };
     let mut params = e.params.clone();
-    if kind == EffectKind::TextBehindSubject {
+    if is_text(kind) {
         for field in TEXT_FIELDS {
             let Some(Value::String(t)) = params.get_mut(field) else {
                 continue;
@@ -908,13 +921,15 @@ pub fn plan(r: &Recipe, given: &BTreeMap<String, String>) -> Result<Vec<Planned>
 
 /// The typed form of an effect [`check`] accepted.
 fn effect_ask(e: &SectionEffect, values: &BTreeMap<String, String>) -> Result<EffectAsk> {
-    if e.kind == EffectKind::TextBehindSubject.id() {
-        return Ok(EffectAsk::TextBehind(TextAsk {
+    let kind = EffectKind::parse(&e.kind)?;
+    if is_text(kind) {
+        return Ok(EffectAsk::Text(TextAsk {
+            kind,
             params: e.params.clone(),
             values: values.clone(),
         }));
     }
-    match Effect::new(EffectKind::parse(&e.kind)?, Value::Object(e.params.clone()))? {
+    match Effect::new(kind, Value::Object(e.params.clone()))? {
         Effect::ShapeSplit(p) => Ok(EffectAsk::ShapeSplit(p)),
         Effect::PunchIn(p) => Ok(EffectAsk::PunchIn(p)),
         Effect::SubjectPop(p) => Ok(EffectAsk::SubjectPop(p)),
@@ -990,19 +1005,21 @@ pub fn assign(sections: &[Planned], starts: &[f64], hot: &[bool], total: f64) ->
 /// about 3 frames a second on a CPU).
 pub const MAX_CUTOUT_TRIES: usize = 3;
 
-/// The plan's check of slot `i` for the text-behind-subject `p` at `size`:
-/// every visible frame the render checks ([`reel::Frames::Every`]), its
-/// bands from `bands`, judged by the same [`reel::check_text_behind`]. So a
+/// The plan's check of slot `i` for the text `p` at `size` on `frames`
+/// (see [`Cutout::text`]: every visible frame the render checks for a
+/// text-behind-subject, the frozen frame for a freeze-title), its bands
+/// from `bands`, judged by the same [`reel::check_text_behind`]. So a
 /// placed use is one the full-size render's check accepts on the slot as
 /// planned.
 pub fn check_candidate(
     slots: &[Slot],
     i: usize,
     p: &TextBehindParams,
+    frames: reel::Frames,
     size: (u32, u32),
     bands: impl FnOnce(&[usize]) -> Result<Vec<FrameBand>>,
 ) -> std::result::Result<(), Refusal> {
-    reel::check_text_behind(slots[i].duration, reel::Frames::Every, p, size, bands)
+    reel::check_text_behind(slots[i].duration, frames, p, size, bands)
         .map(|_| ())
         .map_err(|e| Refusal::Shot(format!("{e:#}")))
 }
@@ -1025,9 +1042,25 @@ pub fn check_pop_candidate(
 pub enum Cutout<'a> {
     Text(&'a TextBehindParams),
     Pop,
+    /// A freeze-title: its title judged as a text-behind-subject's text on
+    /// its one frozen frame ([`reel::Frames::freeze`]).
+    Freeze(&'a FreezeTitleParams),
 }
 
-/// Why the frame check refused a text-behind-subject or a subject-pop.
+impl Cutout<'_> {
+    /// The text a text effect's check judges on a slot of `secs`, and on
+    /// which frames: a text-behind-subject's on every visible frame, a
+    /// freeze-title's title on its frozen frame. None for a subject-pop.
+    pub fn text(self, secs: f64) -> Option<(TextBehindParams, reel::Frames)> {
+        match self {
+            Cutout::Text(p) => Some((p.clone(), reel::Frames::Every)),
+            Cutout::Freeze(p) => Some((p.text_behind(), reel::Frames::freeze(secs, p))),
+            Cutout::Pop => None,
+        }
+    }
+}
+
+/// Why the frame check refused a person-matte effect.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Refusal {
     /// This shot does not take the effect; the next one may.
@@ -1095,8 +1128,9 @@ pub fn place_shape_split(
     };
     let (first, last) = (run[0], run[run.len() - 1]);
     let mut changed = 0;
+    // A flash is already a hard cut, so it stays.
     for &i in &run[1..] {
-        if slots[i].transition_in != Transition::Cut {
+        if !slots[i].transition_in.is_cut() {
             slots[i].transition_in = Transition::Cut;
             changed += 1;
         }
@@ -1307,32 +1341,49 @@ pub fn place_punch_in(
     (uses, note)
 }
 
-/// Put section `k`'s text-behind-subject on the first of its slots, in
-/// order, that passes `check` (every visible frame, as the render checks;
-/// see [`check_candidate`]). When the
-/// text shows `{place}`, a slot is a candidate only if `places[i]` names
-/// its place; slots whose filled text the effect refuses, whose length is
-/// out of the effect's limits or that are not cover-framed under `fit` are
+/// Put section `k`'s text effect `ask` on the first of its slots, in
+/// order, that passes `check` (the frames the render checks; see
+/// [`check_candidate`]). A text-behind-subject may land on any of the
+/// section's slots; a freeze-title ends the reel, so its one candidate is
+/// the reel's last slot, when that is in this section. When the text shows
+/// `{place}`, a slot is a candidate only if `places[i]` names its place;
+/// slots whose filled text the effect refuses, whose length is out of the
+/// effect's limits, that are not cover-framed under `fit`, or (a
+/// freeze-title) too short for its hold after the joint into them are
 /// skipped without a check. At most [`MAX_CUTOUT_TRIES`] slots are checked,
 /// and a [`Refusal::Unavailable`] stops at once.
-pub fn place_text_behind(
+pub fn place_text(
     slots: &[Slot],
     section_of: &[usize],
     k: usize,
     fit: reel::Fit,
     places: &[Option<String>],
     ask: &TextAsk,
-    mut check: impl FnMut(usize, &TextBehindParams) -> std::result::Result<(), Refusal>,
+    mut check: impl FnMut(usize, Cutout<'_>) -> std::result::Result<(), Refusal>,
 ) -> (Option<EffectUse>, String) {
-    let kind = EffectKind::TextBehindSubject;
+    let kind = ask.kind;
     let not = |why: String| (None, format!("{kind} not placed: {why}"));
-    let mut any = false;
+    let mut candidates: Vec<usize> = slots_of(section_of, slots.len(), k).collect();
+    if candidates.is_empty() {
+        return not("no slot of the reel is in this section".into());
+    }
+    if kind == EffectKind::FreezeTitle {
+        let last = slots.len() - 1;
+        if !candidates.contains(&last) {
+            return not(format!(
+                "a freeze-title ends the reel, and the last slot (slot {}) is not in this \
+                 section",
+                last + 1
+            ));
+        }
+        candidates = vec![last];
+    }
+    let spans = reel::effect_spans(slots);
     let mut placeless = 0;
     let mut reasons: Vec<String> = Vec::new();
     let mut tries = 0;
     let mut capped = false;
-    for i in slots_of(section_of, slots.len(), k) {
-        any = true;
+    for i in candidates {
         let n = i + 1;
         let place = places
             .get(i)
@@ -1347,8 +1398,8 @@ pub fn place_text_behind(
             Some(p) => format!("slot {n} ({p})"),
             None => format!("slot {n}"),
         };
-        let params = match ask.text_for(place) {
-            Ok(p) => p,
+        let effect = match ask.text_for(place) {
+            Ok(e) => e,
             Err(why) => {
                 reasons.push(format!("{shot} not tried: {why}"));
                 continue;
@@ -1358,33 +1409,45 @@ pub fn place_text_behind(
             reasons.push(format!("{shot} not tried: {why}"));
             continue;
         }
+        let (cutout, text) = match &effect {
+            Effect::TextBehindSubject(p) => (Cutout::Text(p), p.text.clone()),
+            Effect::FreezeTitle(p) => {
+                if let Err(why) = p.check_slot(n, &spans) {
+                    reasons.push(format!("{shot} not tried: {why}"));
+                    continue;
+                }
+                (Cutout::Freeze(p), p.text.clone())
+            }
+            other => unreachable!("a text ask fills a text effect, not {}", other.kind()),
+        };
         if tries == MAX_CUTOUT_TRIES {
             capped = true;
             break;
         }
         tries += 1;
-        match check(i, &params) {
+        match check(i, cutout) {
             Ok(()) => {
-                let text = format!("{:?}", params.text);
                 return (
                     Some(EffectUse {
-                        effect: Effect::TextBehindSubject(params),
+                        effect,
                         first: n,
                         last: n,
                         seed: 0,
                     }),
-                    format!("{kind} {text} placed on {shot}"),
+                    format!("{kind} {text:?} placed on {shot}"),
                 );
             }
             Err(Refusal::Shot(why)) => reasons.push(format!("{shot}: {why}")),
             Err(Refusal::Unavailable(why)) => return not(why),
         }
     }
-    if !any {
-        return not("no slot of the reel is in this section".into());
-    }
     if reasons.is_empty() {
-        return not("no shot in this section has a place name (assets.place)".into());
+        let none = if kind == EffectKind::FreezeTitle {
+            "the reel's last shot has no place name (assets.place)"
+        } else {
+            "no shot in this section has a place name (assets.place)"
+        };
+        return not(none.into());
     }
     if placeless > 0 {
         reasons.push(format!(
@@ -1536,12 +1599,11 @@ pub fn place_effects(
                         (u.into_iter().collect(), note)
                     }
                     EffectAsk::PunchIn(p) => place_punch_in(slots, section_of, beats, k, p),
-                    EffectAsk::TextBehind(t) => {
+                    EffectAsk::Text(t) => {
                         let slots = &*slots;
-                        let (u, note) =
-                            place_text_behind(slots, section_of, k, fit, places, t, |i, p| {
-                                check(slots, i, Cutout::Text(p))
-                            });
+                        let (u, note) = place_text(slots, section_of, k, fit, places, t, |i, c| {
+                            check(slots, i, c)
+                        });
                         (u.into_iter().collect(), note)
                     }
                     EffectAsk::SubjectPop(p) => {
@@ -1899,7 +1961,7 @@ mod tests {
         let r = parse(&serde_json::to_vec(&v).unwrap()).unwrap();
         assert_eq!(serde_json::to_value(&r).unwrap(), v);
         let p = plan(&r, &BTreeMap::new()).unwrap();
-        let [EffectAsk::TextBehind(t)] = p[0].effects.as_slice() else {
+        let [EffectAsk::Text(t)] = p[0].effects.as_slice() else {
             panic!(
                 "the opening asks for a text-behind-subject: {:?}",
                 p[0].effects
@@ -1942,7 +2004,7 @@ mod tests {
         refused(
             &|v| v["sections"][1]["effect"]["use"] = json!("sparkle"),
             "sections[1].effect.use: unknown effect \"sparkle\"; a recipe places shape-split, \
-             text-behind-subject, punch-in or subject-pop",
+             text-behind-subject, punch-in, subject-pop or freeze-title",
         );
         // A subject-pop's params are checked as add_effect checks them.
         let pop = |field: &'static str, value: Value| {
@@ -2053,11 +2115,10 @@ mod tests {
     fn text_templates_fill_from_the_shot_and_the_params() {
         let r = parse(&serde_json::to_vec(&with_effects()).unwrap()).unwrap();
         let given = BTreeMap::from([("region".to_string(), "Ladakh".to_string())]);
-        let Some(EffectAsk::TextBehind(t)) = plan(&r, &given).unwrap().remove(0).effects.pop()
-        else {
+        let Some(EffectAsk::Text(t)) = plan(&r, &given).unwrap().remove(0).effects.pop() else {
             panic!("the opening asks for a text-behind-subject")
         };
-        let p = t.text_for(Some("Leh")).unwrap();
+        let p = behind(t.text_for(Some("Leh")).unwrap());
         assert_eq!(p.text, "Leh");
         assert_eq!(p.kicker.as_deref(), Some("Ladakh trip"));
         assert!(t.text_for(None).unwrap_err().contains("no place name"));
@@ -2305,9 +2366,14 @@ mod tests {
                 "shape-split",
                 "text-behind-subject",
                 "punch-in",
-                "subject-pop"
+                "subject-pop",
+                "freeze-title"
             ]
         );
+        let freeze = &branches[4]["properties"];
+        for field in ["text", "subtitle", "colour", "accent", "hold"] {
+            assert!(freeze.get(field).is_some(), "{field} in {freeze}");
+        }
         let pop = &branches[3]["properties"];
         for field in ["background", "amount"] {
             assert!(pop.get(field).is_some(), "{field} in {pop}");
@@ -2481,12 +2547,28 @@ mod tests {
         );
     }
 
+    /// A filled text-behind-subject's params.
+    fn behind(e: Effect) -> TextBehindParams {
+        match e {
+            Effect::TextBehindSubject(p) => p,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The text-behind-subject params a text check is for.
+    fn text_of(c: Cutout<'_>) -> TextBehindParams {
+        match c {
+            Cutout::Text(p) => p.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
     fn text_ask(effect: serde_json::Value) -> TextAsk {
         let mut v = with_effects();
         v["sections"][0]["effect"] = effect;
         let r = parse(&serde_json::to_vec(&v).unwrap()).unwrap();
         match plan(&r, &BTreeMap::new()).unwrap().remove(0).effects.pop() {
-            Some(EffectAsk::TextBehind(t)) => t,
+            Some(EffectAsk::Text(t)) => t,
             other => panic!("{other:?}"),
         }
     }
@@ -2506,15 +2588,15 @@ mod tests {
         let s = slots(&[2.0; 5]);
         let at = places(&[None, Some("Rishikesh"), Some("Goa"), None, Some("Leh")]);
         let mut tried = Vec::new();
-        let (u, note) = place_text_behind(
+        let (u, note) = place_text(
             &s,
             &[0; 5],
             0,
             reel::Fit::Auto,
             &at,
             &place_ask(),
-            |i, p| {
-                tried.push((i, p.text.clone()));
+            |i, c| {
+                tried.push((i, text_of(c).text));
                 if i == 1 {
                     Err(Refusal::Shot("the background is busy".into()))
                 } else {
@@ -2555,22 +2637,22 @@ mod tests {
         let ask = text_ask(
             json!({"use": "text-behind-subject", "text": "Son Tra", "kicker": "{region} trip"}),
         );
-        let p = ask.text_for(None).unwrap();
+        let p = behind(ask.text_for(None).unwrap());
         assert!(check_shot(&[(0.0, band(400))], &p, size).is_ok());
         // Frame 9 (0.30 s), between the samples 5 and 16, has the head at
         // y 152, above the safe zone's top (y 288).
         let rising = |n: usize| band(if n == 9 { 76 } else { 400 });
         let s = slots(&[1.86]);
         let mut seen = Vec::new();
-        let (u, note) = place_text_behind(
+        let (u, note) = place_text(
             &s,
             &[0],
             0,
             reel::Fit::Cover,
             &places(&[None]),
             &ask,
-            |i, p| {
-                check_candidate(&s, i, p, size, |picks| {
+            |i, c| {
+                check_candidate(&s, i, &text_of(c), reel::Frames::Every, size, |picks| {
                     seen = picks.to_vec();
                     Ok(picks.iter().map(|&n| rising(n)).collect())
                 })
@@ -2589,15 +2671,15 @@ mod tests {
         assert!(sampled.is_ok(), "{sampled:?}");
 
         // A shot that passes every frame is placed.
-        let (u, note) = place_text_behind(
+        let (u, note) = place_text(
             &s,
             &[0],
             0,
             reel::Fit::Cover,
             &places(&[None]),
             &ask,
-            |i, p| {
-                check_candidate(&s, i, p, size, |picks| {
+            |i, c| {
+                check_candidate(&s, i, &text_of(c), reel::Frames::Every, size, |picks| {
                     Ok(picks.iter().map(|_| band(400)).collect())
                 })
             },
@@ -2612,7 +2694,7 @@ mod tests {
         let s = slots(&[2.0; 6]);
         let at = places(&[Some("A"), Some("B"), None, Some("C"), Some("D"), Some("E")]);
         let mut calls = 0;
-        let (u, note) = place_text_behind(
+        let (u, note) = place_text(
             &s,
             &[0; 6],
             0,
@@ -2647,7 +2729,7 @@ mod tests {
             None,
         ]);
         let mut tried = Vec::new();
-        let (u, note) = place_text_behind(
+        let (u, note) = place_text(
             &s,
             &[0; 5],
             0,
@@ -2671,7 +2753,7 @@ mod tests {
             None,
             None,
         ]);
-        let (u, note) = place_text_behind(
+        let (u, note) = place_text(
             &s,
             &[0; 5],
             0,
@@ -2694,7 +2776,7 @@ mod tests {
     #[test]
     fn text_behind_without_places_or_a_matte_is_not_placed() {
         let s = slots(&[2.0; 3]);
-        let (u, note) = place_text_behind(
+        let (u, note) = place_text(
             &s,
             &[0; 3],
             0,
@@ -2712,7 +2794,7 @@ mod tests {
 
         let at = places(&[Some("A"), Some("B"), Some("C")]);
         let mut calls = 0;
-        let (u, note) = place_text_behind(
+        let (u, note) = place_text(
             &s,
             &[0; 3],
             0,
@@ -2737,8 +2819,7 @@ mod tests {
         // A text that shows no place name takes shots without one.
         let fixed =
             text_ask(json!({"use": "text-behind-subject", "text": "Summer", "kicker": "{region}"}));
-        let (u, note) =
-            place_text_behind(&s, &[0; 3], 0, reel::Fit::Auto, &[], &fixed, |_, _| Ok(()));
+        let (u, note) = place_text(&s, &[0; 3], 0, reel::Fit::Auto, &[], &fixed, |_, _| Ok(()));
         assert_eq!(u.map(|u| u.first), Some(1));
         assert_eq!(note, "text-behind-subject \"Summer\" placed on slot 1");
     }
@@ -2949,6 +3030,183 @@ mod tests {
         (placed, notes)
     }
 
+    /// A recipe that cuts on flashes and ends on a freeze-title of the
+    /// shot's place.
+    fn closing_freeze() -> serde_json::Value {
+        json!({
+            "recipe": 2,
+            "name": "Postcard",
+            "transition": "flash:0.25",
+            "params": {"region": {"description": "the region", "default": "Goa"}},
+            "sections": [
+                {"role": "opening", "queries": ["a wide beach"]},
+                {"role": "drop", "queries": ["people jumping"], "transition": "flash:0.3:1"},
+                {"role": "closing", "queries": ["friends smiling"],
+                 "effect": {"use": "freeze-title", "text": "{place}", "subtitle": "{region} trip"}}
+            ]
+        })
+    }
+
+    #[test]
+    fn a_recipe_plans_flash_joints_and_a_closing_freeze_title() {
+        let v = closing_freeze();
+        let r = parse(&serde_json::to_vec(&v).unwrap()).unwrap();
+        assert_eq!(serde_json::to_value(&r).unwrap(), v);
+        let p = plan(&r, &BTreeMap::new()).unwrap();
+        let flash = |strength, fade| Transition::Flash { strength, fade };
+        assert_eq!(p[0].transition, flash(0.6, 0.25), "the recipe's own");
+        assert_eq!(p[1].transition, flash(1.0, 0.3), "the section's");
+        let [EffectAsk::Text(t)] = p[2].effects.as_slice() else {
+            panic!("{:?}", p[2].effects)
+        };
+        assert_eq!(t.kind, EffectKind::FreezeTitle);
+        assert!(t.needs_place());
+        match t.text_for(Some("Panaji")).unwrap() {
+            Effect::FreezeTitle(f) => {
+                assert_eq!(f.text, "Panaji");
+                assert_eq!(f.subtitle.as_deref(), Some("Goa trip"));
+            }
+            other => panic!("{other:?}"),
+        }
+        // Its params are checked as add_effect checks them.
+        let mut bad = closing_freeze();
+        bad["sections"][2]["effect"]["hold"] = json!(5);
+        let e = errors(bad).join("\n");
+        assert!(
+            e.contains("sections[2].effect: freeze-title: hold 5 is outside 1 to 3 s"),
+            "{e}"
+        );
+        let mut bad = closing_freeze();
+        bad["sections"][2]["effect"]["kicker"] = json!("x");
+        let e = errors(bad).join("\n");
+        assert!(e.contains("unknown field `kicker`"), "{e}");
+        // A flash's numbers are checked too.
+        let mut bad = closing_freeze();
+        bad["transition"] = json!("flash:0.9");
+        let e = errors(bad).join("\n");
+        assert!(e.contains("transition: a flash's fade is 0.9"), "{e}");
+    }
+
+    /// Place the closing freeze-title over `secs` photo slots, the last
+    /// `closing` of them in the closing section, every slot in Goa.
+    fn place_freeze(
+        secs: &[f64],
+        closing: usize,
+        check: impl FnMut(&[Slot], usize, Cutout<'_>) -> std::result::Result<(), Refusal>,
+    ) -> (Vec<Slot>, Vec<EffectUse>, Vec<String>) {
+        let r = parse(&serde_json::to_vec(&closing_freeze()).unwrap()).unwrap();
+        let sections = plan(&r, &BTreeMap::new()).unwrap();
+        let mut s = slots(secs);
+        let n = s.len();
+        let section_of: Vec<usize> = (0..n)
+            .map(|i| if i + closing >= n { 2 } else { 1 })
+            .collect();
+        let (placed, notes) = place_effects(
+            &mut s,
+            &section_of,
+            &sections,
+            &places(&vec![Some("Goa"); n]),
+            reel::Fit::Auto,
+            None,
+            None,
+            check,
+        );
+        (s, placed, notes)
+    }
+
+    #[test]
+    fn a_freeze_title_is_placed_only_on_the_reels_last_slot() {
+        let mut checked = Vec::new();
+        let (s, placed, notes) = place_freeze(&[2.0, 2.0, 3.0, 3.0], 2, |_, i, c| {
+            let Cutout::Freeze(p) = c else {
+                panic!("{c:?}")
+            };
+            checked.push((i, p.text.clone()));
+            Ok(())
+        });
+        assert_eq!(checked, [(3, "Goa".to_string())], "only the last slot");
+        assert_eq!(kinds_at(&placed), [(EffectKind::FreezeTitle, 4, 4)]);
+        assert_eq!(
+            notes,
+            ["closing: freeze-title \"Goa\" placed on slot 4 (Goa)"]
+        );
+        // What add_effect checks accepts it.
+        eidetic_render::effects::check(&placed, &reel::effect_spans(&s)).unwrap();
+
+        // Refused on its frozen frame: the reason, and no other slot tried.
+        let mut tried = 0;
+        let (_, placed, notes) = place_freeze(&[2.0, 2.0, 3.0, 3.0], 2, |_, _, _| {
+            tried += 1;
+            Err(Refusal::Shot("no person at 1.50 s".into()))
+        });
+        assert!(placed.is_empty());
+        assert_eq!(tried, 1);
+        assert_eq!(
+            notes,
+            ["closing: freeze-title not placed: slot 4 (Goa): no person at 1.50 s"]
+        );
+    }
+
+    #[test]
+    fn a_freeze_title_that_cannot_end_the_reel_is_noted_without_a_check() {
+        let never = |_: &[Slot], _, _: Cutout<'_>| -> std::result::Result<(), Refusal> {
+            panic!("nothing fits, so nothing is checked")
+        };
+        // The closing section has no slot (the library ran short).
+        let (_, placed, notes) = place_freeze(&[2.0, 2.0, 3.0], 0, never);
+        assert!(placed.is_empty());
+        assert_eq!(
+            notes,
+            ["closing: freeze-title not placed: no slot of the reel is in this section"]
+        );
+        // A 1.6 s last slot entered by a 0.2 s crossfade leaves 1.4 s for
+        // the 1.5 s hold.
+        let (_, placed, notes) = place_freeze(&[2.0, 2.0, 1.6], 1, never);
+        assert!(placed.is_empty());
+        assert!(
+            notes[0].starts_with(
+                "closing: freeze-title not placed: slot 3 (Goa) not tried: a hold of 1.50 s \
+                 does not fit slot 3, which shows 1.40 s after the 0.20 s transition into it"
+            ),
+            "{notes:?}"
+        );
+        // Too long for the effect's limits.
+        let (_, placed, notes) = place_freeze(&[2.0, 2.0, 13.0], 1, never);
+        assert!(placed.is_empty());
+        assert!(
+            notes[0].contains(
+                "slot 3 (Goa) not tried: it runs 13.00 s; a freeze-title's slot runs 1 to 12 s"
+            ),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn a_freeze_title_outside_the_last_section_says_why_it_cannot_place() {
+        // The closing section's slot is not the reel's last.
+        let r = parse(&serde_json::to_vec(&closing_freeze()).unwrap()).unwrap();
+        let sections = plan(&r, &BTreeMap::new()).unwrap();
+        let mut s = slots(&[2.0, 2.0, 3.0]);
+        let (placed, notes) = place_effects(
+            &mut s,
+            &[1, 2, 1],
+            &sections,
+            &places(&[Some("Goa"); 3]),
+            reel::Fit::Auto,
+            None,
+            None,
+            |_, _, _| panic!("no candidate"),
+        );
+        assert!(placed.is_empty());
+        assert_eq!(
+            notes,
+            [
+                "closing: freeze-title not placed: a freeze-title ends the reel, and the last \
+                 slot (slot 3) is not in this section"
+            ]
+        );
+    }
+
     fn kinds_at(placed: &[EffectUse]) -> Vec<(EffectKind, usize, usize)> {
         placed
             .iter()
@@ -2960,7 +3218,7 @@ mod tests {
     fn a_refused_text_falls_back_to_the_subject_pop() {
         let mut checked = Vec::new();
         let (placed, notes) = place_over(&text_then_pop(), |_, i, c| match c {
-            Cutout::Text(_) => {
+            Cutout::Text(_) | Cutout::Freeze(_) => {
                 checked.push(("text", i));
                 Err(Refusal::Shot("the band above the head is busy".into()))
             }
@@ -2994,7 +3252,7 @@ mod tests {
     #[test]
     fn a_placed_text_means_the_subject_pop_is_never_checked() {
         let (placed, notes) = place_over(&text_then_pop(), |_, _, c| match c {
-            Cutout::Text(_) => Ok(()),
+            Cutout::Text(_) | Cutout::Freeze(_) => Ok(()),
             Cutout::Pop => panic!("the text placed, so the subject-pop is not tried"),
         });
         assert_eq!(placed[0].effect.kind(), EffectKind::TextBehindSubject);
@@ -3013,7 +3271,7 @@ mod tests {
         ]));
         let (placed, notes) = place_over(&sections, |_, i, c| {
             Err(Refusal::Shot(match c {
-                Cutout::Text(_) => format!("head too close in slot {}", i + 1),
+                Cutout::Text(_) | Cutout::Freeze(_) => format!("head too close in slot {}", i + 1),
                 Cutout::Pop => format!("the person fills slot {}", i + 1),
             }))
         });
@@ -3361,7 +3619,7 @@ mod tests {
                     "the split is placed first"
                 );
                 match c {
-                    Cutout::Text(_) => {
+                    Cutout::Text(_) | Cutout::Freeze(_) => {
                         checks.push(("text", i));
                         Err(Refusal::Shot("head too close to the top at 0.30 s".into()))
                     }

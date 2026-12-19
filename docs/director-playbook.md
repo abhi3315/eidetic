@@ -126,9 +126,10 @@ not invented.
 
 Effects sit on their own track over a run of slots. `list_effects` names
 them (today: `title`, `shape-split`, `text-behind-subject`,
-`subject-pop` and `punch-in`) with their kind, limits and a
+`subject-pop`, `punch-in` and `freeze-title`) with their kind, limits and a
 `params_schema`; read it before the first `add_effect`. An **overlay**
-(`title`, `text-behind-subject`, `subject-pop`, `punch-in`) draws over
+(`title`, `text-behind-subject`, `subject-pop`, `punch-in`,
+`freeze-title`) draws over
 its slots or inside their panels, and they play and join as usual. A
 **covering** effect (`shape-split`) composes its slots itself.
 
@@ -316,13 +317,67 @@ slot's accent, so hits land on the beats after it.
 - **Joints are untouched.** Transitions into, out of and inside the range
   play as without it; a `punch` that ends a slot zoomed in stays zoomed
   through a crossfade out of it.
+
+### Freeze-title
+
+The ending: the last shot freezes on one frame, a white flash marks the
+freeze, and the title rises in behind the person matted from that frame,
+with an optional subtitle fading in at the bottom. Nothing leaves; the reel
+ends on it.
+
+- **Only on the reel's last slot.** Any slot after it would cut away from a
+  held ending, so `add_effect` on another slot is refused (`slot 4 is not
+  the reel's last (12 slots); a freeze-title ends the reel: put it on slot
+  12 or drop the slots after it`), and so is a reorder that moves its slot
+  off the end. Dropping slots before or after it is fine: it ends up last
+  again.
+- **When.** A closing shot of one person, head and shoulders, with room
+  above the head and a calm band behind it (sky, water, a wall), at least
+  `hold` seconds long after the transition into it. Only the freeze frame
+  needs to pass: what happens before it does not matter, so a shot that
+  settles at its end works.
+- **Add it** with `{"op": "add_effect", "effect": "freeze-title", "first":
+  12, "last": 12, "params": {"text": "Goa", "subtitle": "March 2026",
+  "hold": 1.5}}` on a 12-slot reel. `text` is 1–24 characters and
+  `subtitle` up to 30, both shown upper-case on one line each, sized from
+  their length and the frame's width, so a long title is set smaller
+  rather than wrapped. `colour` (white) is the title's, `accent` (`#ffd166`)
+  the subtitle's. `hold` (1–3 s, default 1.5) is how long the freeze lasts:
+  the freeze frame is `hold` before the slot's end.
+- **The hold must fit after the joint.** The freeze cannot start inside the
+  transition into its slot: a 1.5 s hold in a 2 s slot entered by a 0.8 s
+  crossfade is refused (`a hold of 1.50 s does not fit slot 12, which shows
+  1.20 s after the 0.80 s transition into it`). Make the joint a cut or a
+  flash, shorten `hold`, or lengthen the slot.
+- **The edit checks the freeze frame**, as text-behind-subject checks its
+  frames, on that one frame: no person, head too close to the top, busy
+  band. `add_effect`, `set_effect_params`, and a `swap`, `retime` or
+  `rotate` of its slot check it again (a retime moves the freeze frame);
+  the render checks it too and fails naming the slot.
+- **It needs cover framing and the effects engine**, as text-behind-subject
+  does.
+- **Recipes can place it** in the closing section: see [Recipes that place
+  effects](#recipes-that-place-effects). It lands only when the reel's last
+  slot is in that section and passes; there is no fallback slot.
+
+### Flash cuts
+
+A `flash` transition is a hard cut under a white layer that peaks on the
+cut and fades out over the incoming shot: the punctuation for a beat drop
+or a reveal. `{"op": "transition", "slot": 5, "style": "flash"}` gives the
+default (0.6 strength over 0.3 s); `flash:FADE` and `flash:FADE:STRENGTH`
+set fade 0.1–0.6 s and strength 0.1–1.0 (`flash:0.25:1` is a full white
+pop). It needs no overlap media, so it counts as a cut wherever an effect
+asks for one (inside a shape-split, into a freeze-title), and both engines
+draw it, so a reel of plain flash cuts still renders with ffmpeg. Use it
+sparingly: on every cut it flickers.
 - **Recipes can place it**: see [Recipes that place
   effects](#recipes-that-place-effects).
 
 ### Recipes that place effects
 
 A recipe section can ask for a shape-split, a text-behind-subject, a
-punch-in or a subject-pop (`"effect"`, format 2:
+punch-in, a subject-pop or a freeze-title (`"effect"`, format 2:
 [docs/recipes](recipes/README.md#format-version-2-effects)), or list up to
 three of them as alternatives, tried in order until one places.
 `create_reel` then places each where the footage fits it. The starter
@@ -387,6 +442,13 @@ of a drop gets one each.
     Check the network; the next plan or `add_effect` fetches it again.
   - **ffmpeg was not found**: no shot could be checked. Ask the human to
     install ffmpeg (or set `EIDETIC_FFMPEG_PATH`), then plan again.
+  - **A freeze-title whose section does not hold the last slot** (`a
+    freeze-title ends the reel, and the last slot (slot 24) is not in this
+    section`): ask for it in the closing section. When the closing section
+    does hold the last slot, the reasons are a text-behind-subject's, on the
+    freeze frame alone (`slot 24 (Goa): no person at 1.50 s`), or the slot
+    is too short for `hold` after the crossfade into it: `retime` it
+    longer, or `add_effect` by hand with a shorter `hold`.
   - **No music** (a punch-in's `… this reel has no beat grid …`): plan
     again with a track that has a steady beat.
   - **No slot gets a hit** (a punch-in's stretch, with each slot's count
@@ -396,6 +458,8 @@ of a drop gets one each.
   on a single slot with one hit; a later `retime` or `swap` that leaves
   its range with no hit is refused. Remove the effect first
   (`remove_effect`), or retime the slot longer instead.
+- **A placed freeze-title was checked on its freeze frame**, the one frame
+  the render freezes on and checks again, so it costs one matte.
 - **A placed text or subject-pop was checked on every frame**, framed and
   sized as the full-size render, so that render of the planned project
   accepts it. Each checked shot costs about a third of a second per frame

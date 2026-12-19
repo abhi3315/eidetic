@@ -17,14 +17,18 @@ use std::path::{Path, PathBuf};
 /// The newest project format this build reads; loaders refuse newer files.
 /// Version 2 adds `audio_start`, version 3 `effects` (the title), version 4
 /// the shape-split effect, version 5 the text-behind-subject, version 6 the
-/// subject-pop, version 7 the punch-in. A project is written as the oldest
-/// version that holds what it uses (the newest
-/// [`format_for`] its effects, else 2 with a mid-track start, else 1), so
-/// older builds keep reading every project that means the same to them and
-/// refuse the ones they would mis-render. A new effect kind bumps it, so a build that does not know
+/// subject-pop, version 7 the punch-in, version 8 the freeze-title and the
+/// flash transition. A project is written as the oldest version that holds
+/// what it uses (the newest [`format_for`] its effects, 8 with a flash,
+/// else 2 with a mid-track start, else 1), so older builds keep reading
+/// every project that means the same to them and refuse the ones they would
+/// mis-render. A new effect kind bumps it, so a build that does not know
 /// the kind says the project is newer rather than unreadable. `scope` needs no
 /// bump: it changes what swaps search, not what renders.
-const VERSION: u32 = 7;
+const VERSION: u32 = 8;
+
+/// The oldest project format that holds a flash transition.
+const FLASH_FORMAT: u32 = 8;
 
 /// The oldest project format that holds an effect of `kind`. The match is
 /// exhaustive so a new kind has to name its format here (a new one, with
@@ -36,6 +40,7 @@ fn format_for(kind: EffectKind) -> u32 {
         EffectKind::TextBehindSubject => 5,
         EffectKind::SubjectPop => 6,
         EffectKind::PunchIn => 7,
+        EffectKind::FreezeTitle => 8,
     }
 }
 
@@ -477,6 +482,11 @@ impl ReelProject {
                 "slot {n}'s transition lasts {t}s; transitions are 0..{}s",
                 reel::MAX_TRANSITION_SECS
             );
+            if let reel::Transition::Flash { strength, fade } = s.transition_in
+                && let Some(why) = eidetic_render::compose::flash_refusal(strength, fade)
+            {
+                anyhow::bail!("slot {n}'s transition: {why}");
+            }
         }
         // Also catches a sum that overflowed to infinity.
         let total = self.total_secs();
@@ -531,10 +541,15 @@ impl ReelProject {
     /// Returns the bytes written.
     pub fn save(&self, path: &Path) -> Result<Vec<u8>> {
         let mut value = serde_json::to_value(self).context("serialize project")?;
+        let flash = self
+            .slots
+            .iter()
+            .any(|s| matches!(s.transition_in, reel::Transition::Flash { .. }));
         let version = self
             .effects
             .iter()
             .map(|u| format_for(u.effect.kind()))
+            .chain(flash.then_some(FLASH_FORMAT))
             .max()
             .unwrap_or(if self.audio_start != 0.0 { 2 } else { 1 });
         value["version"] = serde_json::json!(version);
@@ -1525,10 +1540,11 @@ pub fn effects_off(engine: reel::Engine, cache_dir: &Path) -> Option<String> {
 /// loaded yet, loaded, or why it could not be.
 type Matte = Option<std::result::Result<eidetic_ml::matte::PersonMatte, String>>;
 
-/// The plan's frame check of a text-behind-subject or subject-pop
-/// candidate for [`crate::recipe::place_effects`]: every visible frame
-/// ([`crate::recipe::check_candidate`], [`crate::recipe::check_pop_candidate`])
-/// of the slot framed under `fit` at `size` and `look`. The matte model is
+/// The plan's frame check of a text-behind-subject, subject-pop or
+/// freeze-title candidate for [`crate::recipe::place_effects`]: every
+/// visible frame ([`crate::recipe::check_candidate`],
+/// [`crate::recipe::check_pop_candidate`]), or a freeze-title's frozen
+/// frame, of the slot framed under `fit` at `size` and `look`. The matte model is
 /// loaded (fetched, pinned and digest-checked, if missing) only for the
 /// first check that mattes, and a failure to load it skips the use rather
 /// than the reel. The person's share of every frame a check matted is kept
@@ -1543,26 +1559,31 @@ fn matte_check<'a>(
     look: reel::Look,
 ) -> impl FnMut(&[Slot], usize, crate::recipe::Cutout<'_>) -> Result<(), crate::recipe::Refusal> + 'a
 {
-    use crate::recipe::{Cutout, Refusal};
+    use crate::recipe::Refusal;
     let mut shares = Shares::new();
     let mut inputs = CheckInputs::default();
     // The model comes back with the frames; with any error it is lost and
     // `matte` stays empty, so the next check loads it again (from the
     // cache, digest-checked).
-    move |slots, i, cutout| match cutout {
-        Cutout::Text(p) => {
+    move |slots, i, cutout| match cutout.text(slots[i].duration) {
+        Some((p, frames)) => {
             let (ffmpeg, m) = matte_ready(matte, &paths.models_cache)?;
             let input = check_input(slots, i, size, paths, &mut inputs)
                 .map_err(|e| Refusal::Unavailable(format!("{e:#}")))?;
-            crate::recipe::check_candidate(slots, i, p, size, |picks| {
+            crate::recipe::check_candidate(slots, i, &p, frames, size, |picks| {
                 let (back, bands, fractions) =
-                    reel::matte_bands(ffmpeg, slots, i, &input, fit, look, size, p, picks, m)?;
+                    reel::matte_bands(ffmpeg, slots, i, &input, fit, look, size, &p, picks, m)?;
                 *matte = Some(Ok(back));
-                shares.insert(i, (joint_out(slots, i), fractions));
+                // A subject-pop reads the shares as the slot's first frames,
+                // so only a check that mattes from frame 0 keeps them (a
+                // freeze-title mattes its frozen frame alone).
+                if frames == reel::Frames::Every {
+                    shares.insert(i, (joint_out(slots, i), fractions));
+                }
                 Ok(bands)
             })
         }
-        Cutout::Pop => pop_check(&mut shares, slots, i, |rest| {
+        None => pop_check(&mut shares, slots, i, |rest| {
             let (ffmpeg, m) = matte_ready(matte, &paths.models_cache)?;
             let input = check_input(slots, i, size, paths, &mut inputs)
                 .map_err(|e| Refusal::Unavailable(format!("{e:#}")))?;
@@ -1793,7 +1814,7 @@ async fn plan_recipe(
         .map(|s| {
             s.effects
                 .iter()
-                .any(|e| matches!(e, EffectAsk::TextBehind(t) if t.needs_place()))
+                .any(|e| matches!(e, EffectAsk::Text(t) if t.needs_place()))
         })
         .collect();
     let mut matte: Matte = None;
@@ -2903,7 +2924,9 @@ pub enum EditOp {
         secs: f64,
     },
     /// Set the transition INTO a slot's shot: cut, crossfade, dip, slide,
-    /// whip — optionally with :secs (e.g. "crossfade:0.8"). The transition
+    /// whip — optionally with :secs (e.g. "crossfade:0.8") — or flash, a
+    /// cut under a white flash ("flash", "flash:FADE" or
+    /// "flash:FADE:STRENGTH", e.g. "flash:0.3:0.6"). The transition
     /// moves with the shot on reorder; the shot that ends up first has no
     /// joint, so its transition is ignored.
     Transition {
@@ -4137,16 +4160,18 @@ fn rechecked(
 }
 
 /// The checks an edit runs on the edited cut list for the effects that
-/// draw a cutout (text-behind-subject, subject-pop): every use must sit on
-/// a cover-framed slot, and each one in `sampled` (original 0-based slot,
-/// the op that set or added it or changed its footage; `order` maps those
-/// to the new positions, and a dropped slot took its use with it) must
-/// pass its check ([`reel::check_text_behind`], [`reel::check_subject_pop`])
-/// on a sample of its slot's frames ([`reel::Frames::Sample`]), matted with
-/// the person-matte model (fetched once if missing). A sample: the render
-/// checks every frame, as a plan's check does, and can still refuse a frame
-/// between the samples. The cover rule goes first, so a refusal there
-/// touches no model.
+/// draw a cutout (text-behind-subject, subject-pop, freeze-title): every
+/// use must sit on a cover-framed slot, and each one in `sampled` (original
+/// 0-based slot, the op that set or added it or changed its footage;
+/// `order` maps those to the new positions, and a dropped slot took its use
+/// with it) must pass its check ([`reel::check_text_behind`],
+/// [`reel::check_subject_pop`]) on a sample of its slot's frames
+/// ([`reel::Frames::Sample`]), matted with the person-matte model (fetched
+/// once if missing). A sample: the render checks every frame, as a plan's
+/// check does, and can still refuse a frame between the samples. A
+/// freeze-title's check is its one frozen frame ([`reel::Frames::freeze`]),
+/// the frame the render checks. The cover rule goes first, so a refusal
+/// there touches no model.
 async fn check_cutouts(
     proj: &ReelProject,
     config: &Config,
@@ -4171,7 +4196,7 @@ async fn check_cutouts(
     tokio::task::spawn_blocking(move || -> Result<()> {
         let ffmpeg = eidetic_ingest::video::ffmpeg().context(
             "ffmpeg not found; install it (or set EIDETIC_FFMPEG_PATH) to check a \
-             text-behind-subject or subject-pop",
+             text-behind-subject, subject-pop or freeze-title",
         )?;
         let mut held = Some(
             eidetic_ml::matte::PersonMatte::load(&paths.models_cache, eidetic_ml::Fetch::Download)
@@ -4188,18 +4213,25 @@ async fn check_cutouts(
                 .expect("the model comes back from every check that passes");
             let secs = slots[i].duration;
             let input = check_input(&slots, i, size, &paths, &mut inputs)?;
-            let checked = match &fx[k].effect {
-                Effect::TextBehindSubject(p) => {
-                    reel::check_text_behind(secs, reel::Frames::Sample, p, size, |picks| {
+            // The text effects share one check: a freeze-title's title is
+            // judged as a text-behind-subject's text, on its frozen frame.
+            let text = match &fx[k].effect {
+                Effect::TextBehindSubject(p) => Some((p.clone(), reel::Frames::Sample)),
+                Effect::FreezeTitle(p) => Some((p.text_behind(), reel::Frames::freeze(secs, p))),
+                _ => None,
+            };
+            let checked = match (text, &fx[k].effect) {
+                (Some((p, frames)), _) => {
+                    reel::check_text_behind(secs, frames, &p, size, |picks| {
                         let (back, bands, _) = reel::matte_bands(
-                            ffmpeg, &slots, i, &input, fit, look, size, p, picks, m,
+                            ffmpeg, &slots, i, &input, fit, look, size, &p, picks, m,
                         )?;
                         held = Some(back);
                         Ok(bands)
                     })
                     .map(drop)
                 }
-                Effect::SubjectPop(_) => {
+                (None, Effect::SubjectPop(_)) => {
                     reel::check_subject_pop(secs, reel::Frames::Sample, |picks| {
                         let (back, fractions) = reel::matte_fractions(
                             ffmpeg, &slots, i, &input, fit, look, size, picks, m,
@@ -4208,9 +4240,7 @@ async fn check_cutouts(
                         Ok(fractions)
                     })
                 }
-                Effect::Title(_) | Effect::ShapeSplit(_) | Effect::PunchIn(_) => {
-                    unreachable!("cutout_uses holds only effects that draw a cutout")
-                }
+                (None, _) => unreachable!("cutout_uses holds only effects that draw a cutout"),
             };
             checked.map_err(|e| {
                 anyhow::anyhow!("{op}: {}: {e:#}; nothing was changed", fx[k].name(k + 1))
@@ -6496,6 +6526,226 @@ pub(crate) mod tests {
         back.validate().unwrap();
     }
 
+    /// A flash needs format 8 even without effects, and one out of its
+    /// ranges in a loaded file is refused naming the slot.
+    #[test]
+    fn a_flash_saves_as_version_8_and_is_range_checked_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.json");
+        let read = |path: &Path| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let mut p = four();
+        p.slots[2].transition_in = reel::Transition::parse("flash:0.25:0.8").unwrap();
+        p.save(&path).unwrap();
+        let v = read(&path);
+        assert_eq!(v["version"], 8);
+        assert_eq!(
+            v["slots"][2]["transition_in"],
+            serde_json::json!({"flash": {"strength": 0.8, "fade": 0.25}})
+        );
+        let back = ReelProject::load(&path).unwrap();
+        assert_eq!(back.slots[2].transition_in, p.slots[2].transition_in);
+        // A mid-track start does not lower it.
+        p.audio_start = 3.0;
+        p.save(&path).unwrap();
+        assert_eq!(read(&path)["version"], 8);
+
+        let mut v = read(&path);
+        v["slots"][2]["transition_in"]["flash"]["strength"] = serde_json::json!(2.0);
+        let err = ReelProject::parse(&path, &serde_json::to_vec(&v).unwrap())
+            .unwrap()
+            .validate()
+            .unwrap_err();
+        assert!(
+            format!("{err:#}")
+                .contains("slot 3's transition: a flash's strength is 2; it must be 0.1 to 1"),
+            "{err:#}"
+        );
+    }
+
+    /// A freeze-title needs format 8 and round-trips on the last slot.
+    #[test]
+    fn a_freeze_title_project_saves_as_version_8() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.json");
+        let mut p = four();
+        let n = p.slots.len();
+        p.slots[n - 1].duration = 2.0;
+        p.effects = vec![EffectUse {
+            effect: Effect::new(
+                EffectKind::FreezeTitle,
+                serde_json::json!({"text": "Goa", "subtitle": "March 2026"}),
+            )
+            .unwrap(),
+            first: n,
+            last: n,
+            seed: 0,
+        }];
+        p.save(&path).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(v["version"], 8);
+        assert_eq!(v["effects"][0]["effect"], "freeze-title");
+        let back = ReelProject::load(&path).unwrap();
+        assert_eq!(back.effects, p.effects);
+        back.validate().unwrap();
+    }
+
+    /// A recipe that cuts on flashes and closes on a freeze-title, planned
+    /// over three slots of selfie-sky.mp4 (one per section) with the real
+    /// frame check, renders through the effects engine: the title is placed
+    /// on the last slot, the reel runs its planned length, and it ends on
+    /// held frames once the title has landed.
+    ///
+    /// Needs the person-matte model (`EIDETIC_MODELS_CACHE`), the fixtures
+    /// (`EIDETIC_MATTE_FIXTURES`) and an installed engine
+    /// (`EIDETIC_TEST_ENGINE_DIR`, a `<cache dir>/engine`); skips without
+    /// them unless `EIDETIC_REQUIRE_MATTE=1` or `EIDETIC_REQUIRE_ENGINE=1`.
+    #[test]
+    fn a_recipe_closing_on_a_freeze_title_with_flash_cuts_plans_and_renders() {
+        let skip = |var: &str, why: String| {
+            let required = std::env::var(var).is_ok_and(|v| v == "1");
+            assert!(!required, "{var}=1, but {why}");
+            eprintln!("skipping: {why}");
+        };
+        let models = match Config::from_env() {
+            Ok(c) => c.paths.models_cache,
+            Err(e) => return skip("EIDETIC_REQUIRE_MATTE", format!("no models cache: {e}")),
+        };
+        if !eidetic_ml::matte::model_path(&models).is_file() {
+            return skip("EIDETIC_REQUIRE_MATTE", "no person-matte model".into());
+        }
+        let Some(selfie) = std::env::var_os("EIDETIC_MATTE_FIXTURES")
+            .map(|d| PathBuf::from(d).join("selfie-sky.mp4"))
+            .filter(|p| p.is_file())
+        else {
+            return skip(
+                "EIDETIC_REQUIRE_MATTE",
+                "set EIDETIC_MATTE_FIXTURES to the dir holding selfie-sky.mp4".into(),
+            );
+        };
+        let Some(engine_dir) = std::env::var_os("EIDETIC_TEST_ENGINE_DIR").map(PathBuf::from)
+        else {
+            return skip(
+                "EIDETIC_REQUIRE_ENGINE",
+                "set EIDETIC_TEST_ENGINE_DIR to an installed <cache dir>/engine".into(),
+            );
+        };
+        let Some(ffmpeg) = eidetic_ingest::video::ffmpeg() else {
+            return skip("EIDETIC_REQUIRE_ENGINE", "ffmpeg not installed".into());
+        };
+        let recipe = serde_json::json!({
+            "recipe": 2,
+            "name": "Ending",
+            "transition": "flash:0.25",
+            "sections": [
+                {"role": "opening", "queries": ["sky"]},
+                {"role": "drop", "queries": ["sky"]},
+                {"role": "closing", "queries": ["sky"],
+                 "effect": {"use": "freeze-title", "text": "{place}", "subtitle": "July 2026"}}
+            ]
+        });
+        let r = crate::recipe::parse(&serde_json::to_vec(&recipe).unwrap()).unwrap();
+        let sections = crate::recipe::plan(&r, &Default::default()).unwrap();
+        // The last slot plays from 0.4 s, once the tree in the clip's first
+        // frames has left the band; it freezes 1.5 s before its end.
+        let slots: Vec<Slot> = [(0.0, 0.5), (0.5, 0.5), (0.4, 1.6)]
+            .iter()
+            .enumerate()
+            .map(|(i, &(start, duration))| Slot {
+                source: selfie.clone(),
+                kind: SlotKind::Video,
+                start,
+                duration,
+                focus_x: Some(0.5),
+                transition_in: if i == 0 {
+                    Transition::Cut
+                } else {
+                    sections[i].transition
+                },
+                ..slot()
+            })
+            .collect();
+        let work = tempfile::tempdir().unwrap();
+        let out = work.path().join("ending.mp4");
+        let size = (540, 960);
+        let mut p = ReelProject::new(
+            "ending".into(),
+            size,
+            "cover".into(),
+            None,
+            None,
+            &out,
+            slots,
+        );
+        let mut paths = config(work.path()).paths;
+        paths.models_cache = models.clone();
+        paths.cache_dir = engine_dir.parent().unwrap().to_path_buf();
+        let mut matte = None;
+        let notes = place_recipe_effects(
+            &mut p,
+            &[0, 1, 2],
+            &sections,
+            &[Some("Goa".into()), Some("Goa".into()), Some("Goa".into())],
+            None,
+            matte_check(
+                &mut matte,
+                &paths,
+                reel::Fit::Cover,
+                size,
+                reel::Look::Natural,
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            notes,
+            ["closing: freeze-title \"Goa\" placed on slot 3 (Goa)"],
+            "{notes:?}"
+        );
+        assert!(p.slots[1].transition_in.is_cut() && p.slots[2].transition_in.is_cut());
+        reel::render(
+            &p.slots,
+            &p.effects,
+            &out,
+            size.0,
+            size.1,
+            reel::Fit::Cover,
+            reel::Look::Natural,
+            None,
+            &reel::Publish::default(),
+            reel::Photos {
+                library_dir: &paths.library_dir,
+                originals: true,
+                hashes: &std::collections::HashMap::new(),
+            },
+            &paths.cache_dir,
+            &paths.models_cache,
+            reel::Engine::Hyperframes,
+        )
+        .unwrap_or_else(|e| panic!("{e:#}"));
+        let rgb = std::process::Command::new(ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&out)
+            .args(["-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+            .output()
+            .unwrap();
+        let frame = (size.0 * size.1 * 3) as usize;
+        let frames: Vec<&[u8]> = rgb.stdout.chunks_exact(frame).collect();
+        assert_eq!(frames.len(), 78, "2.6 s at 30 fps");
+        // The freeze is at reel frame 30 + 3; the title lands by 0.5 s
+        // before the end.
+        let landed = frames.len() - 14;
+        for (n, f) in frames.iter().enumerate().skip(landed) {
+            let off = f
+                .iter()
+                .zip(frames[landed])
+                .map(|(a, b)| a.abs_diff(*b))
+                .max()
+                .unwrap_or(0);
+            assert!(off <= 3, "frame {n} is {off} levels off frame {landed}");
+        }
+    }
+
     /// The postcard starter's sections, as planning fills them.
     fn postcard() -> Vec<crate::recipe::Planned> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../recipes/postcard.json");
@@ -6705,7 +6955,7 @@ pub(crate) mod tests {
                     "the split is placed before any frame check"
                 );
                 match cutout {
-                    Cutout::Text(_) => {
+                    Cutout::Text(_) | Cutout::Freeze(_) => {
                         checked.push(("text", i));
                         Err(Refusal::Shot("the band above the head is busy".into()))
                     }

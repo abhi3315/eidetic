@@ -25,7 +25,10 @@ use eidetic_ingest::sharpness::FrameQuality;
 use eidetic_ingest::subprocess::{self, Budget};
 use eidetic_ml::matte::PersonMatte;
 use eidetic_render::effects::text_behind::{self, FrameBand};
-use eidetic_render::effects::{Effect, EffectUse, SubjectPopParams, TextBehindParams, subject_pop};
+use eidetic_render::effects::{
+    Effect, EffectUse, FreezeTitleParams, SubjectPopParams, TextBehindParams, freeze_title,
+    subject_pop,
+};
 use eidetic_render::{compose, engine};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -771,14 +774,17 @@ pub enum SlotKind {
 
 /// The joint between a slot and its predecessor — the curated transition
 /// vocabulary (goals-v0.8.md phase 0.5). Overlap transitions (everything
-/// but Cut) consume media the outgoing clip supplies by extending past its
-/// out-point; render clamps to what actually exists there and falls back
-/// to a cut when almost none does.
+/// but Cut and Flash) consume media the outgoing clip supplies by
+/// extending past its out-point; render clamps to what actually exists
+/// there and falls back to a cut when almost none does.
 ///
 /// The auto rules stay austere: hard cut on beats, crossfade across
 /// section changes, dip-to-black never mid-reel (the render fades the tail
-/// out instead). Slide and whip exist for explicit direction — a human's
-/// `--transition`, or an agent with an opinion.
+/// out instead). Slide, whip and flash exist for explicit direction — a
+/// human's `--transition`, a recipe, or an agent with an opinion.
+///
+/// A flash is a cut, not a cut with an option: a cut is stored as plain
+/// `"cut"`, and every hard-cut rule asks [`Transition::is_cut`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Transition {
@@ -792,13 +798,17 @@ pub enum Transition {
     Slide { secs: f64 },
     /// A fast slide the eye reads as a whip pan.
     Whip { secs: f64 },
+    /// A hard cut under a white flash that peaks at the cut at `strength`
+    /// (0.1-1.0) and fades out over `fade` seconds (0.1-0.6). Needs no
+    /// overlap.
+    Flash { strength: f64, fade: f64 },
 }
 
 impl Transition {
-    /// Overlap seconds this joint needs (0 for a hard cut).
+    /// Overlap seconds this joint needs (0 for a hard cut or a flash).
     pub fn secs(self) -> f64 {
         match self {
-            Transition::Cut => 0.0,
+            Transition::Cut | Transition::Flash { .. } => 0.0,
             Transition::Crossfade { secs }
             | Transition::DipToBlack { secs }
             | Transition::Slide { secs }
@@ -806,9 +816,35 @@ impl Transition {
         }
     }
 
+    /// Whether the joint is a hard cut: a cut, or a flash over one.
+    pub fn is_cut(self) -> bool {
+        matches!(self, Transition::Cut | Transition::Flash { .. })
+    }
+
     /// Parse an edit-op style name, e.g. `crossfade` or `crossfade:0.8`
-    /// (seconds suffix optional; each style has a tasteful default).
+    /// (seconds suffix optional; each style has a tasteful default). A
+    /// flash takes `flash`, `flash:FADE` or `flash:FADE:STRENGTH`: the fade
+    /// in seconds like every other style's number, then the peak opacity.
     pub fn parse(spec: &str) -> Result<Transition> {
+        if let Some(rest) = spec
+            .strip_prefix("flash")
+            .filter(|r| r.is_empty() || r.starts_with(':'))
+        {
+            let mut nums = rest.split(':').skip(1).map(|s| {
+                s.parse::<f64>()
+                    .map_err(|_| anyhow::anyhow!("bad flash number {s:?} in {spec:?}"))
+            });
+            let fade = nums.next().transpose()?.unwrap_or(compose::FLASH_FADE);
+            let strength = nums.next().transpose()?.unwrap_or(compose::FLASH_STRENGTH);
+            anyhow::ensure!(
+                nums.next().is_none(),
+                "bad flash {spec:?}: flash, flash:FADE or flash:FADE:STRENGTH"
+            );
+            if let Some(why) = compose::flash_refusal(strength, fade) {
+                bail!("{why}");
+            }
+            return Ok(Transition::Flash { strength, fade });
+        }
         let (name, secs) =
             match spec.split_once(':') {
                 Some((n, s)) => (
@@ -835,7 +871,8 @@ impl Transition {
             },
             other => bail!(
                 "unknown transition {other:?}; valid: cut, crossfade, dip, slide, whip \
-                 (optionally with :secs, e.g. crossfade:0.8)"
+                 (optionally with :secs, e.g. crossfade:0.8), flash (optionally \
+                 :FADE:STRENGTH, e.g. flash:0.3:0.6)"
             ),
         };
         if t.secs() < 0.0 || t.secs() > MAX_TRANSITION_SECS {
@@ -852,6 +889,7 @@ impl From<Transition> for compose::Joint {
     fn from(t: Transition) -> Self {
         match t {
             Transition::Cut => compose::Joint::Cut,
+            Transition::Flash { strength, fade } => compose::Joint::Flash { strength, fade },
             Transition::Crossfade { .. } => compose::Joint::Crossfade,
             Transition::DipToBlack { .. } => compose::Joint::DipToBlack,
             Transition::Slide { .. } => compose::Joint::Slide,
@@ -934,15 +972,23 @@ impl Slot {
                 format!("{} [photo scenic, {:.1}s]", self.name(), self.duration)
             }
         };
-        if self.transition_in.secs() > 0.0 {
-            let name = match self.transition_in {
-                Transition::Cut => unreachable!("cut has no duration"),
-                Transition::Crossfade { .. } => "xfade",
-                Transition::DipToBlack { .. } => "dip-to-black",
-                Transition::Slide { .. } => "slide",
-                Transition::Whip { .. } => "whip",
-            };
-            s.push_str(&format!(" [{name} {:.1}s in]", self.transition_in.secs()));
+        // An overlap joint of no length renders as a cut, so it is not named.
+        let overlap = |name: &str| {
+            let secs = self.transition_in.secs();
+            (secs > 0.0).then(|| format!("{name} {secs:.1}s"))
+        };
+        let joint = match self.transition_in {
+            Transition::Cut => None,
+            Transition::Flash { strength, fade } => {
+                Some(format!("flash {strength:.2}, {fade:.1}s"))
+            }
+            Transition::Crossfade { .. } => overlap("xfade"),
+            Transition::DipToBlack { .. } => overlap("dip-to-black"),
+            Transition::Slide { .. } => overlap("slide"),
+            Transition::Whip { .. } => overlap("whip"),
+        };
+        if let Some(joint) = joint {
+            s.push_str(&format!(" [{joint} in]"));
         }
         if self.pinned {
             s.push_str(" [pinned]");
@@ -1351,16 +1397,20 @@ pub struct Publish<'a> {
     pub check: Option<&'a (dyn Fn() -> Result<()> + Send + Sync)>,
 }
 
-/// `slots` in order as the effect rules see them: each one's length and
-/// whether it joins the one before with a cut.
+/// `slots` in order as the effect rules see them: each one's length,
+/// whether it joins the one before with a hard cut, and the seconds of the
+/// joint into it as asked (the render's overlap is never longer).
 pub fn effect_spans<'a>(
     slots: impl IntoIterator<Item = &'a Slot>,
 ) -> Vec<eidetic_render::effects::SlotSpan> {
     slots
         .into_iter()
-        .map(|s| eidetic_render::effects::SlotSpan {
+        .enumerate()
+        .map(|(i, s)| eidetic_render::effects::SlotSpan {
             secs: s.duration,
-            cut_in: s.transition_in == Transition::Cut,
+            cut_in: s.transition_in.is_cut(),
+            // The first slot's joint is never drawn.
+            joint: if i == 0 { 0.0 } else { s.transition_in.secs() },
         })
         .collect()
 }
@@ -1494,6 +1544,17 @@ pub fn render(
     let staged = staging.path().join(file_name);
     let mut seg_paths = Vec::with_capacity(slots.len());
     let mut notes = Vec::new();
+    // A freeze-title's slot (the last, by the effect rules) and its frame.
+    let freezes: Vec<(usize, usize)> = fx
+        .iter()
+        .filter_map(|u| match &u.effect {
+            Effect::FreezeTitle(p) if effects => {
+                let i = u.first - 1;
+                Some((i, freeze_title::freeze_frame(slots[i].duration, p.hold, 30)))
+            }
+            _ => None,
+        })
+        .collect();
 
     for (i, &hold) in holds.iter().enumerate() {
         // Each photo is decoded just before its segment, so only one
@@ -1510,6 +1571,7 @@ pub fn render(
             fit,
             look,
             hold,
+            freezes.iter().find(|&&(j, _)| j == i).map(|&(_, f)| f),
             // The effects engine draws the tail fade in the composition,
             // under any closing overlay.
             audio.is_some() && !effects,
@@ -1542,9 +1604,36 @@ pub fn render(
                         &who,
                         size,
                         matte,
+                        None,
                         |_, frame, mask| ControlFlow::Continue(band_of(frame, mask)),
                         |bands| {
                             text_behind::check_shot(bands, p, size)
+                                .map(|pl| pl.head_top)
+                                .map_err(|r| r.to_string())
+                        },
+                    )?;
+                    (back, path, compose::Under::Text { head_top })
+                }
+                Effect::FreezeTitle(p) => {
+                    // The one frozen frame is the shot: matted, measured and
+                    // judged as a text-behind-subject's frame.
+                    let f = freezes
+                        .iter()
+                        .find(|&&(j, _)| j == i)
+                        .map(|&(_, f)| f)
+                        .expect("every freeze-title's frame is worked out above");
+                    let behind = p.text_behind();
+                    let (back, path, head_top) = cutout(
+                        ffmpeg,
+                        seg,
+                        secs,
+                        &who,
+                        size,
+                        matte,
+                        Some(f),
+                        |_, frame, mask| ControlFlow::Continue(band_of(frame, mask)),
+                        |bands| {
+                            text_behind::check_shot(bands, &behind, size)
                                 .map(|pl| pl.head_top)
                                 .map_err(|r| r.to_string())
                         },
@@ -1562,6 +1651,7 @@ pub fn render(
                         &who,
                         size,
                         matte,
+                        None,
                         |at, _, mask| {
                             let f = subject_pop::person_fraction(mask.as_raw());
                             match subject_pop::check_frame(at, f) {
@@ -1749,7 +1839,9 @@ pub enum SegmentCodec {
 /// slot's out-point: the overlap a transition into the next slot consumes,
 /// or `hold` (a covering effect's, see [`eidetic_render::effects::holds`])
 /// when that is longer, a held video repeating its last frame where its
-/// footage runs out.
+/// footage runs out. With `freeze` (a freeze-title's frame, see
+/// [`freeze_title::freeze_frame`]), every frame from that one on is a copy
+/// of it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_segment(
     ffmpeg: &Path,
@@ -1761,6 +1853,7 @@ pub(crate) fn prepare_segment(
     fit: Fit,
     look: Look,
     hold: f64,
+    freeze: Option<usize>,
     tail_fade: bool,
     codec: SegmentCodec,
     dir: &Path,
@@ -1769,7 +1862,7 @@ pub(crate) fn prepare_segment(
         .get(i)
         .with_context(|| format!("no slot {} in a cut list of {}", i + 1, slots.len()))?;
     let (mut cmd, seg_path, overlap) = segment_command(
-        ffmpeg, slots, i, input, probe, size, fit, look, hold, tail_fade, codec, dir,
+        ffmpeg, slots, i, input, probe, size, fit, look, hold, freeze, tail_fade, codec, dir,
     );
     let done = subprocess::run(
         &mut cmd,
@@ -1800,12 +1893,13 @@ fn segment_command(
     fit: Fit,
     look: Look,
     hold: f64,
+    freeze: Option<usize>,
     tail_fade: bool,
     codec: SegmentCodec,
     dir: &Path,
 ) -> (Command, PathBuf, f64) {
     let (vf, extra) = segment_filter(
-        slots, i, input, probe, size, fit, look, hold, tail_fade, codec,
+        slots, i, input, probe, size, fit, look, hold, freeze, tail_fade, codec,
     );
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-y", "-v", "error"]);
@@ -1905,7 +1999,8 @@ fn segment_input(cmd: &mut Command, slot: &Slot, path: &Path, rendered: f64) {
 
 /// The filter chain that frames, tone-maps, grades and converts slot `i`
 /// into its segment (see [`prepare_segment`]), with the extra seconds the
-/// segment runs past the slot's out-point.
+/// segment runs past the slot's out-point. With `freeze`, the segment holds
+/// that frame from there on.
 #[allow(clippy::too_many_arguments)]
 fn segment_filter(
     slots: &[Slot],
@@ -1916,6 +2011,7 @@ fn segment_filter(
     fit: Fit,
     look: Look,
     hold: f64,
+    freeze: Option<usize>,
     tail_fade: bool,
     codec: SegmentCodec,
 ) -> (String, f64) {
@@ -1940,6 +2036,16 @@ fn segment_filter(
         ),
         SlotKind::Video | SlotKind::PhotoScenic => still_filter(slot, width, height, fit),
     };
+    // A freeze-title's freeze: from frame `f` on (counted after the
+    // framing's 30 fps), every frame is a copy of frame `f`, for as long as
+    // the segment runs (its -t caps it). The frames before it are the ones
+    // the slot shows without the freeze.
+    if let Some(f) = freeze {
+        vf.push_str(&format!(
+            ",trim=end_frame={},tpad=stop_mode=clone:stop_duration={rendered:.3}",
+            f + 1
+        ));
+    }
     // A held video can run out before its hold does: past its last frame it
     // repeats that frame (after the framing's fps=30, so the copies come
     // at the segment's rate) rather than ending early. Stills loop already.
@@ -1992,6 +2098,22 @@ fn segment_filter(
             ",scale=out_range=tv:out_color_matrix=bt709,format=yuv422p10le,setsar=1"
         }
     });
+    // A flash into the slot, for the ffmpeg join: a white layer over the
+    // segment's first frames at `strength * (1 - t/fade)`, on the
+    // limited-range 4:2:0 picture (so white is Y 235 whatever the source),
+    // ending with the slot's visible seconds so none of it reaches the joint
+    // out. A ProRes segment is composed by the effects engine, which draws
+    // the same flash itself.
+    if let (SegmentCodec::H264, 1.., Transition::Flash { strength, fade }) =
+        (codec, i, slot.transition_in)
+    {
+        vf.push_str(&format!(
+            "[base];color=c=white@{strength:.3}:s={width}x{height}:r=30:d={d:.3},\
+             format=yuva420p,fade=t=out:st=0:d={fade:.3}:alpha=1[white];\
+             [base][white]overlay=eof_action=pass:format=yuv420",
+            d = fade.min(slot.duration),
+        ));
+    }
     // Dip-to-black as an ENDING is the one place it always earns its
     // keep: with music, the video tail fades with the audio's fade.
     if i + 1 == slots.len() && tail_fade {
@@ -2520,8 +2642,7 @@ pub(crate) fn visible_frames(secs: f64) -> usize {
     ((secs * 30.0).round() as usize).max(1)
 }
 
-/// Which of a slot's visible frames a text-behind-subject's or a
-/// subject-pop's check mattes.
+/// Which of a slot's visible frames a cutout effect's check mattes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Frames {
     /// Every visible frame: the frames the render checks, and the plan's
@@ -2530,14 +2651,23 @@ pub(crate) enum Frames {
     /// [`SAMPLE_FRAMES`] frames spread over the slot: an edit's quick
     /// check, which the render can still refuse on a frame between them.
     Sample,
+    /// One frame: a freeze-title's frozen frame, the only one the render
+    /// checks, so the plan and an edit check it alone.
+    At(usize),
 }
 
 impl Frames {
+    /// The frames a freeze-title `p` on a slot of `secs` checks.
+    pub(crate) fn freeze(secs: f64, p: &FreezeTitleParams) -> Frames {
+        Frames::At(freeze_title::freeze_frame(secs, p.hold, 30))
+    }
+
     /// The frame indices (0-based, at 30 fps) to check in a slot of
     /// `secs`, ascending and distinct.
     pub(crate) fn picks(self, secs: f64) -> Vec<usize> {
         let visible = visible_frames(secs);
         match self {
+            Frames::At(f) => vec![f.min(visible - 1)],
             Frames::Every => (0..visible).collect(),
             Frames::Sample => {
                 let mut picks: Vec<usize> = (0..SAMPLE_FRAMES)
@@ -2741,6 +2871,7 @@ fn slot_frames<S: Send + 'static, T: Send + 'static>(
     let slot = &slots[i];
     let probe = probe_video(slot);
     // As render prepares an overlay slot's segment: no hold, no tail fade.
+    // A freeze-title's freeze changes no frame up to the frozen one.
     let (vf, extra) = segment_filter(
         slots,
         i,
@@ -2750,6 +2881,7 @@ fn slot_frames<S: Send + 'static, T: Send + 'static>(
         fit,
         look,
         0.0,
+        None,
         false,
         SegmentCodec::ProRes,
     );
@@ -2821,6 +2953,11 @@ fn slot_frames<S: Send + 'static, T: Send + 'static>(
 /// measure that breaks stops the matting there: it marks a frame `judge`
 /// must refuse. Hands the model back with the cutout's path and what
 /// `judge` returned. Refusals name the slot, the use and the reason.
+///
+/// With `freeze` (a freeze-title's frame, from which on the segment holds
+/// that one frame), only that frame is matted and measured: the frames
+/// before it get a blank matte, so no person is cut out of the moving
+/// shot, and the frames after it share its matte.
 #[allow(clippy::too_many_arguments)]
 fn cutout<M: Send + 'static, R>(
     ffmpeg: &Path,
@@ -2829,6 +2966,7 @@ fn cutout<M: Send + 'static, R>(
     who: &str,
     size: (u32, u32),
     matte: PersonMatte,
+    freeze: Option<usize>,
     mut measure: impl FnMut(f64, &image::RgbImage, &image::GrayImage) -> ControlFlow<M, M>
     + Send
     + 'static,
@@ -2837,6 +2975,13 @@ fn cutout<M: Send + 'static, R>(
     let masks = seg.with_extension("mask");
     std::fs::create_dir_all(&masks).with_context(|| format!("create {}", masks.display()))?;
     let (w, h) = size;
+    // Outside the `%05d.png` sequence the encoder reads.
+    let blank = masks.join("blank.png");
+    if freeze.is_some_and(|f| f > 0) {
+        image::GrayImage::new(w, h)
+            .save(&blank)
+            .with_context(|| format!("write {}", blank.display()))?;
+    }
     // The frames the plan's check judges, by the same count.
     let visible = visible_frames(visible);
     let dir = masks.clone();
@@ -2862,18 +3007,33 @@ fn cutout<M: Send + 'static, R>(
             let mut n = 0;
             while read_frame(&mut out, &mut buf)? {
                 if !stopped {
-                    let frame = image::RgbImage::from_raw(w, h, buf.clone())
-                        .expect("a frame buffer holds w*h*3 bytes");
-                    let saved = matte
-                        .matte(&frame)
-                        .map_err(|e| e.to_string())
-                        .and_then(|mask| {
-                            mask.save(dir.join(format!("{n:05}.png")))
-                                .map_err(|e| e.to_string())?;
-                            Ok(mask)
-                        });
+                    let path = dir.join(format!("{n:05}.png"));
+                    let saved = match freeze {
+                        Some(f) if n != f => {
+                            let from = if n < f {
+                                blank.clone()
+                            } else {
+                                dir.join(format!("{f:05}.png"))
+                            };
+                            std::fs::hard_link(&from, &path)
+                                .or_else(|_| std::fs::copy(&from, &path).map(drop))
+                                .map(|()| None)
+                                .map_err(|e| e.to_string())
+                        }
+                        _ => {
+                            let frame = image::RgbImage::from_raw(w, h, buf.clone())
+                                .expect("a frame buffer holds w*h*3 bytes");
+                            matte
+                                .matte(&frame)
+                                .map_err(|e| e.to_string())
+                                .and_then(|mask| {
+                                    mask.save(&path).map_err(|e| e.to_string())?;
+                                    Ok(Some((frame, mask)))
+                                })
+                        }
+                    };
                     match saved {
-                        Ok(mask) if n < visible => {
+                        Ok(Some((frame, mask))) if n < visible => {
                             let at = n as f64 / 30.0;
                             match measure(at, &frame, &mask) {
                                 ControlFlow::Continue(m) => measures.push((at, m)),
@@ -5634,6 +5794,284 @@ mod tests {
     }
 
     #[test]
+    fn a_flash_parses_its_fade_then_its_strength_and_is_a_cut() {
+        let flash = |strength, fade| Transition::Flash { strength, fade };
+        assert_eq!(Transition::parse("flash").unwrap(), flash(0.6, 0.3));
+        assert_eq!(Transition::parse("flash:0.2").unwrap(), flash(0.6, 0.2));
+        assert_eq!(Transition::parse("flash:0.5:1").unwrap(), flash(1.0, 0.5));
+        for (spec, want) in [
+            ("flash:0.7", "a flash's fade is 0.7; it must be 0.1 to 0.6"),
+            (
+                "flash:0.3:0",
+                "a flash's strength is 0; it must be 0.1 to 1",
+            ),
+            ("flash:x", "bad flash number \"x\""),
+            (
+                "flash:0.3:0.6:1",
+                "flash, flash:FADE or flash:FADE:STRENGTH",
+            ),
+        ] {
+            let err = Transition::parse(spec).unwrap_err().to_string();
+            assert!(err.contains(want), "{spec}: {err}");
+        }
+        let err = Transition::parse("flashy").unwrap_err().to_string();
+        assert!(err.contains("flash (optionally :FADE:STRENGTH"), "{err}");
+
+        let t = flash(0.8, 0.25);
+        assert_eq!(t.secs(), 0.0, "no overlap");
+        assert!(t.is_cut() && Transition::Cut.is_cut());
+        assert!(!Transition::Crossfade { secs: 0.5 }.is_cut());
+        assert_eq!(
+            compose::Joint::from(t),
+            compose::Joint::Flash {
+                strength: 0.8,
+                fade: 0.25
+            }
+        );
+        // Stored with its numbers, beside plain cuts.
+        assert_eq!(
+            serde_json::to_value(t).unwrap(),
+            serde_json::json!({"flash": {"strength": 0.8, "fade": 0.25}})
+        );
+        let slots = [
+            video_at(AssetId::new(), 0.0),
+            Slot {
+                transition_in: t,
+                ..video_at(AssetId::new(), 0.0)
+            },
+        ];
+        assert!(slots[1].describe().contains("[flash 0.80, 0.2s in]"));
+        // The effect rules see a hard cut with no joint to wait out.
+        let spans = effect_spans(&slots);
+        assert!(spans[1].cut_in && spans[1].joint == 0.0, "{spans:?}");
+    }
+
+    #[test]
+    fn a_freeze_title_is_checked_on_its_frozen_frame_alone_naming_its_time() {
+        let p = match Effect::new(
+            eidetic_render::effects::EffectKind::FreezeTitle,
+            serde_json::json!({"text": "Goa", "hold": 1.5}),
+        )
+        .unwrap()
+        {
+            Effect::FreezeTitle(p) => p,
+            other => panic!("{other:?}"),
+        };
+        let frames = Frames::freeze(2.0, &p);
+        assert_eq!(frames, Frames::At(15));
+        let size = (1080, 1920);
+        let band = |head_top| FrameBand {
+            head_top,
+            rows: vec![(0.0, 540); 960],
+        };
+        let mut seen = Vec::new();
+        let err = check_text_behind(2.0, frames, &p.text_behind(), size, |picks| {
+            seen = picks.to_vec();
+            Ok(vec![band(None)])
+        })
+        .unwrap_err();
+        assert_eq!(seen, [15], "only the frozen frame");
+        assert!(err.to_string().starts_with("no person at 0.50 s"), "{err}");
+        let err = check_text_behind(2.0, frames, &p.text_behind(), size, |_| {
+            Ok(vec![band(Some(100))])
+        })
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("head too close to the top at 0.50 s: the head top is at y 200"),
+            "{err}"
+        );
+        let pl = check_text_behind(2.0, frames, &p.text_behind(), size, |_| {
+            Ok(vec![band(Some(450))])
+        })
+        .unwrap();
+        assert_eq!(pl.head_top, 900.0);
+    }
+
+    /// A 1 s `w`x`h` clip of a flat colour `c` (e.g. `0x808080`).
+    fn flat_clip(ffmpeg: &Path, dir: &Path, name: &str, c: &str, (w, h): (u32, u32)) -> PathBuf {
+        let path = dir.join(name);
+        let mut cmd = Command::new(ffmpeg);
+        cmd.args(["-y", "-v", "error", "-f", "lavfi"])
+            .args(["-i", &format!("color=c={c}:s={w}x{h}:r=30:d=1")])
+            .args(["-pix_fmt", "yuv420p"])
+            .arg(&path);
+        subprocess::run(&mut cmd, &path, Duration::from_secs(60)).expect("ffmpeg makes a clip");
+        path
+    }
+
+    /// The mean of every channel of each decoded frame of `video`.
+    fn frame_means(ffmpeg: &Path, video: &Path, (w, h): (u32, u32)) -> Vec<f64> {
+        let rgb = Command::new(ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(video)
+            .args(["-vf", "format=rgb24", "-f", "rawvideo", "-"])
+            .output()
+            .unwrap();
+        let frame = (w * h * 3) as usize;
+        rgb.stdout
+            .chunks_exact(frame)
+            .map(|f| f.iter().map(|&b| f64::from(b)).sum::<f64>() / frame as f64)
+            .collect()
+    }
+
+    /// A flash into slot 2, drawn by the ffmpeg engine's segment overlay:
+    /// near white on the cut, the incoming shot at its own brightness once
+    /// the fade is over, nothing leaking into the outgoing shot; at the
+    /// default strength, 0.6 of white over the shot, graded or not; and
+    /// the same into a photo.
+    #[test]
+    fn a_flash_cut_is_near_white_at_the_cut_and_normal_after_its_fade() {
+        let media = tempfile::tempdir().unwrap();
+        let Some(photo) = synthetic_photo(media.path()) else {
+            eprintln!("skipping: ffmpeg not installed");
+            return;
+        };
+        let ffmpeg = eidetic_ingest::video::ffmpeg().unwrap();
+        let size = (90, 160);
+        let dark = flat_clip(ffmpeg, media.path(), "dark.mp4", "0x202020", size);
+        let grey = flat_clip(ffmpeg, media.path(), "grey.mp4", "0x808080", size);
+        let cache = tempfile::tempdir().unwrap();
+        let clip = |source: &Path, transition_in| Slot {
+            source: source.to_path_buf(),
+            duration: 1.0,
+            transition_in,
+            ..video_at(AssetId::new(), 0.0)
+        };
+        let run = |slots: &[Slot], look, name: &str| {
+            let output = media.path().join(name);
+            render(
+                slots,
+                &[],
+                &output,
+                size.0,
+                size.1,
+                Fit::Cover,
+                look,
+                None,
+                &Publish::default(),
+                originals(cache.path()),
+                cache.path(),
+                cache.path(),
+                Engine::Ffmpeg,
+            )
+            .unwrap_or_else(|e| panic!("{name}: {e:#}"));
+            frame_means(ffmpeg, &output, size)
+        };
+        let full = Transition::parse("flash:0.3:1").unwrap();
+        let m = run(
+            &[clip(&dark, Transition::Cut), clip(&grey, full)],
+            Look::Natural,
+            "full.mp4",
+        );
+        assert_eq!(m.len(), 60, "a flash takes no overlap");
+        let (before, cut, after) = (m[29], m[30], m[40]);
+        assert!(before < 40.0, "the outgoing shot is not flashed: {before}");
+        assert!(cut >= 240.0, "near white at the cut: {cut}");
+        assert!(m[34] < cut && m[34] > after, "fading: {:?}", &m[30..40]);
+        assert!((after - m[55]).abs() <= 3.0, "{after} vs {}", m[55]);
+        assert!((after - 128.0).abs() <= 6.0, "the grey itself: {after}");
+
+        let default = Transition::parse("flash").unwrap();
+        for look in [Look::Natural, Look::Film] {
+            let m = run(
+                &[clip(&dark, Transition::Cut), clip(&grey, default)],
+                look,
+                &format!("{look:?}.mp4"),
+            );
+            let shot = m[50];
+            let want = 0.6 * 255.0 + 0.4 * shot;
+            assert!((m[30] - want).abs() <= 8.0, "{look:?}: {} vs {want}", m[30]);
+            assert!((m[45] - shot).abs() <= 3.0, "{look:?}: {} vs {shot}", m[45]);
+        }
+
+        let mut still = photo_slot(photo);
+        still.duration = 1.0;
+        still.transition_in = full;
+        let m = run(
+            &[clip(&dark, Transition::Cut), still],
+            Look::Natural,
+            "photo.mp4",
+        );
+        assert!(m[30] >= 240.0, "into a photo: {}", m[30]);
+        assert!(m[45] < 200.0, "the photo after the fade: {}", m[45]);
+    }
+
+    /// A freeze-title's segment (always ProRes: only the effects engine
+    /// draws the effect) holds its freeze frame from there on, for a moving
+    /// video and a photo's push-in alike, and keeps its length; the frames
+    /// before it move as without the freeze.
+    #[test]
+    fn a_frozen_segment_repeats_its_freeze_frame_to_its_end() {
+        let media = tempfile::tempdir().unwrap();
+        let Some(photo) = synthetic_photo(media.path()) else {
+            eprintln!("skipping: ffmpeg not installed");
+            return;
+        };
+        let ffmpeg = eidetic_ingest::video::ffmpeg().unwrap();
+        let moving = media.path().join("moving.mp4");
+        let mut cmd = Command::new(ffmpeg);
+        cmd.args(["-y", "-v", "error", "-f", "lavfi"])
+            .args(["-i", "testsrc2=s=90x160:r=30:d=3"])
+            .args(["-pix_fmt", "yuv420p"])
+            .arg(&moving);
+        subprocess::run(&mut cmd, &moving, Duration::from_secs(60)).unwrap();
+        let video = Slot {
+            source: moving,
+            duration: 2.0,
+            ..video_at(AssetId::new(), 0.0)
+        };
+        // Texture, so the push-in changes every frame.
+        let textured = photo.with_file_name("noise.png");
+        lavfi_still(ffmpeg, &tinted_noise(360, 640, 4), &textured);
+        let mut still = photo_slot(textured);
+        still.duration = 2.0;
+        let f = freeze_title::freeze_frame(2.0, 1.5, 30);
+        assert_eq!(f, 15);
+        for (name, slot) in [("video", video), ("photo", still)] {
+            let dir = media.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            let slots = [slot];
+            let input = slot_input(&slots[0], 0, (90, 160), originals(media.path()), &dir)
+                .unwrap()
+                .0;
+            let (seg, _) = prepare_segment(
+                ffmpeg,
+                &slots,
+                0,
+                &input,
+                probe_video(&slots[0]).as_ref(),
+                (90, 160),
+                Fit::Cover,
+                Look::Natural,
+                0.0,
+                Some(f),
+                false,
+                SegmentCodec::ProRes,
+                &dir,
+            )
+            .unwrap_or_else(|e| panic!("{name}: {e:#}"));
+            let md5 = Command::new(ffmpeg)
+                .args(["-v", "error", "-i"])
+                .arg(&seg)
+                .args(["-map", "0:v", "-f", "framemd5", "-"])
+                .output()
+                .unwrap();
+            let hashes: Vec<String> = String::from_utf8_lossy(&md5.stdout)
+                .lines()
+                .filter(|l| !l.starts_with('#'))
+                .map(|l| l.rsplit(',').next().unwrap().trim().to_string())
+                .collect();
+            assert_eq!(hashes.len(), 60, "{name}: the slot's length");
+            assert!(
+                hashes[f..].iter().all(|h| h == &hashes[f]),
+                "{name}: frozen from frame {f}: {hashes:?}"
+            );
+            assert_ne!(hashes[f - 1], hashes[f], "{name}: moving up to the freeze");
+        }
+    }
+
+    #[test]
     fn slot_serde_round_trips() {
         let r = hit(0.42, Some(3.0), Some(20.0));
         let mut slots = plan(
@@ -6573,6 +7011,7 @@ mod tests {
             Fit::Cover,
             Look::Natural,
             0.0,
+            None,
             false,
             SegmentCodec::ProRes,
             dir,
@@ -7346,6 +7785,7 @@ mod tests {
                 Fit::Cover,
                 Look::Film,
                 0.0,
+                None,
                 true,
                 SegmentCodec::H264,
                 dir,
@@ -7375,6 +7815,7 @@ mod tests {
             Fit::Cover,
             Look::Film,
             0.0,
+            None,
             true,
             SegmentCodec::ProRes,
             dir,
@@ -7423,6 +7864,7 @@ mod tests {
                 Fit::Cover,
                 Look::Natural,
                 0.0,
+                None,
                 false,
                 codec,
                 Path::new("/work"),
@@ -7540,6 +7982,7 @@ mod tests {
             Fit::Cover,
             Look::Natural,
             0.0,
+            None,
             false,
             codec,
             dir,
@@ -7615,6 +8058,7 @@ mod tests {
             Fit::Cover,
             Look::Natural,
             0.0,
+            None,
             true,
             SegmentCodec::ProRes,
             dir.path(),
@@ -7632,6 +8076,7 @@ mod tests {
             Fit::Cover,
             Look::Natural,
             0.0,
+            None,
             false,
             SegmentCodec::ProRes,
             dir.path(),
@@ -7743,6 +8188,7 @@ mod tests {
                 Fit::Cover,
                 Look::Natural,
                 0.0,
+                None,
                 false,
                 SegmentCodec::ProRes,
                 &dir,
@@ -7783,6 +8229,7 @@ mod tests {
                 Fit::Cover,
                 Look::Natural,
                 0.0,
+                None,
                 false,
                 SegmentCodec::ProRes,
                 media.path(),
@@ -8017,6 +8464,7 @@ mod tests {
                 Fit::Cover,
                 Look::Natural,
                 2.0,
+                None,
                 false,
                 codec,
                 &dir,
@@ -8081,6 +8529,7 @@ mod tests {
                 Fit::Cover,
                 Look::Natural,
                 hold,
+                None,
                 false,
                 SegmentCodec::ProRes,
                 Path::new("/work"),
@@ -8559,6 +9008,7 @@ mod tests {
                 Fit::Cover,
                 Look::Natural,
                 0.0,
+                None,
                 false,
                 SegmentCodec::ProRes,
                 media.path(),
