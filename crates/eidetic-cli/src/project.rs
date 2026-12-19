@@ -1501,14 +1501,14 @@ fn matte_check<'a>(
 {
     use crate::recipe::{Cutout, Refusal};
     let mut shares = Shares::new();
-    let mut work = None;
+    let mut inputs = CheckInputs::default();
     // The model comes back with the frames; with any error it is lost and
     // `matte` stays empty, so the next check loads it again (from the
     // cache, digest-checked).
     move |slots, i, cutout| match cutout {
         Cutout::Text(p) => {
             let (ffmpeg, m) = matte_ready(matte, &paths.models_cache)?;
-            let input = check_input(slots, i, size, paths, &mut work)
+            let input = check_input(slots, i, size, paths, &mut inputs)
                 .map_err(|e| Refusal::Unavailable(format!("{e:#}")))?;
             crate::recipe::check_candidate(slots, i, p, size, |picks| {
                 let (back, bands, fractions) =
@@ -1520,7 +1520,7 @@ fn matte_check<'a>(
         }
         Cutout::Pop => pop_check(&mut shares, slots, i, |rest| {
             let (ffmpeg, m) = matte_ready(matte, &paths.models_cache)?;
-            let input = check_input(slots, i, size, paths, &mut work)
+            let input = check_input(slots, i, size, paths, &mut inputs)
                 .map_err(|e| Refusal::Unavailable(format!("{e:#}")))?;
             let (back, more) =
                 reel::matte_fractions(ffmpeg, slots, i, &input, fit, look, size, rest, m)
@@ -1531,17 +1531,34 @@ fn matte_check<'a>(
     }
 }
 
+/// What checks read: the `check-*` work dir under `<cache_dir>/render/`
+/// that photo pictures go to (made on first use, removed when dropped),
+/// and each slot's last input with the source, kind and turn it was read
+/// for.
+#[derive(Default)]
+struct CheckInputs {
+    work: Option<tempfile::TempDir>,
+    held: std::collections::HashMap<usize, (PathBuf, reel::SlotKind, u16, reel::Input)>,
+}
+
 /// What a check of slot `i` reads at `size`: what a full render reads
-/// ([`reel::slot_input`]), so the check judges the render's frames. A
-/// photo's picture goes to `work`, a `check-*` dir under
-/// `<cache_dir>/render/` made on first use and removed when dropped.
+/// ([`reel::slot_input`]), so the check judges the render's frames. A slot
+/// checked again with the same source, kind and turn reuses its input, so
+/// a photo is decoded once however many checks it gets.
 fn check_input(
     slots: &[Slot],
     i: usize,
     size: (u32, u32),
     paths: &eidetic_core::Paths,
-    work: &mut Option<tempfile::TempDir>,
+    inputs: &mut CheckInputs,
 ) -> Result<reel::Input> {
+    let slot = &slots[i];
+    if let Some((source, kind, rotate, input)) = inputs.held.get(&i)
+        && (source, *kind, *rotate) == (&slot.source, slot.kind, slot.rotate)
+    {
+        return Ok(input.clone());
+    }
+    let work = &mut inputs.work;
     let dir = match work {
         Some(dir) => dir,
         None => {
@@ -1559,7 +1576,12 @@ fn check_input(
         library_dir: &paths.library_dir,
         originals: true,
     };
-    Ok(reel::slot_input(&slots[i], i, size, photos, dir.path())?.0)
+    let input = reel::slot_input(slot, i, size, photos, dir.path())?.0;
+    inputs.held.insert(
+        i,
+        (slot.source.clone(), slot.kind, slot.rotate, input.clone()),
+    );
+    Ok(input)
 }
 
 /// ffmpeg and the person-matte model, taken out of `matte` or loaded (and
@@ -3261,14 +3283,14 @@ async fn check_cutouts(
             eidetic_ml::matte::PersonMatte::load(&paths.models_cache, eidetic_ml::Fetch::Download)
                 .context("load the person-matte model")?,
         );
-        let mut work = None;
+        let mut inputs = CheckInputs::default();
         for (k, i) in effects::cutout_uses(&fx) {
             let Some(op) = ops.get(&i) else { continue };
             let m = held
                 .take()
                 .expect("the model comes back from every check that passes");
             let secs = slots[i].duration;
-            let input = check_input(&slots, i, size, &paths, &mut work)?;
+            let input = check_input(&slots, i, size, &paths, &mut inputs)?;
             let checked = match &fx[k].effect {
                 Effect::TextBehindSubject(p) => {
                     reel::check_text_behind(secs, reel::Frames::Sample, p, size, |picks| {

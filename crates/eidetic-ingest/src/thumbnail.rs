@@ -416,7 +416,8 @@ mod tests {
         assert_eq!(upright_dimensions(&src).expect("header"), (1200, 1600));
     }
 
-    /// A JPEG's header size follows its EXIF Orientation as the decode does.
+    /// The header size follows the EXIF Orientation as the decode does, for
+    /// each of the eight: 5 to 8 turn the picture a quarter, 1 to 4 do not.
     #[test]
     fn upright_dimensions_match_the_decode() {
         let tmp = tempfile::tempdir().expect("tmpdir");
@@ -425,5 +426,25 @@ mod tests {
         let img = load_image_with_limits(&src).expect("decode");
         assert_eq!((img.width(), img.height()), (320, 200));
         assert!(upright_dimensions(&tmp.path().join("missing.jpg")).is_err());
+
+        let jpeg = std::fs::read(&src).expect("read jpeg");
+        for orientation in 1..=8u16 {
+            let tagged = tmp.path().join(format!("o{orientation}.dng"));
+            std::fs::write(&tagged, dng_wrapping(&jpeg, (320, 200), orientation))
+                .expect("write dng");
+            let img = load_image_with_limits(&tagged).expect("decode");
+            let header = upright_dimensions(&tagged).expect("header");
+            assert_eq!(
+                header,
+                (img.width(), img.height()),
+                "orientation {orientation}"
+            );
+            let turned = orientation >= 5;
+            assert_eq!(
+                header,
+                if turned { (200, 320) } else { (320, 200) },
+                "orientation {orientation}"
+            );
+        }
     }
 }

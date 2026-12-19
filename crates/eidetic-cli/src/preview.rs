@@ -1,16 +1,18 @@
 //! Contact sheets of a reel's cut list — the agent gets eyes
 //! (goals-v0.9.md phase 1).
 //!
-//! One tile per slot: the midpoint frame of a video slot's span, or the
-//! photo itself, fitted into the project's frame shape the way the render
-//! fits it, with the slot number, duration and incoming transition drawn
-//! underneath. Every tile is decoded by ffmpeg — the same decoder, display
-//! rotation and framing filters the render uses — so a tile shows what the
+//! One tile per slot: the midpoint frame of a video slot's span, or a
+//! photo's medium thumbnail (the slot's source when it has none), fitted
+//! into the project's frame shape the way the render fits it, with the slot
+//! number, duration and incoming transition drawn underneath. Tiles are cut
+//! by ffmpeg with the render's rotation and framing filters. A video tile
+//! is decoded as the render decodes it; a photo's thumbnail was made upright
+//! by the decoder the render runs on its original. So a tile shows what the
 //! reel will, sideways clips included.
 //!
 //! Everything is bounded because the input is an arbitrary project file:
-//! the project read is bounded by `ReelProject::load_untrusted`, only
-//! sources that resolve to regular files inside the library are decoded
+//! the project read is bounded by `ReelProject::load_untrusted`, only tile
+//! files that resolve to regular files inside the library are decoded
 //! (one outside it refuses the whole project — see [`library_sources`]), at most
 //! [`MAX_TILES`] slots per sheet, tiles at most [`TILE_EDGE`] px, sources over [`MAX_SOURCE_PIXELS`] refused by the
 //! decoder, every ffmpeg buffer capped by `-max_alloc` (the framing filters
@@ -176,9 +178,9 @@ fn library_sources(slots: &[Slot], library_dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// Build the sheet for slots `first..` (1-based) of `proj`, at most
-/// [`MAX_TILES`] of them. Every slot's source must lie inside
-/// `library_dir` (see [`library_sources`]), which is checked before ffmpeg
-/// is even looked up.
+/// [`MAX_TILES`] of them. Every slot's tile file (a photo's medium
+/// thumbnail, else the slot's source) must lie inside `library_dir` (see
+/// [`library_sources`]), which is checked before ffmpeg is even looked up.
 pub async fn contact_sheet(
     proj: &ReelProject,
     first: usize,

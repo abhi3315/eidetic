@@ -6454,55 +6454,67 @@ fn reel_edit_moves_a_legacy_project_from_photo_thumbnails_to_originals() {
         .enable_all()
         .build()
         .unwrap();
-    let id = rt.block_on(async {
+    // The photo, and another photo whose hash is not the thumbnail's.
+    let other_hex = "6f".repeat(32);
+    let assets = [
+        (&hex, original.clone()),
+        (&other_hex, dir.join("other.jpg")),
+    ];
+    let ids = rt.block_on(async {
         let pool = eidetic_db::connect(&config).await.unwrap();
         let repo = eidetic_db::AssetsRepo::new(pool.clone());
-        let outcome = repo
-            .insert_asset(eidetic_db::NewAsset {
-                hash: hex.clone(),
-                original_filename: "noise.jpg".into(),
-                storage_path: original.clone(),
-                file_size: 1,
-                mime_type: Some("image/jpeg".into()),
-                date_taken: None,
-                latitude: None,
-                longitude: None,
-                camera_make: None,
-                camera_model: None,
-                lens_make: None,
-                lens_model: None,
-                focal_length: None,
-                focal_length_35mm: None,
-                aperture: None,
-                shutter: None,
-                iso: None,
-                orientation: None,
-                altitude: None,
-                gps_direction: None,
-                exif_raw: None,
-                country_code: None,
-                country_name: None,
-                admin1: None,
-                place: None,
-                place_distance_m: None,
-                thumbnails_generated: true,
-                duration_secs: None,
-                video_codec: None,
-                pixel_width: None,
-                pixel_height: None,
-            })
-            .await
-            .unwrap();
-        pool.close().await;
-        match outcome {
-            eidetic_db::InsertOutcome::Inserted(id) => id,
-            eidetic_db::InsertOutcome::Existing(_) => panic!("a fresh database"),
+        let mut ids = Vec::new();
+        for (hash, storage_path) in assets {
+            let outcome = repo
+                .insert_asset(eidetic_db::NewAsset {
+                    hash: hash.clone(),
+                    original_filename: "noise.jpg".into(),
+                    storage_path,
+                    file_size: 1,
+                    mime_type: Some("image/jpeg".into()),
+                    date_taken: None,
+                    latitude: None,
+                    longitude: None,
+                    camera_make: None,
+                    camera_model: None,
+                    lens_make: None,
+                    lens_model: None,
+                    focal_length: None,
+                    focal_length_35mm: None,
+                    aperture: None,
+                    shutter: None,
+                    iso: None,
+                    orientation: None,
+                    altitude: None,
+                    gps_direction: None,
+                    exif_raw: None,
+                    country_code: None,
+                    country_name: None,
+                    admin1: None,
+                    place: None,
+                    place_distance_m: None,
+                    thumbnails_generated: true,
+                    duration_secs: None,
+                    video_codec: None,
+                    pixel_width: None,
+                    pixel_height: None,
+                })
+                .await
+                .unwrap();
+            ids.push(match outcome {
+                eidetic_db::InsertOutcome::Inserted(id) => id,
+                eidetic_db::InsertOutcome::Existing(_) => panic!("a fresh database"),
+            });
         }
+        pool.close().await;
+        ids
     });
+    let (id, other) = (ids[0], ids[1]);
     let before = tree(&lib);
 
-    // Two projects in the old format, each naming the thumbnail: one for
-    // the asset, one for an asset the library does not know.
+    // Projects in the old format, each naming the thumbnail: one for the
+    // asset, one for an asset the library does not know, one for an asset
+    // that is another photo.
     let legacy = |name: &str, asset: Option<String>| {
         let sub = dir.join(name);
         std::fs::create_dir_all(&sub).unwrap();
@@ -6532,6 +6544,18 @@ fn reel_edit_moves_a_legacy_project_from_photo_thumbnails_to_originals() {
     assert!(stderr.contains(&note), "{stderr}");
     let (stderr, kept) = edit(&unknown);
     assert_eq!(kept["slots"][0]["source"], json!(thumbnail), "{kept}");
+    assert!(!stderr.contains("renders from its original"), "{stderr}");
+    // Its render says it is still on the thumbnail.
+    assert!(
+        stderr.contains("slot 1: the project names its medium thumbnail"),
+        "{stderr}"
+    );
+    let (stderr, mismatched) = edit(&legacy("other", Some(other.to_string())));
+    assert_eq!(
+        mismatched["slots"][0]["source"],
+        json!(thumbnail),
+        "{mismatched}"
+    );
     assert!(!stderr.contains("renders from its original"), "{stderr}");
     assert_eq!(tree(&lib), before, "an edit wrote in the library");
 

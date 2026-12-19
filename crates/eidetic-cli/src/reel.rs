@@ -3664,18 +3664,19 @@ fn fit_inside(w: u32, h: u32) -> String {
 }
 
 /// Ken Burns for stills: cover-crop to the frame's aspect, scaled to
-/// `room` (the frame, or up to 1.15x it when the picture has the pixels;
-/// see [`zoom_room`]), then a slow centred push-in over `secs` of output
-/// that reaches ~1.15x after `push_secs` (at most `secs`) and holds there.
+/// `room` (the frame, or up to [`PUSH_IN`] times it when the picture has
+/// the pixels; see [`zoom_room`]), then a slow centred push-in over `secs`
+/// of output that reaches [`PUSH_IN`] after `push_secs` (at most `secs`)
+/// and holds there.
 /// The zoom and its window are fractions of the picture, so `room` changes
 /// only how many pixels the window holds, never the framing or the motion.
 fn ken_burns_filter(w: u32, h: u32, secs: f64, push_secs: f64, room: (u32, u32)) -> String {
     let frames = (secs * 30.0).round().max(1.0) as u32;
-    // Zoom rate scales so the push-in always lands at ~1.15x regardless of
-    // how long the beat span shows the photo.
-    let rate = 0.15 / (push_secs.min(secs) * 30.0).round().max(1.0);
+    // Zoom rate scales so the push-in always lands at ~PUSH_IN regardless
+    // of how long the beat span shows the photo.
+    let rate = (PUSH_IN - 1.0) / (push_secs.min(secs) * 30.0).round().max(1.0);
     format!(
-        "{},scale={}:{},zoompan=z='min(zoom+{rate:.6},1.15)':\
+        "{},scale={}:{},zoompan=z='min(zoom+{rate:.6},{PUSH_IN})':\
          x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':\
          d={frames}:s={w}x{h}:fps=30",
         cover_crop(w, h, None),
@@ -3684,7 +3685,7 @@ fn ken_burns_filter(w: u32, h: u32, secs: f64, push_secs: f64, room: (u32, u32))
     )
 }
 
-/// How far the push-in zooms ([`ken_burns_filter`] ends at 1.15x).
+/// How far a photo's push-in zooms.
 const PUSH_IN: f64 = 1.15;
 
 /// The size a photo `decoded` at (before `rotate`) is resized to for a
@@ -3777,12 +3778,14 @@ const PICTURE_QUALITY: u8 = 95;
 /// What slot `i`'s segment reads at `frame`, with a note when the slot
 /// could not be read as asked. A video is its source. A photo is decoded
 /// from its original ([`eidetic_ingest::thumbnail::load_image_with_limits`]:
-/// upright, HEIC and DNG included), downscaled to [`picture_target`] and
-/// written as a JPEG at [`PICTURE_QUALITY`] to `photo_NNN.jpg` in `dir`,
-/// the render's work dir; a preview (`photos.originals` false) reads its
-/// medium thumbnail instead, when there is one. A project from before
-/// renders read originals, which names the medium thumbnail, reads it as
-/// it is. An original that is not a regular file or does not decode falls
+/// upright, HEIC and DNG included), cut to the centred window of the
+/// frame's aspect for a push-in (all [`ken_burns_filter`] keeps),
+/// downscaled to [`picture_target`] and written as a JPEG at
+/// [`PICTURE_QUALITY`] to `photo_NNN.jpg` in `dir`, the render's work dir;
+/// a preview (`photos.originals` false) reads its medium thumbnail instead,
+/// when there is one. A project from before renders read originals, which
+/// names the medium thumbnail, reads it as it is, with a note on a full
+/// render. An original that is not a regular file or does not decode falls
 /// back to its medium thumbnail, or failing that to the source as it is,
 /// with a note naming the slot. Only a failed write is an error.
 pub(crate) fn slot_input(
@@ -3792,8 +3795,20 @@ pub(crate) fn slot_input(
     photos: Photos<'_>,
     dir: &Path,
 ) -> Result<(Input, Option<String>)> {
-    if slot.kind == SlotKind::Video || legacy_thumbnail(&slot.source).is_some() {
+    if slot.kind == SlotKind::Video {
         return Ok((Input::source(slot), None));
+    }
+    if legacy_thumbnail(&slot.source).is_some() {
+        let note = photos.originals.then(|| {
+            format!(
+                "slot {}: the project names its medium thumbnail {} as the source, so it renders \
+                 at thumbnail resolution; `reel edit` (or edit_reel) with no ops points it at \
+                 its original",
+                i + 1,
+                slot.source.display()
+            )
+        });
+        return Ok((Input::source(slot), note));
     }
     let thumbnail = medium_thumbnail(&slot.source, photos.library_dir);
     if !photos.originals
@@ -3850,7 +3865,22 @@ pub(crate) fn slot_input(
         }
     };
     let decoded_ms = started.elapsed().as_millis();
-    let rgb = img.into_rgb8();
+    let mut rgb = img.into_rgb8();
+    if slot.kind == SlotKind::Photo {
+        // The push-in's cover crop keeps only the centred window of the
+        // frame's aspect, taken across the picture as `rotate` turns it.
+        let (w, h) = rgb.dimensions();
+        let (fw, fh) = if slot.rotate.is_multiple_of(180) {
+            (u64::from(frame.0), u64::from(frame.1))
+        } else {
+            (u64::from(frame.1), u64::from(frame.0))
+        };
+        let cw = u64::from(w).min(u64::from(h) * fw / fh).max(1) as u32;
+        let ch = u64::from(h).min(u64::from(w) * fh / fw).max(1) as u32;
+        if (cw, ch) != (w, h) {
+            rgb = image::imageops::crop_imm(&rgb, (w - cw) / 2, (h - ch) / 2, cw, ch).to_image();
+        }
+    }
     let (tw, th) = picture_target(slot.kind, slot.rotate, rgb.dimensions(), frame);
     let rgb = if (tw, th) == rgb.dimensions() {
         rgb
@@ -5882,7 +5912,7 @@ mod tests {
         let before = snapshot(&lib);
         let cache = tempfile::tempdir().unwrap();
         let size = (1080, 1920);
-        let render_from = |source: &Path, name: &str| {
+        let render_from = |source: &Path, name: &str, noted: usize| {
             let out = tmp.path().join(name);
             let notes = render(
                 &photo_pair(source, 1.0),
@@ -5900,11 +5930,12 @@ mod tests {
                 Engine::Ffmpeg,
             )
             .unwrap();
-            assert!(notes.is_empty(), "{notes:?}");
+            assert_eq!(notes.len(), noted, "{notes:?}");
             out
         };
-        let full = render_from(&original, "full.mp4");
-        let thumbed = render_from(&thumbnail, "thumbnail.mp4");
+        let full = render_from(&original, "full.mp4", 0);
+        // Both slots name the thumbnail, and each says so.
+        let thumbed = render_from(&thumbnail, "thumbnail.mp4", 2);
         assert_eq!(snapshot(&lib), before, "the render wrote in the library");
 
         // Frame 0 of each slot. The scenic fit of the upright 3:4 picture
@@ -5934,7 +5965,7 @@ mod tests {
 
     /// The decoded picture is a downscaled, upright JPEG with no EXIF (so
     /// ffmpeg, which turns JPEG stills by their EXIF, cannot turn it again),
-    /// in the work dir, sized for its framing: a push-in's cover crop
+    /// in the work dir, sized for its framing: a push-in's cover crop alone,
     /// 1.15x the frame, a scenic fit the frame. Each decode is printed.
     #[test]
     fn a_photo_is_decoded_once_at_the_size_its_framing_needs() {
@@ -5957,9 +5988,10 @@ mod tests {
         eprintln!("decode, resize and encode: {:?}", started.elapsed());
         assert_eq!(note, None);
         assert_eq!(push.path, work.path().join("photo_000.jpg"));
-        // Upright 1800x2400 under a 9:16 crop: 1.15 x 1920/2400 = 0.92.
-        assert_eq!(push.picture, Some((1656, 2208)));
-        assert_eq!(image::image_dimensions(&push.path).unwrap(), (1656, 2208));
+        // Upright 1800x2400, cut to its 9:16 window (1350x2400), then
+        // 1.15 x 1920/2400 = 0.92.
+        assert_eq!(push.picture, Some((1242, 2208)));
+        assert_eq!(image::image_dimensions(&push.path).unwrap(), (1242, 2208));
         assert_eq!(eidetic_core::exif::read_orientation(&push.path), None);
         assert_eq!(zoom_room(push.picture, 0, frame), (1242, 2208));
         let (scenic, _) = slot_input(&slots[1], 1, frame, originals(&lib), work.path()).unwrap();
@@ -6194,10 +6226,25 @@ mod tests {
                 None
             )
         );
-        // A project naming the thumbnail reads it as it is.
+        // A project naming the thumbnail reads it as it is, and a full
+        // render says how to move it to its original.
         let legacy = photo_slot(thumbnail.clone());
+        let (input, note) = slot_input(&legacy, 0, (64, 36), originals(&lib), work.path()).unwrap();
         assert_eq!(
-            slot_input(&legacy, 0, (64, 36), originals(&lib), work.path()).unwrap(),
+            input,
+            Input {
+                path: thumbnail.clone(),
+                picture: None
+            }
+        );
+        let note = note.expect("a note");
+        assert!(
+            note.starts_with("slot 1: the project names its medium thumbnail"),
+            "{note}"
+        );
+        assert!(note.contains("with no ops"), "{note}");
+        assert_eq!(
+            slot_input(&legacy, 0, (64, 36), preview, work.path()).unwrap(),
             (
                 Input {
                     path: thumbnail.clone(),
@@ -6206,6 +6253,16 @@ mod tests {
                 None
             )
         );
+
+        // Undecodable, with no thumbnail: the source as it is, noted.
+        let bare = tmp.path().join("bare.jpg");
+        std::fs::write(&bare, b"not a jpeg").unwrap();
+        let orphan = photo_slot(bare);
+        let (input, note) = slot_input(&orphan, 0, (64, 36), originals(&lib), work.path()).unwrap();
+        assert_eq!(input, Input::source(&orphan));
+        let note = note.expect("a note");
+        assert!(note.starts_with("slot 1: its original"), "{note}");
+        assert!(note.contains("has no medium thumbnail"), "{note}");
 
         let Some(_) = eidetic_ingest::video::ffmpeg() else {
             eprintln!("skipping the render: ffmpeg not installed");
@@ -6275,11 +6332,13 @@ mod tests {
             (g.width, g.height, g.rotation_cw, g.rotation_applied),
             (1200, 1600, Some(90), true)
         );
+        // Upright 1200x1600, cut to its 9:16 window: already under the
+        // 1.15x the push-in could use, so not scaled.
         let (input, note) =
             slot_input(&slot, 0, (1080, 1920), originals(tmp.path()), tmp.path()).unwrap();
         assert_eq!(note, None);
-        assert_eq!(input.picture, Some((1200, 1600)));
-        assert_eq!(image::image_dimensions(&input.path).unwrap(), (1200, 1600));
+        assert_eq!(input.picture, Some((900, 1600)));
+        assert_eq!(image::image_dimensions(&input.path).unwrap(), (900, 1600));
     }
 
     fn photo_slot(source: PathBuf) -> Slot {
