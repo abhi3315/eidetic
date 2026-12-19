@@ -209,8 +209,9 @@ struct CreateReelParams {
     /// cover, blur, pad. Default auto. Whatever the style, the planner
     /// takes a shot that would render letterboxed or pillarboxed (see
     /// fills_frame) only after every unused shot that fills the frame,
-    /// apart from shots in doubt of being sideways; voiceover plans do not
-    /// apply this.
+    /// apart from shots in doubt of being sideways, received footage and
+    /// clipped frames, which come later still (see origin and exposure);
+    /// voiceover plans do not apply this.
     frame: Option<String>,
     /// Plan N candidate cut lists instead of one (different shot pools and
     /// joint styles); render each as a preview and pick.
@@ -594,10 +595,10 @@ impl EideticMcp {
     }
 
     #[tool(
-        description = "Plan a reel from a prompt (or a recipe: see validate_recipe): search, quality-gate, beat-sync (with audio), assign shots (high-energy spans prefer measured motion; near-duplicate scenes and shots that would not fill the frame are held back). Writes a project file per plan and returns the cut list(s) — nothing is rendered yet; each slot carries motion, similar_to, fills_frame and geometry fields explained in the cut list's signals note. Iterate with edit_reel, then call render. Assets on unmounted library roots are skipped and counted in the notes. \
+        description = "Plan a reel from a prompt (or a recipe: see validate_recipe): search, quality-gate, beat-sync (with audio), assign shots (high-energy spans prefer measured motion; near-duplicate scenes, frames mostly near black or blown out, footage received from someone else (messenger forwards, downloads) and shots that would not fill the frame are held back). Writes a project file per plan and returns the cut list(s) — nothing is rendered yet; each slot carries motion, similar_to, fills_frame, origin, exposure and geometry fields explained in the cut list's signals note. Iterate with edit_reel, then call render. Assets on unmounted library roots are skipped and counted in the notes. \
             after and before (YYYY-MM-DD, before exclusive) and place (a place/state/country substring) scope the reel: every search the plan makes uses them, the prompt's, each recipe section's (together with the section's kind and person) and the narration's. The scope is saved in the project and returned as scope in the cut list, and edit_reel's query swaps search within it (an exact swap may name a clip outside it); a scope nothing in the library falls inside is refused naming it. Photo times are camera-local and video times UTC, so a day boundary can be a few hours off. \
             The output, its preview, its .otio and the project file must not exist yet, must not be reached through a symbolic link, and must lie outside the library directory; each project gets an id that its renders and exports carry, so later calls can replace those files and nothing else. \
-            A recipe's effects are placed only when the effects engine is installed (`eidetic engine install`): a shape-split on the first run of 3-10 short, distinct slots of its section (the joints inside it become cuts), a punch-in on each stretch of its section's slots (up to 16 slots and 30 s each, skipping stretches no beat hits; only with music, since it zooms on the beat grid), a text-behind-subject on the first of its section's slots that passes the frame check, a subject-pop on the first cover-framed slot of 1-8 s in its section whose every frame holds a person who does not fill it (at most 3 shots are checked per text or subject-pop; the person-matte model, ~176 MB, is downloaded once for the first check). That check mattes every visible frame of a shot, as the full-size render of the project as planned does, so that render accepts a placed text or subject-pop; on a CPU it costs about a third of a second per frame, so a plan with either can take minutes per variation. A section listing alternatives places the first that fits, effects placed in the order shape-splits, punch-ins, then texts and subject-pops. Each project's notes say, one line per section asking for effects, where its effect went or why it was not placed (with alternatives, each tried one in turn), after an orientation: line when portrait overrode the recipe's orientation (leave portrait out to follow it) and a line counting the slots that still do not fill the frame (fills_frame false; prompt reels other than voiceover get that line too): tell the human, and add one by hand with edit_reel's add_effect where it did not fit."
+            A recipe's effects are placed only when the effects engine is installed (`eidetic engine install`): a shape-split on the first run of 3-10 short, distinct slots of its section (the joints inside it become cuts), a punch-in on each stretch of its section's slots (up to 16 slots and 30 s each, skipping stretches no beat hits; only with music, since it zooms on the beat grid), a text-behind-subject on the first of its section's slots that passes the frame check, a subject-pop on the first cover-framed slot of 1-8 s in its section whose every frame holds a person who does not fill it (at most 3 shots are checked per text or subject-pop; the person-matte model, ~176 MB, is downloaded once for the first check). That check mattes every visible frame of a shot, as the full-size render of the project as planned does, so that render accepts a placed text or subject-pop; on a CPU it costs about a third of a second per frame, so a plan with either can take minutes per variation. A section listing alternatives places the first that fits, effects placed in the order shape-splits, punch-ins, then texts and subject-pops. Each project's notes say, one line per section asking for effects, where its effect went or why it was not placed (with alternatives, each tried one in turn), after an orientation: line when portrait overrode the recipe's orientation (leave portrait out to follow it) and a line counting the slots that still do not fill the frame (fills_frame false; prompt reels other than voiceover get that line too), and one each counting the slots that still hold received footage or a clipped frame: tell the human, and add one by hand with edit_reel's add_effect where it did not fit."
     )]
     async fn create_reel(
         &self,
@@ -1168,6 +1169,8 @@ fn cut_list_json(proj: &ReelProject, project_path: &Path) -> Value {
                 "transition_in": transition_spec(s.transition_in),
                 "similar_to": reel::similar_to(&proj.slots, i),
                 "fills_frame": fills_frame,
+                "origin": s.origin.as_ref().map(|o| o.origin),
+                "origin_evidence": s.origin.as_ref().map(|o| &o.evidence),
             });
             let o = slot.as_object_mut().expect("slot is an object literal");
             // Photos carry no motion key at all: a still is not a
@@ -1187,6 +1190,10 @@ fn cut_list_json(proj: &ReelProject, project_path: &Path) -> Value {
                     "sideways".into(),
                     json!({"turn": n.turn_cw, "applied": n.applied}),
                 );
+            }
+            // Only a slot planned from a clipped frame carries the key.
+            if let Some(c) = s.exposure {
+                o.insert("exposure".into(), json!(c));
             }
             if let Some(g) = s.geometry {
                 o.insert("width".into(), json!(g.width));
@@ -1217,7 +1224,10 @@ fn grid_provenance(g: &eidetic_ingest::beats::BeatGrid) -> Value {
 /// agent never mistakes a heuristic for a measurement it is not.
 const SIGNALS_NOTE: &str = "motion (videos only): mean pixel change between the matched frame and one 0.2s later, 0..1, uncalibrated — compare slots, don't threshold; null = not measured. \
      similar_to: other slots that repeat this one — the same footage (same photo, or the same moment of the same video) or a near-duplicate stored embedding (same scene, maybe a different file); null = could not be checked. \
-     fills_frame: false = a landscape shot in a portrait reel or the reverse, fitted inside the frame (over a blurred fill or between black bars, letterboxed or pillarboxed) instead of cover-cropped; prompt and recipe plans place such a shot only after every unused shot of the frame's orientation, apart from shots in doubt of being sideways (voiceover plans and swaps do not check, so there it only reports framing); only orientation counts, so a 4:3 shot in a 16:9 frame is true; null = size unknown. \
+     fills_frame: false = a landscape shot in a portrait reel or the reverse, fitted inside the frame (over a blurred fill or between black bars, letterboxed or pillarboxed) instead of cover-cropped; prompt and recipe plans place such a shot only after every unused shot of the frame's orientation, apart from shots in doubt of being sideways, received footage and clipped frames (voiceover plans and swaps do not check, so there it only reports framing); only orientation counts, so a 4:3 shot in a 16:9 frame is true; null = size unknown. \
+     origin: the footage source — camera (the owner's own: a camera make, or a camera filename like IMG_/VID_/PXL_/DSC at 1080p or more), received (no make, and a messenger or UUID filename, a short side of 720 px or less, or a messenger or editor app in the software tag) or unknown; origin_evidence says which fact decided it; null = a slot from before the check existed. \
+     exposure: dark = the planned frame is mostly near black with no lights in it, blown = mostly blown out to white; absent = fine or not measured (swapped-in and voiceover slots, or a plan with min_sharpness 0). \
+     Prompt and recipe plans take a clipped frame only after every other unused shot, and received footage only after every unused camera or unknown one (within a recipe section's own pool first), short of repeats; the plan notes count the slots that still got one. Swaps and voiceover plans do not check either: swap a received or clipped slot when a camera alternative exists. \
      width/height/rotation_cw come from file metadata: they can flag a rotation the render will not apply (may_render_sideways), but rotation 0 does not prove the picture is upright. \
      rotate: the clockwise turn (90, 180 or 270) this edit applies on top of that, set with the rotate op for a clip whose content lies on its side or upside down; absent = none. \
      sideways: what zero-shot detection made of the shot's content (videos; photos too under so400m) when it was planned or swapped in — turn is the clockwise turn that would stand it upright (90 or 270 for content on its side, 180 for upside down); applied: true means the planner already set rotate to it (undo with rotate 0 if the clip was upright), false means the evidence was weak: look before turning. Absent = not flagged, or never checked; detection misses some sideways and upside-down clips.";

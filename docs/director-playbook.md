@@ -496,8 +496,9 @@ edges matter.
   landscape reel renders pillarboxed. The planner prefers shots that fill
   the frame: such a shot is taken only once its section's pool (the
   prompt's hits, for a prompt reel) has no other unused shot that fills
-  it, apart from shots whose orientation is in doubt, which come after it,
-  as do repeats. Whatever is left is marked in the cut list (`[landscape
+  it, apart from shots whose orientation is in doubt, received footage and
+  clipped frames, which come after it, as do repeats. Whatever is left is
+  marked in the cut list (`[landscape
   shot letterboxed over a blurred fill]`, `fills_frame: false`) and
   counted in one plan note: the queries
   found nothing better, so swap with a query that names a portrait
@@ -507,6 +508,19 @@ edges matter.
   mark says so, and the blurred backdrop is correct, not a bug. Voiceover
   plans do not apply the preference either; there the mark only reports
   framing.
+- **The owner's own footage first.** Every slot's `origin` says whose
+  footage it is: `camera` (a camera make, or a camera filename at 1080p
+  or more), `received` (a WhatsApp or Telegram forward, a download, an app
+  export) or `unknown`, with `origin_evidence` naming the fact that
+  decided it ([footage-source.md](footage-source.md)). The planner takes
+  a received shot only after every unused camera or unknown one (within a
+  recipe section's own pool first), and a frame mostly near black or blown
+  out (`exposure: dark`/`blown`) after every other shot; repeats still
+  come last. A plan note counts the slots that got one anyway. If the
+  human has a camera alternative, swap the slot with a query for it;
+  swaps do not check source or exposure, so a swap can also bring a
+  forward in on purpose. A night shot with lights in it (a city, stars)
+  is not `dark`.
 - **Pin what the human approves.** When the user says "keep that shot",
   `pin` it immediately — later swaps and drops will refuse to touch it.
 
@@ -526,7 +540,11 @@ edges matter.
   of one long video are not repeats. `null` means it could not check.
   `fills_frame: false` means the slot renders letterboxed or pillarboxed
   (see "Respect the frame"; only orientation counts, so a 4:3 shot in a
-  16:9 reel is `true`); `null` means its size is unknown.
+  16:9 reel is `true`); `null` means its size is unknown. `origin` is
+  `camera`, `received` or `unknown` (`null` for a slot planned before the
+  check existed), and `exposure` appears only on a slot whose planned frame
+  was clipped: it is absent on swapped-in and voiceover slots and in plans
+  with `min_sharpness` 0, which do not measure it.
   Voiceover shots get the same treatment per narration span, but only
   among that span's relevant hits (the usual weak-tail floor): a repeat
   of the right scene beats a fresh but unrelated shot. `--variations`

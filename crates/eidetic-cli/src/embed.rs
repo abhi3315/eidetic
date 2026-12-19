@@ -538,15 +538,9 @@ async fn decode<D: Media>(
             .context("probe thread panicked")?;
             match probed {
                 Ok(Some(p)) => {
-                    repo.update_video_probe(
-                        asset.id,
-                        p.duration_secs,
-                        p.video_codec.as_deref(),
-                        p.width,
-                        p.height,
-                    )
-                    .await
-                    .context("failed to store probe metadata")?;
+                    repo.update_video_probe(asset.id, &(&p).into())
+                        .await
+                        .context("failed to store probe metadata")?;
                     p.duration_secs
                 }
                 Ok(None) => None,

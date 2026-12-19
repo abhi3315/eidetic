@@ -19,6 +19,9 @@ use anyhow::{Context, Result, bail};
 use eidetic_core::AssetId;
 use eidetic_db::SearchResult;
 use eidetic_ingest::beats::BeatGrid;
+pub use eidetic_ingest::origin::{Origin, Verdict as OriginVerdict};
+pub use eidetic_ingest::sharpness::Clipped;
+use eidetic_ingest::sharpness::FrameQuality;
 use eidetic_ingest::subprocess::{self, Budget};
 use eidetic_ml::matte::PersonMatte;
 use eidetic_render::effects::text_behind::{self, FrameBand};
@@ -47,23 +50,28 @@ const RELATIVE_SCORE_FLOOR: f64 = 0.35;
 /// clear junk without punishing soft content.
 pub const MIN_SHARPNESS: f64 = 12.0;
 
-/// Is this hit's matched visual sharp enough to put in a reel? Measured on
-/// the photo's thumbnail (the gate is calibrated at that size), or the
-/// video frame at the matched moment. Unmeasurable (no ffmpeg,
-/// undecodable) counts as sharp — the gate exists to catch definite junk,
-/// not to veto on doubt.
-pub fn sharp_enough(r: &SearchResult, library_dir: &Path, floor: f64) -> bool {
-    let score = match r.frame_ts {
-        Some(ts) => eidetic_ingest::sharpness::video_sharpness(&r.storage_path, ts)
+/// The quality of this hit's matched visual: the photo's thumbnail (the
+/// gate is calibrated at that size), or the video frame at the matched
+/// moment. None when it cannot be measured (no ffmpeg, undecodable).
+fn measure_hit(r: &SearchResult, library_dir: &Path) -> Option<FrameQuality> {
+    match r.frame_ts {
+        Some(ts) => eidetic_ingest::sharpness::video_quality(&r.storage_path, ts)
             .ok()
             .flatten(),
-        None => eidetic_ingest::sharpness::image_sharpness(&photo_thumbnail(r, library_dir)).ok(),
-    };
-    match score {
-        Some(s) if s < floor => {
+        None => eidetic_ingest::sharpness::image_quality(&photo_thumbnail(r, library_dir)).ok(),
+    }
+}
+
+/// Whether `q` clears the sharpness `floor`, saying so on stderr when it
+/// does not. Unmeasurable counts as sharp — the gate exists to catch
+/// definite junk, not to veto on doubt.
+fn passes_floor(r: &SearchResult, q: Option<&FrameQuality>, floor: f64) -> bool {
+    match q {
+        Some(q) if q.sharpness < floor => {
             eprintln!(
-                "sharpness gate: dropped {} ({s:.1} < {floor:.1})",
-                r.storage_path.display()
+                "sharpness gate: dropped {} ({:.1} < {floor:.1})",
+                r.storage_path.display(),
+                q.sharpness
             );
             false
         }
@@ -71,20 +79,34 @@ pub fn sharp_enough(r: &SearchResult, library_dir: &Path, floor: f64) -> bool {
     }
 }
 
-/// The hits of `results` that pass [`sharp_enough`], in their order. Each
-/// check decodes a frame (an ffmpeg run for video moments), and a plan
+/// Is this hit's matched visual sharp enough to put in a reel? See
+/// [`quality_pass`]; this checks one hit and only its sharpness.
+pub fn sharp_enough(r: &SearchResult, library_dir: &Path, floor: f64) -> bool {
+    passes_floor(r, measure_hit(r, library_dir).as_ref(), floor)
+}
+
+/// The quality floor over a plan's candidates, one decode per hit: the hits
+/// of `results` that clear the sharpness `floor`, in their order, and those
+/// kept hits whose frame is clipped to black or white
+/// ([`eidetic_ingest::sharpness::Exposure::clipped`]), which the planner
+/// then defers. A frame that cannot be measured is kept and never clipped.
+/// Each check decodes a frame (an ffmpeg run for video moments), and a plan
 /// checks its whole [`candidate_pool`], so the checks run on all cores.
-pub fn sharp_hits(results: &[SearchResult], library_dir: &Path, floor: f64) -> Vec<SearchResult> {
+pub fn quality_pass(
+    results: &[SearchResult],
+    library_dir: &Path,
+    floor: f64,
+) -> (Vec<SearchResult>, Vec<(MomentRef, Clipped)>) {
     let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
     let chunk = results.len().div_ceil(workers).max(1);
-    let keep: Vec<bool> = std::thread::scope(|scope| {
+    let measured: Vec<Option<FrameQuality>> = std::thread::scope(|scope| {
         let handles: Vec<_> = results
             .chunks(chunk)
             .map(|part| {
                 scope.spawn(move || {
                     part.iter()
-                        .map(|r| sharp_enough(r, library_dir, floor))
-                        .collect::<Vec<bool>>()
+                        .map(|r| measure_hit(r, library_dir))
+                        .collect::<Vec<_>>()
                 })
             })
             .collect();
@@ -93,12 +115,31 @@ pub fn sharp_hits(results: &[SearchResult], library_dir: &Path, floor: f64) -> V
             .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
             .collect()
     });
-    results
-        .iter()
-        .zip(keep)
-        .filter(|(_, k)| *k)
-        .map(|(r, _)| r.clone())
-        .collect()
+    let mut kept = Vec::new();
+    let mut clipped = Vec::new();
+    for (r, q) in results.iter().zip(&measured) {
+        if !passes_floor(r, q.as_ref(), floor) {
+            continue;
+        }
+        if let Some(e) = q.as_ref().map(|q| q.exposure)
+            && let Some(c) = e.clipped()
+        {
+            eprintln!(
+                "exposure: deferred {} ({}: {:.0}% near black, {:.0}% near white, {:.2}% lit)",
+                r.storage_path.display(),
+                match c {
+                    Clipped::Dark => "dark",
+                    Clipped::Blown => "blown out",
+                },
+                e.black * 100.0,
+                e.white * 100.0,
+                e.lit * 100.0
+            );
+            clipped.push((MomentRef::of_hit(r), c));
+        }
+        kept.push(r.clone());
+    }
+    (kept, clipped)
 }
 
 /// One slot of the cut list — the unit `reel edit` (and later an agent)
@@ -167,6 +208,34 @@ pub struct Slot {
     /// older project file).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filename: Option<String>,
+    /// Whose footage this is (the footage source, see
+    /// `docs/footage-source.md`), as the rule judged it when the slot was
+    /// planned or last annotated. None = never judged (an older project
+    /// file). An annotation: the render ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<OriginNote>,
+    /// The planned moment's frame was clipped to black or white when the
+    /// plan measured it. None = not clipped, or not measured (a swapped-in
+    /// or voiceover slot, or a plan run with the quality gate off). An
+    /// annotation: the render ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure: Option<Clipped>,
+}
+
+/// A slot's footage source and the evidence it rests on, in words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OriginNote {
+    pub origin: Origin,
+    pub evidence: String,
+}
+
+impl From<&OriginVerdict> for OriginNote {
+    fn from(v: &OriginVerdict) -> Self {
+        OriginNote {
+            origin: v.origin,
+            evidence: v.evidence.to_string(),
+        }
+    }
 }
 
 /// Orientation detection's finding for a video slot (eidetic-ml
@@ -425,6 +494,11 @@ pub struct Signals {
     /// Assets that would not fill the reel's frame (see
     /// [`Signals::judge_fill`]); absent = fills, or its size is unknown.
     misfits: std::collections::HashSet<AssetId>,
+    /// Footage-source verdicts per asset; absent = not judged.
+    origins: HashMap<AssetId, OriginVerdict>,
+    /// Candidate moments whose frame the plan measured as clipped; absent =
+    /// fine, or not measured.
+    clipped: HashMap<(AssetId, Option<u64>), Clipped>,
 }
 
 /// Tests only: production code always says which model it compares.
@@ -444,7 +518,37 @@ impl Signals {
             verdicts: HashMap::new(),
             unscored: std::collections::HashSet::new(),
             misfits: std::collections::HashSet::new(),
+            origins: HashMap::new(),
+            clipped: HashMap::new(),
         }
+    }
+
+    /// Record `asset`'s footage-source verdict.
+    pub fn set_origin(&mut self, asset: AssetId, v: OriginVerdict) {
+        self.origins.insert(asset, v);
+    }
+
+    pub fn origin(&self, asset: AssetId) -> Option<&OriginVerdict> {
+        self.origins.get(&asset)
+    }
+
+    /// Someone else's footage (a messenger forward, a download, an app
+    /// export): choosers take it after every unused shot that is not.
+    pub fn is_received(&self, asset: AssetId) -> bool {
+        self.origin(asset)
+            .is_some_and(|v| v.origin == Origin::Received)
+    }
+
+    /// Record that the frame of candidate moment `at` was measured clipped.
+    pub fn set_clipped(&mut self, at: MomentRef, c: Clipped) {
+        self.clipped.insert(at.key(), c);
+    }
+
+    /// How the frame of candidate moment `at` was clipped, if it was:
+    /// choosers take such a moment after every unused one that is not, even
+    /// a received one.
+    pub fn clipped(&self, at: MomentRef) -> Option<Clipped> {
+        self.clipped.get(&at.key()).copied()
     }
 
     pub fn insert(&mut self, at: MomentRef, moment: Moment) {
@@ -470,7 +574,8 @@ impl Signals {
     }
 
     /// Flagged as maybe sideways or upside down, not confidently enough to
-    /// turn: it may render on its side, so choosers take it last. Deferred,
+    /// turn: it may render on its side, so choosers take it after every sure
+    /// shot (still ahead of received footage, clipped frames and repeats). Deferred,
     /// not excluded, and not always sideways: on the trip library under
     /// so400m, 22 photos are in doubt, about 16 of them sideways and 6
     /// upright pets or shots from above, which a "dog" reel would then pick
@@ -483,7 +588,8 @@ impl Signals {
     /// differs from the frame's and the slot it would become is fitted
     /// inside (blur or pad), not cover-cropped. Choosers take it after
     /// every sure shot that fills the frame, ahead of a shot whose
-    /// orientation is in doubt and of a repeat.
+    /// orientation is in doubt, of received footage, of a clipped frame and
+    /// of a repeat.
     pub fn is_misfit(&self, asset: AssetId) -> bool {
         self.misfits.contains(&asset)
     }
@@ -578,15 +684,19 @@ impl Signals {
 }
 
 /// Stamp stored signals onto a cut list: motion on video slots (from each
-/// slot's own moment), and every slot's repeats among the others. A slot
-/// with no comparable embedding and no identical footage elsewhere is
-/// marked unchecked (None) rather than "no repeats".
+/// slot's own moment), every slot's footage source when it was judged, and
+/// every slot's repeats among the others. A slot with no comparable
+/// embedding and no identical footage elsewhere is marked unchecked (None)
+/// rather than "no repeats".
 pub fn annotate(slots: &mut [Slot], signals: &Signals) {
     let refs: Vec<MomentRef> = slots.iter().map(MomentRef::of_slot).collect();
     let names: Vec<SlotRef> = slots.iter().map(SlotRef::of).collect();
     for (i, slot) in slots.iter_mut().enumerate() {
         if slot.kind == SlotKind::Video {
             slot.motion = signals.motion(refs[i]);
+        }
+        if let Some(v) = signals.origin(slot.asset) {
+            slot.origin = Some(v.into());
         }
         let repeats: Vec<SlotRef> = (0..refs.len())
             .filter(|&j| j != i && signals.repeats(refs[i], refs[j]))
@@ -873,6 +983,18 @@ impl Slot {
                 }
             }
         }
+        // An older project's slot was never judged and gets no mark.
+        if let Some(note) = &self.origin {
+            s.push_str(&match note.origin {
+                Origin::Unknown => " [source unknown]".to_string(),
+                origin => format!(" [{origin}: {}]", note.evidence),
+            });
+        }
+        match self.exposure {
+            Some(Clipped::Dark) => s.push_str(" [frame mostly near black]"),
+            Some(Clipped::Blown) => s.push_str(" [frame blown out]"),
+            None => {}
+        }
         s
     }
 }
@@ -904,6 +1026,8 @@ pub(crate) fn video_slot(
         geometry: None,
         near_duplicates: None,
         filename: None,
+        origin: None,
+        exposure: None,
     }
 }
 
@@ -928,6 +1052,8 @@ fn photo_slot(r: &SearchResult, duration: f64, scenic: bool) -> Slot {
         geometry: None,
         near_duplicates: None,
         filename: None,
+        origin: None,
+        exposure: None,
     }
 }
 
@@ -941,9 +1067,10 @@ fn photo_slot(r: &SearchResult, duration: f64, scenic: bool) -> Slot {
 /// single shot / undetected) so cuts snap to shots — see [`clip_bounds`].
 ///
 /// With `signals`, near-duplicates of shots already taken are deferred to
-/// the back of the queue, and so, ahead of them, are shots whose
-/// orientation is in doubt and shots that would not fill the frame (see
-/// [`diverse_order`]).
+/// the back of the queue, and so, ahead of them, are clipped frames,
+/// received footage, shots whose orientation is in doubt and shots that
+/// would not fill the frame (see [`diverse_order`]). A slot cut from a
+/// clipped moment says so in [`Slot::exposure`].
 pub fn plan(
     results: &[SearchResult],
     target_secs: f64,
@@ -957,10 +1084,11 @@ pub fn plan(
         .into_iter()
         .map(|i| &strong[i])
     {
-        let slot = plain_slot(r, scenes);
+        let mut slot = plain_slot(r, scenes);
         if total + slot.duration > target_secs && !slots.is_empty() {
             break;
         }
+        slot.exposure = signals.clipped(MomentRef::of_hit(r));
         total += slot.duration;
         slots.push(slot);
     }
@@ -985,13 +1113,19 @@ fn plain_slot(r: &SearchResult, scenes: &HashMap<AssetId, Vec<f64>>) -> Slot {
 /// lexicographic: a near-duplicate of an already-chosen shot is taken only
 /// when nothing else is left (scarcity), so no score can buy a repeat —
 /// and when scarcity forces one, [`annotate`] surfaces it as `similar_to`.
-/// Below the repeat tier, a shot whose orientation is in doubt comes after
-/// every sure one, and among either, a shot that would not fill the frame
-/// ([`Signals::is_misfit`]) after those that do. Doubt ranks above fit: a
-/// doubtful shot is usually sideways and reads as broken, while a shot
-/// letterboxed over its own blur is the render's designed mismatch, weaker
-/// but whole. Within a tier the highest `value` wins; ties go to the
-/// earlier hit in `pool` order, so the choice is deterministic.
+/// Below the repeat tier, a moment whose frame is clipped to black or white
+/// ([`Signals::clipped`]) comes after every other, then received footage
+/// ([`Signals::is_received`]) after every camera or unknown shot, whatever
+/// their orientation or fit: an unusable frame is worse than a usable
+/// forward, and someone else's footage is a stand-in for the owner's own,
+/// even a doubtful or letterboxed one. Below those, a shot whose orientation
+/// is in doubt comes after every sure one, and among either, a shot that
+/// would not fill the frame ([`Signals::is_misfit`]) after those that do.
+/// Doubt ranks above fit: a doubtful shot is usually sideways and reads as
+/// broken, while a shot letterboxed over its own blur is the render's
+/// designed mismatch, weaker but whole. Within a tier the highest `value`
+/// wins; ties go to the earlier hit in `pool` order, so the choice is
+/// deterministic.
 fn pick(
     pool: &[SearchResult],
     used: &[bool],
@@ -999,15 +1133,20 @@ fn pick(
     signals: &Signals,
     value: impl Fn(usize) -> f64,
 ) -> Option<usize> {
-    // A repeat of a placed shot comes last, then a shot whose orientation
-    // is in doubt (it may render on its side), then one that would not fill
-    // the frame, then by value.
+    // A repeat of a placed shot comes last, then a clipped frame, then
+    // received footage, then a shot whose orientation is in doubt (it may
+    // render on its side), then one that would not fill the frame, then by
+    // value.
     (0..pool.len()).filter(|&j| !used[j]).min_by(|&a, &b| {
         let dup = |j: usize| signals.repeats_any(MomentRef::of_hit(&pool[j]), chosen);
+        let clipped = |j: usize| signals.clipped(MomentRef::of_hit(&pool[j])).is_some();
+        let received = |j: usize| signals.is_received(pool[j].id);
         let doubt = |j: usize| signals.is_doubtful(pool[j].id);
         let misfit = |j: usize| signals.is_misfit(pool[j].id);
         dup(a)
             .cmp(&dup(b))
+            .then(clipped(a).cmp(&clipped(b)))
+            .then(received(a).cmp(&received(b)))
             .then(doubt(a).cmp(&doubt(b)))
             .then(misfit(a).cmp(&misfit(b)))
             .then(value(b).total_cmp(&value(a)))
@@ -1017,8 +1156,9 @@ fn pick(
 
 /// Indices of `pool` in the order [`plan`] consumes them: `pool` order
 /// (score order from search, or a `--variations` rotation of it), with
-/// repeats of earlier picks, doubtful orientations and shots that would not
-/// fill the frame deferred (see [`pick`]).
+/// repeats of earlier picks, clipped frames, received footage, doubtful
+/// orientations and shots that would not fill the frame deferred (see
+/// [`pick`]).
 pub fn diverse_order(pool: &[SearchResult], signals: &Signals) -> Vec<usize> {
     let mut used = vec![false; pool.len()];
     let mut chosen = Vec::with_capacity(pool.len());
@@ -2293,8 +2433,41 @@ pub fn fill_note(slots: &[Slot], fit: Fit, frame: (u32, u32)) -> Option<String> 
     Some(format!(
         "{n} slot(s) are {shots} shots in a {reel} reel and render {boxed}: their queries \
          matched no other {reel} shot the reel could use, apart from any in doubt of being \
-         sideways (marked in the cut list)"
+         sideways (marked in the cut list), received from someone else or badly exposed"
     ))
+}
+
+/// The plan notes for slots that hold footage the planner defers: received
+/// footage, and moments whose frame was clipped. Each slot is marked in the
+/// cut list. A recipe fills each section from its own pool first, so a
+/// section can take one while another section's pool still holds a camera
+/// shot.
+pub fn deferral_note(slots: &[Slot]) -> Vec<String> {
+    let received = slots
+        .iter()
+        .filter(|s| {
+            s.origin
+                .as_ref()
+                .is_some_and(|o| o.origin == Origin::Received)
+        })
+        .count();
+    let clipped = slots.iter().filter(|s| s.exposure.is_some()).count();
+    let mut notes = Vec::new();
+    if received > 0 {
+        notes.push(format!(
+            "{received} slot(s) are received footage (marked in the cut list): their queries \
+             matched no other unused camera or unknown-source shot the reel could use, apart \
+             from repeats and clipped frames"
+        ));
+    }
+    if clipped > 0 {
+        notes.push(format!(
+            "{clipped} slot(s) show a frame mostly near black or blown out (marked in the cut \
+             list): their queries matched no other unused shot the reel could use, apart from \
+             repeats"
+        ));
+    }
+    notes
 }
 
 /// Refuse an effect in `fx` that draws a cutout (a text-behind-subject, a
@@ -3077,9 +3250,10 @@ const SECTION_FADE_SECS: f64 = 0.5;
 /// semantic floor (and whatever filters produced `results`) still binds.
 /// High-energy spans value measured motion ([`MOTION_WEIGHT`]) alongside
 /// score, and near-duplicates of shots already placed are deferred until
-/// nothing else is left, as, short of them, are doubtful orientations and
-/// shots that would not fill the frame ([`pick`]). With empty `signals` the
-/// plan is exactly the score-order plan.
+/// nothing else is left, as, short of them, are clipped frames, received
+/// footage, doubtful orientations and shots that would not fill the frame
+/// ([`pick`]). With empty `signals` the plan is exactly the score-order
+/// plan.
 pub fn plan_synced(
     results: &[SearchResult],
     grid: &BeatGrid,
@@ -3329,11 +3503,14 @@ fn order_by_time(hits: &mut [Option<&SearchResult>], spans: &[Span], keep: &[usi
 /// filled from its section's pool (after [`strong_prefix`]), valued by rank
 /// plus the section's motion and face leanings, with one diversity rule
 /// across the whole reel ([`pick`]: no moment twice, repeats only under
-/// scarcity, a shot that would not fill the frame only once the section's
-/// own pool has no other unused sure shot that fills it). A section whose
-/// pool runs dry takes the best unused shot of any pool. The reel stops
-/// early only when the pools together hold fewer distinct moments than
-/// there are spans.
+/// scarcity; a clipped frame, received footage, and a shot that would not
+/// fill the frame only once the section's own pool has no other unused
+/// shot without that flaw). Those tiers apply within a section's own pool:
+/// a section takes a received shot from it before a camera shot of another
+/// section's pool. A section whose pool runs dry takes the best unused shot
+/// of any pool. The reel stops early only when the pools together hold
+/// fewer distinct moments than there are spans. A slot cut from a clipped
+/// moment says so in [`Slot::exposure`].
 pub fn plan_sections(p: &SectionPlan<'_>) -> Vec<Slot> {
     let strong: Vec<&[SearchResult]> = p.pools.iter().map(|r| strong_prefix(r)).collect();
     let base: Vec<Vec<f64>> = strong.iter().map(|s| rank_values(s)).collect();
@@ -3403,7 +3580,8 @@ pub fn plan_sections(p: &SectionPlan<'_>) -> Vec<Slot> {
     let mut total = 0.0;
     for (i, s) in p.spans.iter().enumerate().take(n) {
         let hit = hit_for_span[i].expect("every span below n was filled");
-        let slot = fill_span(hit, s.end - total, p.scenes, p.focus);
+        let mut slot = fill_span(hit, s.end - total, p.scenes, p.focus);
+        slot.exposure = p.signals.clipped(MomentRef::of_hit(hit));
         total += slot.duration;
         slots.push(slot);
     }
@@ -4012,13 +4190,23 @@ mod tests {
         }
     }
 
+    /// A textured picture that is all near black (luma ≤ 16): sharp enough
+    /// to clear the floor, and clipped dark.
+    pub(crate) fn dark_texture(path: &Path) {
+        image::GrayImage::from_fn(64, 64, |x, y| image::Luma([((x * 7 + y * 13) % 17) as u8]))
+            .save(path)
+            .unwrap();
+    }
+
     /// The parallel gate drops exactly the soft hits and keeps the rest in
-    /// search order, however the hits fall across workers.
+    /// search order, however the hits fall across workers, and lists the
+    /// kept hits whose frame is clipped.
     #[test]
-    fn sharp_hits_keeps_sharp_hits_in_order() {
+    fn quality_pass_keeps_sharp_hits_in_order_and_lists_clipped_ones() {
         let dir = tempfile::tempdir().unwrap();
         let sharp = dir.path().join("sharp.png");
         let flat = dir.path().join("flat.png");
+        let dark = dir.path().join("dark.png");
         image::RgbImage::from_fn(64, 64, |x, y| {
             if (x / 4 + y / 4) % 2 == 0 {
                 image::Rgb([255, 255, 255])
@@ -4031,25 +4219,41 @@ mod tests {
         image::RgbImage::from_pixel(64, 64, image::Rgb([128, 128, 128]))
             .save(&flat)
             .unwrap();
+        dark_texture(&dark);
         let hits: Vec<SearchResult> = (0..23)
             .map(|i| SearchResult {
-                storage_path: if i % 3 == 0 {
-                    flat.clone()
-                } else {
-                    sharp.clone()
+                storage_path: match i % 3 {
+                    0 => flat.clone(),
+                    1 => dark.clone(),
+                    _ => sharp.clone(),
                 },
                 ..hit(1.0 - i as f32 / 100.0, None, None)
             })
             .collect();
-        let kept = sharp_hits(&hits, dir.path(), MIN_SHARPNESS);
-        let want: Vec<AssetId> = hits
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| i % 3 != 0)
-            .map(|(_, h)| h.id)
-            .collect();
-        assert_eq!(kept.iter().map(|h| h.id).collect::<Vec<_>>(), want);
-        assert!(sharp_hits(&[], dir.path(), MIN_SHARPNESS).is_empty());
+        let (kept, clipped) = quality_pass(&hits, dir.path(), MIN_SHARPNESS);
+        let ids = |keep: fn(usize) -> bool| -> Vec<AssetId> {
+            hits.iter()
+                .enumerate()
+                .filter(|(i, _)| keep(*i))
+                .map(|(_, h)| h.id)
+                .collect()
+        };
+        assert_eq!(
+            kept.iter().map(|h| h.id).collect::<Vec<_>>(),
+            ids(|i| i % 3 != 0)
+        );
+        assert_eq!(
+            clipped.iter().map(|(m, _)| m.asset).collect::<Vec<_>>(),
+            ids(|i| i % 3 == 1)
+        );
+        assert!(clipped.iter().all(|(_, c)| *c == Clipped::Dark));
+        let (none, no_clips) = quality_pass(&[], dir.path(), MIN_SHARPNESS);
+        assert!(none.is_empty() && no_clips.is_empty());
+        // A frame that cannot be read is kept and never clipped.
+        let missing = hit(0.5, None, None);
+        let (kept, clipped) =
+            quality_pass(std::slice::from_ref(&missing), dir.path(), MIN_SHARPNESS);
+        assert_eq!((kept.len(), clipped.len()), (1, 0));
     }
 
     #[test]
@@ -4759,6 +4963,160 @@ mod tests {
         assert_eq!(ids, vec![a[1].id, a[0].id, b[0].id, b[1].id]);
     }
 
+    fn verdict(origin: Origin) -> OriginVerdict {
+        use eidetic_ingest::origin::Evidence;
+        OriginVerdict {
+            origin,
+            evidence: match origin {
+                Origin::Camera => Evidence::CameraMake("Apple".into()),
+                Origin::Received => Evidence::MessengerFilename("WhatsApp"),
+                Origin::Unknown => Evidence::Nothing,
+            },
+        }
+    }
+
+    /// The deferral tiers, most-deferred last: a repeat, then a clipped
+    /// frame, then received footage, then a doubtful orientation, then a
+    /// misfit, whatever their scores. A received shot waits even behind a
+    /// doubtful and a letterboxed camera shot; unknown-source shots rank
+    /// with camera ones.
+    #[test]
+    fn picks_defer_clipped_then_received_behind_doubt_and_misfit_but_ahead_of_repeats() {
+        // 0 received, 1 clipped, 2 doubtful, 3 misfit, 4 plain camera, 5
+        // unknown, 6 a repeat of 4: best score first.
+        let pool: Vec<SearchResult> = (0..7).map(|i| clip(0.9 - i as f32 * 0.05)).collect();
+        let mut sizes = vec![TALL; 7];
+        sizes[3] = WIDE;
+        let mut s = judged(Signals::default(), &pool, &sizes, &[], Fit::Auto, PORTRAIT);
+        s.set_origin(pool[0].id, verdict(Origin::Received));
+        s.set_clipped(MomentRef::of_hit(&pool[1]), Clipped::Dark);
+        s.set_verdict(
+            pool[2].id,
+            eidetic_ml::orientation::Verdict {
+                turn_cw: 90,
+                confident: false,
+            },
+        );
+        for j in [1, 2, 3, 4] {
+            s.set_origin(pool[j].id, verdict(Origin::Camera));
+        }
+        s.set_origin(pool[5].id, verdict(Origin::Unknown));
+        for (j, v) in [(4, vec![1.0, 0.0]), (6, vec![1.0, 0.0])] {
+            s.insert(
+                MomentRef::of_hit(&pool[j]),
+                Moment {
+                    frame: None,
+                    embedding: Some(v),
+                    motion: None,
+                },
+            );
+        }
+        assert!(s.is_received(pool[0].id) && !s.is_received(pool[5].id));
+        assert_eq!(diverse_order(&pool, &s), vec![4, 5, 3, 2, 0, 1, 6]);
+
+        // plan() cuts in that order and marks the clipped slot.
+        let slots = plan(&pool, 100.0, &HashMap::new(), &s);
+        let ids: Vec<AssetId> = slots.iter().map(|x| x.asset).collect();
+        let want: Vec<AssetId> = [4, 5, 3, 2, 0, 1, 6].iter().map(|&j| pool[j].id).collect();
+        assert_eq!(ids, want);
+        let exposure: Vec<Option<Clipped>> = slots.iter().map(|x| x.exposure).collect();
+        assert_eq!(exposure[5], Some(Clipped::Dark));
+        assert_eq!(exposure.iter().flatten().count(), 1);
+    }
+
+    /// A blown frame defers like a dark one, and below received footage.
+    #[test]
+    fn a_clipped_frame_waits_behind_a_received_shot() {
+        let pool = vec![hit(0.9, None, None), hit(0.5, None, None)];
+        let mut s = Signals::default();
+        s.set_clipped(MomentRef::of_hit(&pool[0]), Clipped::Blown);
+        s.set_origin(pool[1].id, verdict(Origin::Received));
+        assert_eq!(diverse_order(&pool, &s), vec![1, 0]);
+    }
+
+    /// A section takes a received shot only once its own pool has no other
+    /// unused shot, and before it borrows a camera shot from another pool;
+    /// the clipped moment of a video is keyed by its moment, so another
+    /// moment of the same clip is not deferred.
+    #[test]
+    fn plan_sections_defers_received_and_clipped_within_a_sections_pool() {
+        let a = vec![
+            hit(0.9, None, None),
+            hit(0.5, None, None),
+            hit(0.45, None, None),
+        ];
+        let b = vec![hit(0.8, None, None)];
+        let mut s = Signals::default();
+        s.set_origin(a[0].id, verdict(Origin::Received));
+        s.set_clipped(MomentRef::of_hit(&a[1]), Clipped::Dark);
+        let sp = spans(4, 2.0);
+        let slots = plan_sections(&SectionPlan {
+            spans: &sp,
+            section: &[0, 0, 0, 1],
+            pools: &[&a, &b],
+            prefs: &[
+                prefs(Lean::Any, Transition::Cut),
+                prefs(Lean::Any, Transition::Cut),
+            ],
+            priority: &[],
+            scenes: &HashMap::new(),
+            focus: &HashMap::new(),
+            signals: &s,
+            by_time: false,
+        });
+        let ids: Vec<AssetId> = slots.iter().map(|x| x.asset).collect();
+        assert_eq!(ids, vec![a[2].id, a[0].id, a[1].id, b[0].id]);
+        assert_eq!(slots[2].exposure, Some(Clipped::Dark));
+        assert_eq!(slots[0].exposure, None);
+
+        let video = clip(0.9);
+        let other_moment = SearchResult {
+            frame_ts: Some(6.0),
+            ..video.clone()
+        };
+        let mut s = Signals::default();
+        s.set_clipped(MomentRef::of_hit(&video), Clipped::Dark);
+        assert_eq!(s.clipped(MomentRef::of_hit(&other_moment)), None);
+    }
+
+    #[test]
+    fn describe_and_notes_name_received_and_clipped_slots() {
+        let mut slot = video_slot(&clip(0.5), 0.0, 3.0, None);
+        assert!(!slot.describe().contains("source"), "never judged: no mark");
+        slot.origin = Some((&verdict(Origin::Unknown)).into());
+        assert!(
+            slot.describe().ends_with(" [source unknown]"),
+            "{}",
+            slot.describe()
+        );
+        slot.origin = Some((&verdict(Origin::Camera)).into());
+        assert!(slot.describe().ends_with(" [camera: make Apple]"));
+        slot.origin = Some((&verdict(Origin::Received)).into());
+        slot.exposure = Some(Clipped::Blown);
+        assert!(
+            slot.describe()
+                .ends_with(" [received: WhatsApp filename] [frame blown out]"),
+            "{}",
+            slot.describe()
+        );
+        slot.exposure = Some(Clipped::Dark);
+        assert!(slot.describe().ends_with(" [frame mostly near black]"));
+
+        let plain = video_slot(&clip(0.4), 0.0, 3.0, None);
+        assert!(deferral_note(std::slice::from_ref(&plain)).is_empty());
+        let notes = deferral_note(&[slot, plain]);
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(
+            notes[0].starts_with("1 slot(s) are received footage"),
+            "{notes:?}"
+        );
+        assert!(notes[1].starts_with("1 slot(s) show a frame mostly near black or blown out"));
+
+        // Older project files have neither field, and round-trip without them.
+        let json = serde_json::to_value(video_slot(&clip(0.3), 0.0, 3.0, None)).unwrap();
+        assert!(json.get("origin").is_none() && json.get("exposure").is_none());
+    }
+
     /// The verdict a chooser reads is what the planned slot renders: for
     /// clips and photos, faced or not, under every style, the slot each
     /// planner builds fills the frame exactly when the hit was not judged
@@ -4848,7 +5206,8 @@ mod tests {
             Some(
                 "2 slot(s) are landscape shots in a portrait reel and render letterboxed: their \
                  queries matched no other portrait shot the reel could use, apart from any in \
-                 doubt of being sideways (marked in the cut list)"
+                 doubt of being sideways (marked in the cut list), received from someone else or \
+                 badly exposed"
             )
         );
         let marks: Vec<Option<String>> = slots
@@ -5360,6 +5719,8 @@ mod tests {
             geometry: None,
             near_duplicates: None,
             filename: None,
+            origin: None,
+            exposure: None,
         }
     }
 
@@ -6523,6 +6884,8 @@ mod tests {
             geometry: None,
             near_duplicates: None,
             filename: None,
+            origin: None,
+            exposure: None,
         }
     }
 

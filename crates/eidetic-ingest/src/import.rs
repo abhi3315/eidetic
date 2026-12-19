@@ -289,8 +289,12 @@ pub(crate) fn new_asset(parts: NewAssetParts<'_>) -> NewAsset {
         date_taken,
         latitude,
         longitude,
-        camera_make: exif.camera_make,
-        camera_model: exif.camera_model,
+        camera_make: exif
+            .camera_make
+            .or_else(|| video.as_ref().and_then(|v| v.camera_make.clone())),
+        camera_model: exif
+            .camera_model
+            .or_else(|| video.as_ref().and_then(|v| v.camera_model.clone())),
         lens_make: exif.lens_make,
         lens_model: exif.lens_model,
         focal_length: exif.focal_length,
@@ -301,7 +305,10 @@ pub(crate) fn new_asset(parts: NewAssetParts<'_>) -> NewAsset {
         orientation: exif.orientation,
         altitude: exif.altitude,
         gps_direction: exif.gps_direction,
-        exif_raw: exif.raw,
+        // A video's container tags are its EXIF.
+        exif_raw: exif
+            .raw
+            .or_else(|| video.as_ref().and_then(|v| v.tags.clone())),
         country_code: place.as_ref().map(|p| p.country_code.clone()),
         country_name: place.as_ref().map(|p| p.country_name.clone()),
         admin1: place.as_ref().map(|p| p.admin1.clone()),
@@ -435,6 +442,82 @@ fn warn_ffmpeg_missing_once() {
              `eidetic thumbnail` + `eidetic embed` to backfill."
         );
     });
+}
+
+/// What one [`backfill_video_camera`] run did with each listed video.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct CameraBackfill {
+    /// Probed and stored, with a camera make.
+    pub filled: u32,
+    /// Probed and stored, but the container names no make.
+    pub no_make: u32,
+    /// The file is not there (a deleted file, or a library on a drive that
+    /// is not mounted): skipped, and listed again next run.
+    pub missing: u32,
+    /// Referenced in place, and its original cannot be read now (its root
+    /// is not available, the file changed since the last rescan, or no file
+    /// is known): skipped, and listed again next run.
+    pub offline: u32,
+    /// ffprobe could not read the file: skipped, and listed again next run.
+    pub unreadable: u32,
+}
+
+/// Re-probe every video in [`AssetsRepo::fetch_video_camera_backlog`] and
+/// store its camera make, model and container tags. It only reads the files,
+/// and each video is stored as soon as it is probed, so a run that stops
+/// resumes where it left off. A video referenced in place is read where
+/// its original is now ([`eidetic_db::RootsRepo::originals`]). `Ok(None)`
+/// when ffprobe is not installed; a missing, offline or unreadable file is
+/// counted, never an error.
+pub async fn backfill_video_camera(repo: &AssetsRepo) -> Result<Option<CameraBackfill>> {
+    if crate::video::ffprobe().is_none() {
+        return Ok(None);
+    }
+    let mut counts = CameraBackfill::default();
+    let backlog = repo.fetch_video_camera_backlog().await?;
+    let ids: Vec<AssetId> = backlog.iter().map(|(id, _)| *id).collect();
+    let roots = repo.roots();
+    let originals = roots
+        .originals(&ids, &roots.snapshot_for(&ids).await?)
+        .await?;
+    for (id, path) in backlog {
+        let path = match originals.get(&id) {
+            Some(eidetic_db::Original::Path(p)) => p.clone(),
+            Some(eidetic_db::Original::Offline(_)) => {
+                counts.offline += 1;
+                continue;
+            }
+            None => path,
+        };
+        if !path.try_exists().unwrap_or(false) {
+            counts.missing += 1;
+            continue;
+        }
+        let probe_path = path.clone();
+        let probed = tokio::task::spawn_blocking(move || crate::video::probe(&probe_path))
+            .await
+            .expect("probe thread panicked");
+        let probe = match probed {
+            Ok(Some(p)) => p,
+            // ffprobe disappeared mid-run: count it with the unreadable.
+            Ok(None) => {
+                counts.unreadable += 1;
+                continue;
+            }
+            Err(e) => {
+                tracing::warn!(path = %path.display(), error = %e, "ffprobe failed; skipped");
+                counts.unreadable += 1;
+                continue;
+            }
+        };
+        repo.update_video_probe(id, &(&probe).into()).await?;
+        if probe.camera_make.is_some() {
+            counts.filled += 1;
+        } else {
+            counts.no_make += 1;
+        }
+    }
+    Ok(Some(counts))
 }
 
 pub struct ImportSummary {

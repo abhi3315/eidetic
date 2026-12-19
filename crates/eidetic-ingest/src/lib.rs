@@ -4,6 +4,7 @@ mod hasher;
 mod import;
 mod meta;
 pub mod motion;
+pub mod origin;
 mod roots;
 pub mod sharpness;
 mod store;
@@ -14,7 +15,8 @@ pub mod video;
 pub use error::{Error, Result};
 pub use hasher::hash_file;
 pub use import::{
-    ImportOutcome, ImportSummary, RefOutcome, import_dir, import_file, import_referenced,
+    CameraBackfill, ImportOutcome, ImportSummary, RefOutcome, backfill_video_camera, import_dir,
+    import_file, import_referenced,
 };
 pub use meta::{ExifData, extract_exif};
 pub use roots::{RescanSummary, register_root, rescan_root};

@@ -238,6 +238,8 @@ mod tests {
                     geometry: None,
                     near_duplicates: None,
                     filename: Some("IMG_2201.MOV".into()),
+                    origin: None,
+                    exposure: None,
                 },
                 Slot {
                     asset: AssetId::new(),
@@ -255,6 +257,8 @@ mod tests {
                     geometry: None,
                     near_duplicates: None,
                     filename: None,
+                    origin: None,
+                    exposure: None,
                 },
             ],
         )
