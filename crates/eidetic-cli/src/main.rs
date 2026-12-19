@@ -160,8 +160,9 @@ enum Command {
     ///
     /// --after, --before and --place limit every search the plan makes,
     /// the prompt's or each recipe section's (with the section's own kind
-    /// and person). The scope is saved in the project file, and
-    /// `reel edit --swap` searches within it.
+    /// and person). The scope is saved in the project file; a query swap
+    /// (`reel edit --swap N "query"`) searches within it, and an exact swap
+    /// may name a clip outside it.
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Reel {
         #[command(subcommand)]
@@ -383,10 +384,22 @@ enum ReelAction {
         /// The project file a previous render wrote (reel.eidetic.json).
         project: PathBuf,
 
-        /// Replace slot N with the best library hit for a fresh query:
-        /// --swap N "the beach clip". Repeatable. Keeps the slot's length,
-        /// so beat sync survives. Refuses pinned slots.
-        #[arg(long, num_args = 2, value_names = ["SLOT", "QUERY"])]
+        /// Replace slot N's footage, keeping its length so beat sync
+        /// survives. Repeatable, one per slot; refuses pinned slots.
+        /// --swap 4 IMG_2201@0:12.5 places that clip from that in-point;
+        /// --swap 4 @3.5 moves slot 4's own in-point (a slip, nothing else
+        /// changes); --swap 4 "the waterfall" searches. The value is read
+        /// as: @TIME = a slip; CLIP@TIME (CLIP without spaces) = that clip;
+        /// a word without spaces that names a clip in the library = that
+        /// clip from 0; anything else = a search. CLIP is an asset id, a
+        /// hash prefix (8+ hex digits), a storage path or an original
+        /// filename (any case, extension optional); name a file with spaces
+        /// in its name by id or hash. TIME is seconds (12.5) or m:ss(.s);
+        /// photos take none. A search stays within the project's scope and
+        /// avoids repeats; an exact clip is placed as asked, even outside
+        /// the scope, and refused (with the latest in-point) if the slot's
+        /// length does not fit in it.
+        #[arg(long, num_args = 2, value_names = ["SLOT", "QUERY|CLIP@TIME|@TIME"])]
         swap: Vec<String>,
 
         /// Remove slot N (later cuts move earlier). Repeatable. Refuses
@@ -403,7 +416,9 @@ enum ReelAction {
         unpin: Vec<usize>,
 
         /// Set slot N's length in seconds: --retime N 2.5. Repeatable.
-        /// Video slots are clamped to the media past their in-point.
+        /// Video slots are clamped to the media past their in-point, except
+        /// one an exact --swap in the same edit moves: that swap checks the
+        /// new length against its clip instead.
         #[arg(long, num_args = 2, value_names = ["SLOT", "SECS"])]
         retime: Vec<String>,
 
@@ -2230,11 +2245,9 @@ async fn reel_edit(
                 .with_context(|| format!("--rotate expects degrees, got {:?}", c[1]))?,
         });
     }
+    let config = Config::from_env()?;
     for c in swap.chunks(2) {
-        ops.push(EditOp::Swap {
-            slot: parse_slot("swap", &c[0])?,
-            query: c[1].clone(),
-        });
+        ops.push(project::cli_swap(parse_slot("swap", &c[0])?, &c[1], &config).await?);
     }
     for &slot in drop {
         ops.push(EditOp::Drop { slot });
@@ -2274,7 +2287,6 @@ async fn reel_edit(
     }
 
     let mut proj = project::ReelProject::load(project_path)?;
-    let config = Config::from_env()?;
     // Before the edit, so a missing engine saves nothing. A joint the
     // engine cannot draw is refused only by the render, after the edit is
     // saved: whether it fits depends on the edited cut.

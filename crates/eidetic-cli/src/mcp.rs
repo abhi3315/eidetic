@@ -220,14 +220,14 @@ struct CreateReelParams {
     output: Option<String>,
     /// Only shots taken on/after this date, YYYY-MM-DD. Every search the
     /// plan makes (the prompt's, each recipe section's, the narration's)
-    /// uses it; it is saved in the project and edit_reel's swap searches
-    /// within it.
+    /// uses it; it is saved in the project and edit_reel's query swaps
+    /// search within it (an exact swap may name a clip outside it).
     after: Option<String>,
     /// Only shots taken before this date (exclusive), YYYY-MM-DD. Like
-    /// after, it limits every search of the plan and its later swaps.
+    /// after, it limits every search of the plan and its later query swaps.
     before: Option<String>,
     /// Only shots whose place/state/country matches this substring. Like
-    /// after, it limits every search of the plan and its later swaps. Not
+    /// after, it limits every search of the plan and its later query swaps. Not
     /// params.place, which only fills a recipe's text.
     place: Option<String>,
 }
@@ -585,7 +585,7 @@ impl EideticMcp {
 
     #[tool(
         description = "Plan a reel from a prompt (or a recipe: see validate_recipe): search, quality-gate, beat-sync (with audio), assign shots (high-energy spans prefer measured motion; near-duplicate scenes and shots that would not fill the frame are held back). Writes a project file per plan and returns the cut list(s) — nothing is rendered yet; each slot carries motion, similar_to, fills_frame and geometry fields explained in the cut list's signals note. Iterate with edit_reel, then call render. \
-            after and before (YYYY-MM-DD, before exclusive) and place (a place/state/country substring) scope the reel: every search the plan makes uses them, the prompt's, each recipe section's (together with the section's kind and person) and the narration's. The scope is saved in the project and returned as scope in the cut list, and edit_reel's swaps search within it; a scope nothing in the library falls inside is refused naming it. Photo times are camera-local and video times UTC, so a day boundary can be a few hours off. \
+            after and before (YYYY-MM-DD, before exclusive) and place (a place/state/country substring) scope the reel: every search the plan makes uses them, the prompt's, each recipe section's (together with the section's kind and person) and the narration's. The scope is saved in the project and returned as scope in the cut list, and edit_reel's query swaps search within it (an exact swap may name a clip outside it); a scope nothing in the library falls inside is refused naming it. Photo times are camera-local and video times UTC, so a day boundary can be a few hours off. \
             The output, its preview, its .otio and the project file must not exist yet, must not be reached through a symbolic link, and must lie outside the library directory; each project gets an id that its renders and exports carry, so later calls can replace those files and nothing else. \
             A recipe's effects are placed only when the effects engine is installed (`eidetic engine install`): a shape-split on the first run of 3-10 short, distinct slots of its section (the joints inside it become cuts), a punch-in on each stretch of its section's slots (up to 16 slots and 30 s each, skipping stretches no beat hits; only with music, since it zooms on the beat grid), a text-behind-subject on the first of its section's slots that passes the frame check, a subject-pop on the first cover-framed slot of 1-8 s in its section whose every frame holds a person who does not fill it (at most 3 shots are checked per text or subject-pop; the person-matte model, ~176 MB, is downloaded once for the first check). That check mattes every visible frame of a shot, as the full-size render of the project as planned does, so that render accepts a placed text or subject-pop; on a CPU it costs about a third of a second per frame, so a plan with either can take minutes per variation. A section listing alternatives places the first that fits, effects placed in the order shape-splits, punch-ins, then texts and subject-pops. Each project's notes say, one line per section asking for effects, where its effect went or why it was not placed (with alternatives, each tried one in turn), after an orientation: line when portrait overrode the recipe's orientation (leave portrait out to follow it) and a line counting the slots that still do not fill the frame (fills_frame false; prompt reels other than voiceover get that line too): tell the human, and add one by hand with edit_reel's add_effect where it did not fit."
     )]
@@ -597,19 +597,19 @@ impl EideticMcp {
     }
 
     #[tool(
-        description = "Mutate a reel project: swap a slot for a fresh search, drop, pin/unpin, retime, set transitions (cut/crossfade/dip/slide/whip, e.g. \"crossfade:0.8\"), rotate, reorder, and add, re-param or remove effects such as titles. \
-            A swap searches within the project's saved scope (scope in the cut list: the date window and place create_reel was given), so it cannot bring in a shot from outside it; no op changes the scope. \
+        description = "Mutate a reel project: swap a slot for a fresh search or an exact clip, move a slot's in-point, drop, pin/unpin, retime, set transitions (cut/crossfade/dip/slide/whip, e.g. \"crossfade:0.8\"), rotate, reorder, and add, re-param or remove effects such as titles. \
+            A query swap ({\"op\":\"swap\",\"slot\":4,\"query\":\"the waterfall\"}) searches within the project's saved scope (scope in the cut list: the date window and place create_reel was given) and prefers shots that repeat nothing already in the reel, falling back to a repeat (similar_to shows it). An exact swap ({\"op\":\"swap\",\"slot\":4,\"asset\":\"IMG_2201\",\"start\":12.5}: asset is an asset id, a hash prefix of 8+ hex digits, a storage path or an original filename, any case, extension optional; start is the in-point in seconds, 0 when left out, none for photos) places that clip as asked: it keeps the slot's length, is refused when the in-point plus that length does not fit in the clip (naming the latest in-point) or the name is ambiguous (candidates listed with id, date, place and length; a name with exactly one match in the scope takes it), and may name a clip outside the scope (the notes say so, and say when the clip repeats a slot). start alone ({\"op\":\"swap\",\"slot\":4,\"start\":3.5}) moves the slot's own in-point and keeps everything else. Each slot's filename, asset and start in the cut list name what to give. A slot placed by hand has score 0: that is not a weak match, so pin it to keep it; no op changes the scope. \
             Index basis: every slot number in one call — reorder included — is the 1-based \"n\" from the cut list BEFORE the call; a drop does not renumber later ops. \
             Ops apply in a fixed order regardless of how they are listed: pin/unpin, retime, transition, swap, rotate, drop, reorder. \
             look grades the whole reel (natural, vivid, warm, cool, film, mono; {\"op\":\"look\",\"look\":\"warm\"}, no slot). \
-            rotate turns a slot's picture clockwise by degrees (90, 180, 270, or -90 counter-clockwise; 0 undoes): use it when a clip's content lies on its side or upside down although its metadata is upright (sky at the left or right edge on a preview sheet) instead of swapping the shot away; it applies after swaps, so it turns the shot a swap in the same call brings in, and a swap in a later call resets the turn with the footage. \
+            rotate turns a slot's picture clockwise by degrees (90, 180, 270, or -90 counter-clockwise; 0 undoes): use it when a clip's content lies on its side or upside down although its metadata is upright (sky at the left or right edge on a preview sheet) instead of swapping the shot away; it applies after swaps, so it turns the shot a swap in the same call brings in, and a swap to other footage in a later call resets the turn (moving only the in-point keeps it). \
             A reorder lists every slot not dropped in this call exactly once (4 slots, drop 2 → order [4,1,3]). \
             Pinned slots refuse swap and drop; pinning in the same call already protects, unpinning in the same call already releases. \
             A transition belongs to its shot and moves with it on reorder; the shot that ends up first has no joint, so its transition is ignored. \
             To put a transition into a NEW position, use two calls: first {\"op\":\"reorder\",\"order\":[3,1,2]}, then, against the returned numbering, {\"op\":\"transition\",\"slot\":2,\"style\":\"crossfade:0.8\"} (the joint between the new 1st and 2nd shots). \
             Effects (see list_effects) sit on their own track over a run of slots: {\"op\":\"add_effect\",\"effect\":\"title\",\"first\":2,\"last\":3,\"params\":{\"text\":\"Kashmir\",\"subtitle\":\"2026\"}} (first/last are slot numbers like every other op; optional seed), {\"op\":\"set_effect_params\",\"effect\":1,\"params\":{...}} (replaces the params), {\"op\":\"remove_effect\",\"effect\":1}; effect numbers are the \"n\" of the cut list's effects BEFORE the call. At most one effect per slot, and each effect has its own slot and length limits. A covering effect such as shape-split composes its slots itself, so every slot after its first must have a cut transition (the transition into its first slot and out of its last are free): {\"op\":\"add_effect\",\"effect\":\"shape-split\",\"first\":4,\"last\":8,\"params\":{}} opens slots 5-8 as shapes over slot 4, each on its own beat; an edit that would put a non-cut transition inside the range is refused naming the slot. A text-behind-subject sets big text behind the person in ONE cover-framed slot of 1.5-6 s: {\"op\":\"add_effect\",\"effect\":\"text-behind-subject\",\"first\":5,\"last\":5,\"params\":{\"text\":\"Ladakh\",\"kicker\":\"July 2026\"}}; add_effect and set_effect_params check a few of the slot's frames for a person with room above the head and a calm band behind the text, and refuse naming what was measured and the limit (no person, head too close to the top, busy background, head moving too much), so swap the slot or pick another. A subject-pop keeps the person as filmed and blurs, greys or dims the background behind them in ONE cover-framed slot of 1-8 s: {\"op\":\"add_effect\",\"effect\":\"subject-pop\",\"first\":5,\"last\":5,\"params\":{\"background\":\"mono\",\"amount\":0.8}}; it is checked the same way and refused when a sampled frame has no person or the person fills the frame. A punch-in zooms the footage of a run of 1-16 slots (at most 30 s) in on the music's beats: {\"op\":\"add_effect\",\"effect\":\"punch-in\",\"first\":3,\"last\":6,\"params\":{\"style\":\"pulse\",\"scale\":1.12,\"every\":2}} (style pulse zooms in and eases back on each hit, punch snaps in and holds then snaps back out; scale 1.04-1.30; every 1, 2 or 4 beats, counted from each slot's cut, so every 4 needs slots longer than a bar); it needs a reel planned with music (a beat grid), and an edit that leaves its range with no hit at all is refused naming each slot's beats. Swap, retime, transition, pin and rotate keep an effect on its slots; a drop shrinks its range, and dropping all its slots removes it (the result's notes say so); a reorder may shuffle slots inside a range or move the whole range, but one that would split a range or move another slot into it is refused naming the effect. \
             All-or-nothing: an invalid op (bad slot number, pinned slot, bad reorder, an effect out of its limits) changes nothing on disk. \
-            On success saves the project and returns the new cut list, with notes when the edit changed more than it was asked to (an effect removed or shrunk, a retime clamped, an ignored transition). Render separately. \
+            On success saves the project and returns the new cut list, with notes when the edit changed more than it was asked to (an effect removed or shrunk, a retime clamped, an ignored transition) or placed a clip outside the scope or one that repeats a slot. A retime of a slot an exact swap in the same call moves is not clamped: the swap checks the new length against its clip. Render separately. \
             The project file is saved back where it was loaded, never through a symbolic link or into the library directory. \
             A project planned before Eidetic recorded project ids gets one on save (adopted: true); ops: [] adopts without changing the cut."
     )]
@@ -1111,6 +1111,7 @@ fn cut_list_json(proj: &ReelProject, project_path: &Path) -> Value {
             let mut slot = json!({
                 "n": i + 1,
                 "asset": s.asset.to_string(),
+                "filename": s.filename,
                 "source": s.source,
                 "kind": s.kind,
                 "start": round2(s.start),
@@ -1223,7 +1224,8 @@ impl ServerHandler for EideticMcp {
              speech) with a beat-synced reel editor. Search and inspect \
              with the context tools; direct an edit with create_reel → \
              edit_reel (iterate on the cut list — check every slot's \
-             score, swap weak ones, keep the hero shot on the drop) → \
+             score, swap weak ones (score 0 = placed by hand, not weak), \
+             keep the hero shot on the drop) → \
              {look}render (preview first, full-res when happy) → \
              export_otio for hand-polish. {pixels}"
         ));

@@ -1531,3 +1531,112 @@ async fn search_skips_other_widths_and_fails_on_a_corrupt_vector_it_would_rank()
         .expect("a filtered-out corrupt row is never decoded");
     assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![photo]);
 }
+
+/// `media` with its own hash and storage path, so assets can share a name.
+fn named(hash: &str, dir: &str, name: &str, mime: &str) -> NewAsset {
+    NewAsset {
+        hash: hash.to_string(),
+        storage_path: PathBuf::from(format!("/lib/{dir}/{name}")),
+        ..media('0', name, mime)
+    }
+}
+
+/// A 64-hex hash that starts with `prefix`, padded with `pad`.
+fn hash_from(prefix: &str, pad: char) -> String {
+    format!("{prefix}{}", pad.to_string().repeat(64 - prefix.len()))
+}
+
+#[tokio::test]
+async fn find_assets_matches_an_id_a_hash_prefix_a_path_and_a_name() {
+    let (_tmp, config) = temp_db();
+    let repo = AssetsRepo::new(eidetic_db::connect(&config).await.expect("connect"));
+    let mov = insert(
+        &repo,
+        named(
+            &hash_from("a1b2c3d4", '1'),
+            "a",
+            "IMG_2201.MOV",
+            "video/quicktime",
+        ),
+    )
+    .await;
+    let other = insert(
+        &repo,
+        named(
+            &hash_from("a1b2c3d4ff", '2'),
+            "b",
+            "IMG_2201.MOV",
+            "video/quicktime",
+        ),
+    )
+    .await;
+    let heic = insert(
+        &repo,
+        named(
+            &hash_from("bbbbbbbb", '3'),
+            "c",
+            "IMG_2201.HEIC",
+            "image/heic",
+        ),
+    )
+    .await;
+    let edited = insert(
+        &repo,
+        named(
+            &hash_from("cccccccc", '4'),
+            "d",
+            "IMG_2201.edited.jpg",
+            "image/jpeg",
+        ),
+    )
+    .await;
+    let lookalike = insert(
+        &repo,
+        named(
+            &hash_from("dddddddd", '5'),
+            "e",
+            "IMGx2201.jpg",
+            "image/jpeg",
+        ),
+    )
+    .await;
+    // Sorted, so the assertions do not depend on the insertion clock.
+    let find = async |needle: &str| -> Vec<eidetic_core::AssetId> {
+        let mut ids: Vec<_> = repo
+            .find_assets(needle)
+            .await
+            .expect("find")
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        ids.sort_by_key(|id| id.to_string());
+        ids
+    };
+    let sorted = |mut ids: Vec<eidetic_core::AssetId>| {
+        ids.sort_by_key(|id| id.to_string());
+        ids
+    };
+
+    assert_eq!(find(&mov.to_string()).await, vec![mov]);
+    // A shared prefix names both, in any case; a longer one names one.
+    assert_eq!(find("A1B2C3D4").await, sorted(vec![mov, other]));
+    assert_eq!(find("a1b2c3d4ff").await, vec![other]);
+    // Seven hex digits are too short to be a prefix.
+    assert!(find("a1b2c3d").await.is_empty());
+    assert_eq!(find("/lib/c/IMG_2201.HEIC").await, vec![heic]);
+    // Any case, with or without the extension; only the last one drops,
+    // and `_` is a plain character, not a wildcard.
+    assert_eq!(find("img_2201").await, sorted(vec![mov, other, heic]));
+    assert_eq!(find("img_2201.mov").await, sorted(vec![mov, other]));
+    assert_eq!(find("IMG_2201.edited").await, vec![edited]);
+    assert_eq!(find("imgx2201").await, vec![lookalike]);
+    assert!(find("IMG_9999").await.is_empty());
+
+    let names = repo
+        .fetch_original_filenames(&[heic, lookalike, eidetic_core::AssetId::new()])
+        .await
+        .expect("names");
+    assert_eq!(names.len(), 2);
+    assert_eq!(names[&heic], "IMG_2201.HEIC");
+    assert_eq!(names[&lookalike], "IMGx2201.jpg");
+}

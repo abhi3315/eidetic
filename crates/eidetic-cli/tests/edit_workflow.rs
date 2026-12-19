@@ -243,7 +243,14 @@ fn edit_reel_descriptions_state_the_contract_the_tests_check() {
         "set_effect_params",
         "At most one effect per slot",
         "refused naming the effect",
-        "A swap searches within the project's saved scope",
+        "A query swap ({\"op\":\"swap\",\"slot\":4,\"query\":\"the waterfall\"}) searches within \
+         the project's saved scope",
+        "\"asset\":\"IMG_2201\",\"start\":12.5",
+        "may name a clip outside the scope",
+        "naming the latest in-point",
+        "candidates listed",
+        "start alone",
+        "score 0",
         "no op changes the scope",
     ] {
         assert!(edit.contains(claim), "edit_reel description lost {claim:?}");
@@ -6568,4 +6575,353 @@ fn reel_edit_moves_a_legacy_project_from_photo_thumbnails_to_originals() {
         sharp / soft
     );
     assert!(sharp >= 2.0 * soft, "{sharp:.1} vs {soft:.1}");
+}
+
+// ---------------------------------------------------------------------------
+// Exact swaps and slips
+// ---------------------------------------------------------------------------
+
+/// One library asset for the exact-swap tests: its hash (one hex digit,
+/// repeated), its path under the library, MIME type, stored length (None:
+/// probed from the file), day taken and place.
+type Seed<'a> = (char, &'a str, &'a str, Option<f64>, &'a str, &'a str);
+
+/// Seed `home`'s database with `items`, unembedded, and return their ids.
+fn seed_clips(home: &Path, items: &[Seed<'_>]) -> Vec<String> {
+    let config = eidetic_core::Config {
+        database_path: home.join("eidetic.db"),
+        paths: eidetic_core::Paths {
+            library_dir: home.join("library"),
+            models_cache: home.join("models"),
+            cache_dir: home.join("eidetic-cache"),
+        },
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let pool = eidetic_db::connect(&config).await.unwrap();
+        let repo = eidetic_db::AssetsRepo::new(pool.clone());
+        let mut ids = Vec::new();
+        for &(byte, path, mime, secs, taken, place) in items {
+            let path = home.join("library").join(path);
+            let taken = chrono::NaiveDate::parse_from_str(taken, "%Y-%m-%d")
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap()
+                .and_utc();
+            let asset = eidetic_db::NewAsset {
+                hash: byte.to_string().repeat(64),
+                original_filename: path.file_name().unwrap().to_string_lossy().into_owned(),
+                storage_path: path,
+                file_size: 1,
+                mime_type: Some(mime.to_string()),
+                date_taken: Some(taken),
+                latitude: None,
+                longitude: None,
+                camera_make: None,
+                camera_model: None,
+                lens_make: None,
+                lens_model: None,
+                focal_length: None,
+                focal_length_35mm: None,
+                aperture: None,
+                shutter: None,
+                iso: None,
+                orientation: None,
+                altitude: None,
+                gps_direction: None,
+                exif_raw: None,
+                country_code: None,
+                country_name: None,
+                admin1: None,
+                place: Some(place.to_string()),
+                place_distance_m: None,
+                thumbnails_generated: true,
+                duration_secs: secs,
+                video_codec: None,
+                pixel_width: None,
+                pixel_height: None,
+            };
+            match repo.insert_asset(asset).await.unwrap() {
+                eidetic_db::InsertOutcome::Inserted(id) => ids.push(id.to_string()),
+                eidetic_db::InsertOutcome::Existing(_) => panic!("fixture hashes are unique"),
+            }
+        }
+        pool.close().await;
+        ids
+    })
+}
+
+/// `reel edit --swap N CLIP@TIME` places that clip from that in-point and
+/// `--swap N @TIME` moves only the in-point; the printed cut list names
+/// the clip, its id and the in-point. A swap that does not fit is refused
+/// with the latest in-point and writes nothing. No model is touched.
+#[test]
+fn reel_edit_cli_swaps_an_exact_clip_and_slips_it() {
+    let home = scratch();
+    let dir = home.path();
+    let ids = seed_clips(
+        dir,
+        &[
+            (
+                'a',
+                "a/IMG_2201.MOV",
+                "video/quicktime",
+                Some(10.0),
+                "2023-07-14",
+                "Goa",
+            ),
+            (
+                'b',
+                "b/IMG_3000.HEIC",
+                "image/heic",
+                None,
+                "2023-07-15",
+                "Goa",
+            ),
+        ],
+    );
+    let project = four_photos(dir);
+    let reel_edit = |args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_eidetic"));
+        cmd.args(["reel", "edit"]).arg(&project).args(args);
+        hermetic(&mut cmd, dir);
+        cmd.output().expect("run eidetic reel edit")
+    };
+
+    let out = reel_edit(&["--swap", "4", "IMG_2201@0:02.5", "--dry-run"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains(&format!(
+            "4. IMG_2201.MOV (asset {}) [from 0:02.5, 4.0s]",
+            ids[0]
+        )),
+        "{stdout}"
+    );
+    let slot = saved(&project)["slots"][3].clone();
+    assert_eq!(slot["asset"], json!(ids[0]));
+    assert_eq!(slot["kind"], json!("video"));
+    assert_eq!(slot["start"], json!(2.5));
+    assert_eq!(slot["duration"], json!(4.0), "the slot keeps its length");
+    assert_eq!(slot["score"], json!(0.0), "placed by hand");
+    assert_eq!(slot["filename"], json!("IMG_2201.MOV"));
+
+    // Plain seconds read the same as m:ss.
+    let out = reel_edit(&["--swap", "4", "IMG_2201@3.5", "--dry-run"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(saved(&project)["slots"][3]["start"], json!(3.5));
+
+    let out = reel_edit(&["--swap", "4", "@1.5", "--dry-run"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let slot = saved(&project)["slots"][3].clone();
+    assert_eq!(
+        (slot["asset"].clone(), slot["start"].clone()),
+        (json!(ids[0]), json!(1.5))
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("[from 0:01.5, 4.0s]"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+
+    // Refusals exit non-zero and leave the project byte for byte.
+    let before = std::fs::read(&project).unwrap();
+    for (args, want) in [
+        (
+            ["--swap", "4", "IMG_2201@7"],
+            "the latest in-point is 6.0 s",
+        ),
+        (["--swap", "4", "IMG_3000@1"], "photos take no in-point"),
+        (
+            ["--swap", "4", "IMG_9999@1"],
+            "no clip matches \"IMG_9999\"",
+        ),
+        (["--swap", "4", "@soon"], "bad time \"soon\""),
+    ] {
+        let out = reel_edit(&[args[0], args[1], args[2], "--dry-run"]);
+        assert!(!out.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(want), "{args:?}: {stderr}");
+        assert_eq!(std::fs::read(&project).unwrap(), before, "{args:?} wrote");
+    }
+
+    // A bare name that resolves is exact too: a photo, from no in-point.
+    let out = reel_edit(&["--swap", "1", "IMG_3000", "--dry-run"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(saved(&project)["slots"][0]["asset"], json!(ids[1]));
+    assert_no_model_touched(dir);
+}
+
+/// edit_reel's swap takes {"asset", "start"} with the CLI's resolution and
+/// refusals; a refusal leaves every file as it was, and a clip with no
+/// stored length is probed (needs ffmpeg for that part).
+#[test]
+fn edit_reel_swaps_an_exact_clip_by_asset_and_start() {
+    let home = scratch();
+    let dir = home.path();
+    let ids = seed_clips(
+        dir,
+        &[
+            (
+                'a',
+                "a/IMG_2201.MOV",
+                "video/quicktime",
+                Some(10.0),
+                "2023-07-14",
+                "Goa",
+            ),
+            (
+                'b',
+                "b/IMG_2201.MOV",
+                "video/quicktime",
+                Some(12.0),
+                "2024-12-25",
+                "Manali",
+            ),
+            (
+                'c',
+                "c/IMG_4000.MOV",
+                "video/quicktime",
+                Some(8.0),
+                "2023-07-16",
+                "Goa",
+            ),
+            (
+                'd',
+                "d/LIVE.MOV",
+                "video/quicktime",
+                None,
+                "2023-07-17",
+                "Goa",
+            ),
+        ],
+    );
+    let project = four_photos(dir);
+    let mut mcp = Mcp::start(dir);
+    let edit = |mcp: &mut Mcp, ops: Value| {
+        mcp.call(
+            "edit_reel",
+            json!({"project": project.to_str().unwrap(), "ops": ops}),
+        )
+    };
+
+    let out = edit(
+        &mut mcp,
+        json!([{"op": "swap", "slot": 4, "asset": "IMG_4000", "start": 2.5}]),
+    )
+    .unwrap();
+    let slot = &out["slots"][3];
+    assert_eq!(slot["asset"], json!(ids[2]));
+    assert_eq!(slot["filename"], json!("IMG_4000.MOV"));
+    assert_eq!(
+        (slot["start"].clone(), slot["secs"].clone()),
+        (json!(2.5), json!(4.0))
+    );
+    assert_eq!(slot["score"], json!(0.0));
+    assert_eq!(slot["kind"], json!("video"));
+
+    let before: Vec<(PathBuf, Vec<u8>)> = listing(dir)
+        .into_iter()
+        .map(|name| dir.join(name))
+        .filter(|p| p.is_file())
+        .map(|p| {
+            let bytes = std::fs::read(&p).unwrap();
+            (p, bytes)
+        })
+        .collect();
+    for (ops, want) in [
+        (
+            json!([{"op": "swap", "slot": 4, "asset": "IMG_4000", "start": 5}]),
+            "swap 4: in-point 5 s plus slot 4's 4.0 s runs past the end of IMG_4000.MOV (8.0 s); \
+             the latest in-point is 4.0 s",
+        ),
+        (
+            json!([{"op": "swap", "slot": 4, "asset": "IMG_2201", "start": 1}]),
+            "\"IMG_2201\" matches 2 clips; name one by its asset id:",
+        ),
+        (
+            json!([{"op": "swap", "slot": 4, "asset": "IMG_4000", "query": "beach"}]),
+            "give a query, or an asset with an optional start, not both",
+        ),
+    ] {
+        let err = edit(&mut mcp, ops.clone()).unwrap_err();
+        assert!(err.contains(want), "{ops}: {err}");
+        for (path, bytes) in &before {
+            assert_eq!(&std::fs::read(path).unwrap(), bytes, "{ops} wrote {path:?}");
+        }
+    }
+    let err = edit(
+        &mut mcp,
+        json!([{"op": "swap", "slot": 4, "asset": "IMG_2201", "start": 1}]),
+    )
+    .unwrap_err();
+    for (id, line) in [
+        (&ids[0], "IMG_2201.MOV  taken 2023-07-14  Goa  video 10.0 s"),
+        (
+            &ids[1],
+            "IMG_2201.MOV  taken 2024-12-25  Manali  video 12.0 s",
+        ),
+    ] {
+        assert!(err.contains(&format!("{id}  {line}")), "{err}");
+    }
+
+    // A slip through MCP: start alone.
+    let out = edit(&mut mcp, json!([{"op": "swap", "slot": 4, "start": 1.0}])).unwrap();
+    assert_eq!(out["slots"][3]["asset"], json!(ids[2]));
+    assert_eq!(out["slots"][3]["start"], json!(1.0));
+    assert_no_model_touched(dir);
+
+    if eidetic_ingest::video::ffmpeg().is_none() {
+        eprintln!("skipping the probed clip: ffmpeg not installed");
+        return;
+    }
+    // No stored length: the file says it is 3 s, too short for 4 s.
+    let live = dir.join("library/d/LIVE.MOV");
+    std::fs::create_dir_all(live.parent().unwrap()).unwrap();
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=size=64x36:rate=30",
+        "-t",
+        "3",
+        "-pix_fmt",
+        "yuv420p",
+        live.to_str().unwrap(),
+    ]);
+    let err = edit(
+        &mut mcp,
+        json!([{"op": "swap", "slot": 4, "asset": ids[3]}]),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("LIVE.MOV is 3.0 s long, shorter than slot 4's 4.0 s"),
+        "{err}"
+    );
+    let out = edit(
+        &mut mcp,
+        json!([{"op": "swap", "slot": 3, "asset": "live.mov"}]),
+    )
+    .unwrap();
+    assert_eq!(out["slots"][2]["asset"], json!(ids[3]));
+    assert_eq!(out["slots"][2]["secs"], json!(3.0));
 }

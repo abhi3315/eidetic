@@ -118,7 +118,8 @@ only in those two weeks. With too few shots in the scope, sections borrow and
 the reel shortens as on a small library. `--param place=` is something else:
 it fills `{place}` in the recipe's text and filters nothing, which is why the
 second example passes both. What the flags mean, what the project saves and
-how swaps keep to the scope is in the `--after`/`--before`/`--place` entry of
+how query swaps keep to the scope (an exact swap may leave it) is in the
+`--after`/`--before`/`--place` entry of
 [What works today](../../README.md#what-works-today).
 
 ## Format version 2: effects

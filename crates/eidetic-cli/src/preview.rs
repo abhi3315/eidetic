@@ -492,6 +492,7 @@ mod tests {
             motion: None,
             geometry: None,
             near_duplicates: None,
+            filename: None,
         }
     }
 

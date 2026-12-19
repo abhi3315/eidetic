@@ -125,8 +125,8 @@ pub struct Slot {
     /// Clockwise quarter turns (0, 90, 180 or 270 degrees) the render
     /// applies on top of what the source shows upright — for footage whose
     /// *content* is sideways although its metadata is not (a phone recording
-    /// with orientation lock on). Set with `reel edit --rotate`; a swap
-    /// resets it with the footage.
+    /// with orientation lock on). Set with `reel edit --rotate`; a swap to
+    /// other footage resets it, a slip (moving only the in-point) keeps it.
     #[serde(default, skip_serializing_if = "is_unrotated")]
     pub rotate: u16,
     /// What sideways detection said about this video's content when it was
@@ -161,6 +161,12 @@ pub struct Slot {
     /// or no embedding from the active model and no identical footage).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub near_duplicates: Option<Vec<SlotRef>>,
+    /// The asset's original filename, naming the slot's clip to people (the
+    /// cut list, edit messages, OTIO clip names); never used to read the
+    /// file, whose source is named by its hash. None = not looked up yet (an
+    /// older project file).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
 }
 
 /// Orientation detection's finding for a video slot (eidetic-ml
@@ -744,30 +750,78 @@ impl From<Transition> for compose::Joint {
     }
 }
 
+/// Seconds given as `12.5` or `m:ss(.s)` (`0:12.5`, `1:02`): a finite,
+/// non-negative number, the minutes a whole number and the seconds below 60.
+pub fn parse_time(s: &str) -> Result<f64> {
+    let bad = || {
+        anyhow::anyhow!(
+            "bad time {s:?}: give seconds (12.5) or minutes:seconds (0:12.5, 1:02), \
+             not negative"
+        )
+    };
+    let plain = |t: &str| -> Option<f64> {
+        // Digits and at most one point: no sign, exponent, inf or nan.
+        let ok = !t.is_empty()
+            && t.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && t.bytes().filter(|&b| b == b'.').count() <= 1
+            && t.bytes().any(|b| b.is_ascii_digit());
+        ok.then(|| t.parse::<f64>().ok())
+            .flatten()
+            .filter(|v| v.is_finite())
+    };
+    let secs = match s.trim().split_once(':') {
+        None => plain(s.trim()),
+        Some((m, ss)) => {
+            // `parse::<u32>` alone would take a leading `+`.
+            let minutes = m
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+                .then(|| m.parse::<u32>().ok())
+                .flatten();
+            minutes
+                .zip(plain(ss).filter(|v| *v < 60.0))
+                .map(|(m, ss)| f64::from(m) * 60.0 + ss)
+        }
+    };
+    secs.ok_or_else(bad)
+}
+
+/// `secs` as `m:ss.s`, rounded to a tenth first so 59.96 reads `1:00.0`;
+/// what it prints parses back with [`parse_time`].
+pub fn clock(secs: f64) -> String {
+    let tenths = (secs.max(0.0) * 10.0).round() as u64;
+    format!("{}:{:02}.{}", tenths / 600, tenths % 600 / 10, tenths % 10)
+}
+
 impl Slot {
+    /// How the cut list names this slot's footage: the original filename
+    /// and asset id, or the source path when the name is unknown.
+    pub fn name(&self) -> String {
+        match &self.filename {
+            Some(name) => format!("{name} (asset {})", self.asset),
+            None => self.source.display().to_string(),
+        }
+    }
+
     pub fn describe(&self) -> String {
         let mut s = match self.kind {
             SlotKind::Video => match self.focus_x {
                 Some(fx) => format!(
-                    "{} [{:.1}s +{:.1}s, focus x={fx:.2}]",
-                    self.source.display(),
-                    self.start,
+                    "{} [from {}, {:.1}s, focus x={fx:.2}]",
+                    self.name(),
+                    clock(self.start),
                     self.duration
                 ),
                 None => format!(
-                    "{} [{:.1}s +{:.1}s]",
-                    self.source.display(),
-                    self.start,
+                    "{} [from {}, {:.1}s]",
+                    self.name(),
+                    clock(self.start),
                     self.duration
                 ),
             },
-            SlotKind::Photo => format!("{} [photo, {:.1}s]", self.source.display(), self.duration),
+            SlotKind::Photo => format!("{} [photo, {:.1}s]", self.name(), self.duration),
             SlotKind::PhotoScenic => {
-                format!(
-                    "{} [photo scenic, {:.1}s]",
-                    self.source.display(),
-                    self.duration
-                )
+                format!("{} [photo scenic, {:.1}s]", self.name(), self.duration)
             }
         };
         if self.transition_in.secs() > 0.0 {
@@ -828,7 +882,12 @@ pub fn total_secs(slots: &[Slot]) -> f64 {
     slots.iter().map(|s| s.duration).sum()
 }
 
-fn video_slot(r: &SearchResult, start: f64, duration: f64, focus_x: Option<f64>) -> Slot {
+pub(crate) fn video_slot(
+    r: &SearchResult,
+    start: f64,
+    duration: f64,
+    focus_x: Option<f64>,
+) -> Slot {
     Slot {
         asset: r.id,
         source: r.storage_path.clone(),
@@ -844,6 +903,7 @@ fn video_slot(r: &SearchResult, start: f64, duration: f64, focus_x: Option<f64>)
         motion: None,
         geometry: None,
         near_duplicates: None,
+        filename: None,
     }
 }
 
@@ -867,6 +927,7 @@ fn photo_slot(r: &SearchResult, duration: f64, scenic: bool) -> Slot {
         motion: None,
         geometry: None,
         near_duplicates: None,
+        filename: None,
     }
 }
 
@@ -5277,6 +5338,7 @@ mod tests {
             motion: None,
             geometry: None,
             near_duplicates: None,
+            filename: None,
         }
     }
 
@@ -5506,6 +5568,68 @@ mod tests {
             rotation_applied: false,
         });
         assert!(s.describe().contains("may come out sideways"));
+    }
+
+    #[test]
+    fn times_parse_as_seconds_or_minutes_and_seconds() {
+        assert_eq!(parse_time("12.5").unwrap(), parse_time("0:12.5").unwrap());
+        assert_eq!(parse_time("12.5").unwrap(), 12.5);
+        assert_eq!(parse_time("1:02.25").unwrap(), 62.25);
+        assert_eq!(parse_time("1:02").unwrap(), 62.0);
+        assert_eq!(parse_time(" 3 ").unwrap(), 3.0);
+        assert_eq!(parse_time("0").unwrap(), 0.0);
+        for bad in [
+            "", "0:60", "abc", "-1", "inf", "nan", "1:2:3", "1:-5", "-0:30", "0:1e1", "+1:05",
+            "+5", "1e1", ".", ":5", "5:",
+        ] {
+            let err = parse_time(bad).unwrap_err().to_string();
+            assert!(
+                err.contains("give seconds (12.5) or minutes:seconds"),
+                "{bad:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn clock_rounds_first_so_it_reads_back() {
+        assert_eq!(clock(62.04), "1:02.0");
+        assert_eq!(clock(12.5), "0:12.5");
+        assert_eq!(clock(0.0), "0:00.0");
+        assert_eq!(clock(59.96), "1:00.0");
+        assert_eq!(clock(599.99), "10:00.0");
+        for secs in [0.0, 2.5, 59.96, 62.04, 3599.95] {
+            let back = parse_time(&clock(secs)).unwrap();
+            assert!(
+                (back - secs).abs() <= 0.05 + 1e-9,
+                "{secs} -> {}",
+                clock(secs)
+            );
+        }
+    }
+
+    #[test]
+    fn describe_names_the_original_and_the_in_point() {
+        let asset = AssetId::new();
+        let mut s = video_at(asset, 12.5);
+        assert!(
+            s.describe().starts_with("/v.mp4 [from 0:12.5, 2.0s]"),
+            "{}",
+            s.describe()
+        );
+        s.filename = Some("IMG_2201.MOV".into());
+        assert!(
+            s.describe()
+                .starts_with(&format!("IMG_2201.MOV (asset {asset}) [from 0:12.5, 2.0s]")),
+            "{}",
+            s.describe()
+        );
+        s.kind = SlotKind::Photo;
+        assert!(
+            s.describe()
+                .starts_with(&format!("IMG_2201.MOV (asset {asset}) [photo, 2.0s]")),
+            "{}",
+            s.describe()
+        );
     }
 
     const BEACH: [f32; 3] = [1.0, 0.0, 0.0];
@@ -6357,6 +6481,7 @@ mod tests {
             motion: None,
             geometry: None,
             near_duplicates: None,
+            filename: None,
         }
     }
 
