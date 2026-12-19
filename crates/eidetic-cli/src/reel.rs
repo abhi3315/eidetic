@@ -48,15 +48,16 @@ const RELATIVE_SCORE_FLOOR: f64 = 0.35;
 pub const MIN_SHARPNESS: f64 = 12.0;
 
 /// Is this hit's matched visual sharp enough to put in a reel? Measured on
-/// what would actually render: the photo thumbnail, or the video frame at
-/// the matched moment. Unmeasurable (no ffmpeg, undecodable) counts as
-/// sharp — the gate exists to catch definite junk, not to veto on doubt.
+/// the photo's thumbnail (the gate is calibrated at that size), or the
+/// video frame at the matched moment. Unmeasurable (no ffmpeg,
+/// undecodable) counts as sharp — the gate exists to catch definite junk,
+/// not to veto on doubt.
 pub fn sharp_enough(r: &SearchResult, library_dir: &Path, floor: f64) -> bool {
     let score = match r.frame_ts {
         Some(ts) => eidetic_ingest::sharpness::video_sharpness(&r.storage_path, ts)
             .ok()
             .flatten(),
-        None => eidetic_ingest::sharpness::image_sharpness(&photo_source(r, library_dir)).ok(),
+        None => eidetic_ingest::sharpness::image_sharpness(&photo_thumbnail(r, library_dir)).ok(),
     };
     match score {
         Some(s) if s < floor => {
@@ -107,8 +108,9 @@ pub fn sharp_hits(results: &[SearchResult], library_dir: &Path, floor: f64) -> V
 pub struct Slot {
     /// The library asset this slot cuts from.
     pub asset: AssetId,
-    /// The file ffmpeg reads: the original for videos, the upright medium
-    /// thumbnail for photos when one exists (see [`photo_source`]).
+    /// The original in the library. Videos are read from it as they are;
+    /// photos are decoded by the render at the size it needs (see
+    /// [`slot_input`]).
     pub source: PathBuf,
     pub kind: SlotKind,
     /// In-point in the source, seconds. Always 0 for photos.
@@ -330,16 +332,18 @@ impl SlotRef {
 /// sideways content at rotation 0). Only looking at a frame settles that.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Geometry {
-    /// Pixel size of the file the render reads (display size for videos,
-    /// i.e. after rotation; the upright thumbnail for thumbnailed photos).
+    /// Pixel size of the picture the render reads: display size for videos
+    /// (i.e. after rotation), the upright picture the render decodes for
+    /// photos.
     pub width: u32,
     pub height: u32,
     /// Clockwise rotation the source's metadata asks for (EXIF Orientation
     /// or the video displaymatrix): 0, 90, 180 or 270. None = none found.
     pub rotation_cw: Option<u16>,
-    /// Whether the render applies that rotation: thumbnails are
-    /// pre-rotated and ffmpeg autorotates video. False (a photo rendered
-    /// from its original) means the shot may come out sideways.
+    /// Whether the render applies that rotation: photos are decoded
+    /// upright and ffmpeg autorotates video. False (recorded by older
+    /// versions for a photo rendered from its original as ffmpeg read it)
+    /// means the shot may come out sideways.
     pub rotation_applied: bool,
 }
 
@@ -501,8 +505,8 @@ impl Signals {
             // Framing reads only the slot's kind and face data, never its
             // source or timing.
             let slot = match focus {
-                Some(focus) => fill_span(r, 1.0, Path::new(""), &HashMap::new(), focus),
-                None => plain_slot(r, Path::new(""), &HashMap::new()),
+                Some(focus) => fill_span(r, 1.0, &HashMap::new(), focus),
+                None => plain_slot(r, &HashMap::new()),
             };
             let turn = self
                 .verdict(r.id)
@@ -602,9 +606,9 @@ pub fn similar_to(slots: &[Slot], i: usize) -> Option<Vec<usize>> {
 }
 
 /// Probe what the render will read for `slot`: video display size and
-/// displaymatrix rotation via ffprobe; photo size from the source header and
-/// rotation from the original's EXIF. Metadata only — see [`Geometry`].
-pub fn probe_geometry(slot: &Slot, original: &Path) -> Option<Geometry> {
+/// displaymatrix rotation via ffprobe; a photo's upright size from its
+/// header and its rotation from its EXIF. Metadata only — see [`Geometry`].
+pub fn probe_geometry(slot: &Slot) -> Option<Geometry> {
     match slot.kind {
         SlotKind::Video => {
             let p = eidetic_ingest::video::probe(&slot.source).ok().flatten()?;
@@ -616,8 +620,9 @@ pub fn probe_geometry(slot: &Slot, original: &Path) -> Option<Geometry> {
             })
         }
         SlotKind::Photo | SlotKind::PhotoScenic => {
-            let (width, height) = image::image_dimensions(&slot.source).ok()?;
-            let rotation_cw = eidetic_core::exif::read_orientation(original).map(|o| match o {
+            let (width, height) =
+                eidetic_ingest::thumbnail::upright_dimensions(&slot.source).ok()?;
+            let rotation_cw = eidetic_core::exif::read_orientation(&slot.source).map(|o| match o {
                 3 | 4 => 180,
                 5 | 6 => 90,
                 7 | 8 => 270,
@@ -627,8 +632,8 @@ pub fn probe_geometry(slot: &Slot, original: &Path) -> Option<Geometry> {
                 width,
                 height,
                 rotation_cw,
-                // The medium thumbnail was rotated upright when generated.
-                rotation_applied: slot.source != original,
+                // Every photo is decoded upright by the render.
+                rotation_applied: true,
             })
         }
     }
@@ -842,10 +847,10 @@ fn video_slot(r: &SearchResult, start: f64, duration: f64, focus_x: Option<f64>)
     }
 }
 
-fn photo_slot(r: &SearchResult, library_dir: &Path, duration: f64, scenic: bool) -> Slot {
+fn photo_slot(r: &SearchResult, duration: f64, scenic: bool) -> Slot {
     Slot {
         asset: r.id,
-        source: photo_source(r, library_dir),
+        source: r.storage_path.clone(),
         kind: if scenic {
             SlotKind::PhotoScenic
         } else {
@@ -871,9 +876,8 @@ fn photo_slot(r: &SearchResult, library_dir: &Path, duration: f64, scenic: bool)
 /// scoring below zero, or below [`RELATIVE_SCORE_FLOOR`] of the top hit,
 /// never enters the reel even if there is room.
 ///
-/// `library_dir` locates photo thumbnails — see [`photo_source`]. `scenes`
-/// holds per-video scene boundaries (empty entry or missing key = single
-/// shot / undetected) so cuts snap to shots — see [`clip_bounds`].
+/// `scenes` holds per-video scene boundaries (empty entry or missing key =
+/// single shot / undetected) so cuts snap to shots — see [`clip_bounds`].
 ///
 /// With `signals`, near-duplicates of shots already taken are deferred to
 /// the back of the queue, and so, ahead of them, are shots whose
@@ -882,7 +886,6 @@ fn photo_slot(r: &SearchResult, library_dir: &Path, duration: f64, scenic: bool)
 pub fn plan(
     results: &[SearchResult],
     target_secs: f64,
-    library_dir: &Path,
     scenes: &HashMap<AssetId, Vec<f64>>,
     signals: &Signals,
 ) -> Vec<Slot> {
@@ -893,7 +896,7 @@ pub fn plan(
         .into_iter()
         .map(|i| &strong[i])
     {
-        let slot = plain_slot(r, library_dir, scenes);
+        let slot = plain_slot(r, scenes);
         if total + slot.duration > target_secs && !slots.is_empty() {
             break;
         }
@@ -905,7 +908,7 @@ pub fn plan(
 
 /// The slot [`plan`] makes of `r`: a video cut around its moment with no
 /// face steering, a photo with Ken Burns.
-fn plain_slot(r: &SearchResult, library_dir: &Path, scenes: &HashMap<AssetId, Vec<f64>>) -> Slot {
+fn plain_slot(r: &SearchResult, scenes: &HashMap<AssetId, Vec<f64>>) -> Slot {
     match r.frame_ts {
         Some(ts) => {
             let empty = Vec::new();
@@ -913,7 +916,7 @@ fn plain_slot(r: &SearchResult, library_dir: &Path, scenes: &HashMap<AssetId, Ve
             let (start, len) = clip_bounds(ts, r.duration_secs, bounds);
             video_slot(r, start, len, None)
         }
-        None => photo_slot(r, library_dir, PHOTO_CLIP_SECS, false),
+        None => photo_slot(r, PHOTO_CLIP_SECS, false),
     }
 }
 
@@ -1182,7 +1185,10 @@ pub fn effect_spans<'a>(
 /// at `output` intact and, on ordinary errors, no partial file behind.
 ///
 /// The segments and other intermediates live in a `reel-*` directory under
-/// `<cache_dir>/render/`, removed when the render ends either way.
+/// `<cache_dir>/render/`, removed when the render ends either way. Each
+/// photo is decoded from its original into that directory just before its
+/// segment, at the size the frame needs ([`slot_input`], `photos`); nothing
+/// is written in the library.
 ///
 /// `engine`, resolved against `fx` (see [`Engine::resolve`]), picks the
 /// join: ffmpeg's concat/xfade, or the effects engine composing ProRes
@@ -1197,9 +1203,10 @@ pub fn effect_spans<'a>(
 /// zooms on: without one, a punch-in is refused before any segment is
 /// encoded.
 ///
-/// Returns notes on what the effects could not do as asked (a face a
-/// shape-split could not keep inside its shape, a punch-in's slot with no
-/// hit) and, with `audio`, one giving the music's measured level and
+/// Returns notes on a photo rendered from its thumbnail because its
+/// original did not decode, on what the effects could not do as asked (a
+/// face a shape-split could not keep inside its shape, a punch-in's slot
+/// with no hit) and, with `audio`, one giving the music's measured level and
 /// whether, and in which loudnorm mode, it was normalised.
 ///
 /// A text-behind-subject's or subject-pop's slot must be cover-framed
@@ -1220,6 +1227,7 @@ pub fn render(
     look: Look,
     audio: Option<Music<'_>>,
     publish: &Publish<'_>,
+    photos: Photos<'_>,
     cache_dir: &Path,
     models_dir: &Path,
     engine: Engine,
@@ -1291,12 +1299,18 @@ pub fn render(
         .with_context(|| format!("create a staging dir next to {}", output.display()))?;
     let staged = staging.path().join(file_name);
     let mut seg_paths = Vec::with_capacity(slots.len());
+    let mut notes = Vec::new();
 
     for (i, &hold) in holds.iter().enumerate() {
+        // Each photo is decoded just before its segment, so only one
+        // full-size picture is held at a time.
+        let (input, note) = slot_input(&slots[i], i, (width, height), photos, workdir.path())?;
+        notes.extend(note);
         seg_paths.push(prepare_segment(
             ffmpeg,
             slots,
             i,
+            &input,
             probes[i].as_ref(),
             (width, height),
             fit,
@@ -1390,7 +1404,6 @@ pub fn render(
         .tag
         .map(|t| vec!["-metadata".into(), format!("comment={t}")])
         .unwrap_or_default();
-    let mut notes = Vec::new();
     if effects {
         let focus = panel_focus(slots, &probes, fx, fit, (width, height));
         let timeline = compose::Timeline {
@@ -1422,13 +1435,13 @@ pub fn render(
         };
         // The composition shares `render_root` with the segments, so they
         // are hard-linked into it, not copied.
-        notes = compose::render(
+        notes.extend(compose::render(
             &timeline,
             &engine::engine_dir(cache_dir),
             &render_root,
             &silent,
             ENGINE_BUDGET.deadline(Some(total)),
-        )?;
+        )?);
     } else if seg_paths.iter().all(|(_, fade)| *fade == 0.0) {
         concat_copy(
             ffmpeg,
@@ -1533,9 +1546,10 @@ pub enum SegmentCodec {
     ProRes,
 }
 
-/// Encode slot `i` of `slots` at `size` into `dir`, given its `probe`
-/// ([`probe_video`]): framed, tone-mapped when HDR, graded, and, with `tail_fade` (music under an ffmpeg-joined
-/// reel), faded out at the end of the reel.
+/// Encode slot `i` of `slots` at `size` into `dir`, reading `input` (see
+/// [`slot_input`]), given its `probe` ([`probe_video`]): framed,
+/// tone-mapped when HDR, graded, and, with `tail_fade` (music under an
+/// ffmpeg-joined reel), faded out at the end of the reel.
 ///
 /// Returns the segment's path and the extra seconds it runs past the
 /// slot's out-point: the overlap a transition into the next slot consumes,
@@ -1543,10 +1557,11 @@ pub enum SegmentCodec {
 /// when that is longer, a held video repeating its last frame where its
 /// footage runs out.
 #[allow(clippy::too_many_arguments)]
-pub fn prepare_segment(
+pub(crate) fn prepare_segment(
     ffmpeg: &Path,
     slots: &[Slot],
     i: usize,
+    input: &Input,
     probe: Option<&eidetic_ingest::video::VideoProbe>,
     size: (u32, u32),
     fit: Fit,
@@ -1560,7 +1575,7 @@ pub fn prepare_segment(
         .get(i)
         .with_context(|| format!("no slot {} in a cut list of {}", i + 1, slots.len()))?;
     let (mut cmd, seg_path, overlap) = segment_command(
-        ffmpeg, slots, i, probe, size, fit, look, hold, tail_fade, codec, dir,
+        ffmpeg, slots, i, input, probe, size, fit, look, hold, tail_fade, codec, dir,
     );
     let done = subprocess::run(
         &mut cmd,
@@ -1585,6 +1600,7 @@ fn segment_command(
     ffmpeg: &Path,
     slots: &[Slot],
     i: usize,
+    input: &Input,
     probe: Option<&eidetic_ingest::video::VideoProbe>,
     size: (u32, u32),
     fit: Fit,
@@ -1594,10 +1610,12 @@ fn segment_command(
     codec: SegmentCodec,
     dir: &Path,
 ) -> (Command, PathBuf, f64) {
-    let (vf, extra) = segment_filter(slots, i, probe, size, fit, look, hold, tail_fade, codec);
+    let (vf, extra) = segment_filter(
+        slots, i, input, probe, size, fit, look, hold, tail_fade, codec,
+    );
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-y", "-v", "error"]);
-    segment_input(&mut cmd, &slots[i], slots[i].duration + extra);
+    segment_input(&mut cmd, &slots[i], &input.path, slots[i].duration + extra);
     cmd.args(["-vf", &vf]).arg("-an");
     // The mp4 muxer takes no ProRes; QuickTime is its native container.
     let seg_path = match codec {
@@ -1675,9 +1693,9 @@ fn treat_segment(
     Ok(treated)
 }
 
-/// The input of slot `slot`'s segment, `rendered` seconds of it: from its
-/// in-point for a video, a still looped.
-fn segment_input(cmd: &mut Command, slot: &Slot, rendered: f64) {
+/// The input of slot `slot`'s segment, read from `path`, `rendered`
+/// seconds of it: from its in-point for a video, a still looped.
+fn segment_input(cmd: &mut Command, slot: &Slot, path: &Path, rendered: f64) {
     match slot.kind {
         SlotKind::Video => {
             cmd.args(["-ss", &format!("{:.3}", slot.start)]);
@@ -1687,7 +1705,7 @@ fn segment_input(cmd: &mut Command, slot: &Slot, rendered: f64) {
         }
     }
     cmd.arg("-i")
-        .arg(&slot.source)
+        .arg(path)
         .args(["-t", &format!("{rendered:.3}")]);
 }
 
@@ -1698,6 +1716,7 @@ fn segment_input(cmd: &mut Command, slot: &Slot, rendered: f64) {
 fn segment_filter(
     slots: &[Slot],
     i: usize,
+    input: &Input,
     probe: Option<&eidetic_ingest::video::VideoProbe>,
     (width, height): (u32, u32),
     fit: Fit,
@@ -1717,7 +1736,13 @@ fn segment_filter(
             // Paced by what plays as a plain slot (its overlap included),
             // so a covering effect's hold runs on at the zoom reached
             // instead of slowing the push-in where it is seen.
-            ken_burns_filter(width, height, rendered, slot.duration + fade)
+            ken_burns_filter(
+                width,
+                height,
+                rendered,
+                slot.duration + fade,
+                zoom_room(input.picture, slot.rotate, (width, height))
+            )
         ),
         SlotKind::Video | SlotKind::PhotoScenic => still_filter(slot, width, height, fit),
     };
@@ -2369,6 +2394,7 @@ pub(crate) fn matte_bands(
     ffmpeg: &Path,
     slots: &[Slot],
     i: usize,
+    input: &Input,
     fit: Fit,
     look: Look,
     size: (u32, u32),
@@ -2381,6 +2407,7 @@ pub(crate) fn matte_bands(
         ffmpeg,
         slots,
         i,
+        input,
         fit,
         look,
         size,
@@ -2433,6 +2460,7 @@ pub(crate) fn matte_fractions(
     ffmpeg: &Path,
     slots: &[Slot],
     i: usize,
+    input: &Input,
     fit: Fit,
     look: Look,
     size: (u32, u32),
@@ -2443,6 +2471,7 @@ pub(crate) fn matte_fractions(
         ffmpeg,
         slots,
         i,
+        input,
         fit,
         look,
         size,
@@ -2459,8 +2488,9 @@ pub(crate) fn matte_fractions(
     )
 }
 
-/// Slot `i`'s frames `picks` (ascending indices at 30 fps), framed exactly
-/// as its effects-engine segment would be (no encode) at `size`, each passed
+/// Slot `i`'s frames `picks` (ascending indices at 30 fps), read from
+/// `input` ([`slot_input`]) and framed exactly as its effects-engine
+/// segment would be (no encode) at `size`, each passed
 /// to `f` with `state` and its index as it is decoded: one streamed ffmpeg
 /// run that stops after the last pick, so only one frame is held at a time.
 /// Returns the state and `f`'s results in pick order, up to and including
@@ -2471,6 +2501,7 @@ fn slot_frames<S: Send + 'static, T: Send + 'static>(
     ffmpeg: &Path,
     slots: &[Slot],
     i: usize,
+    input: &Input,
     fit: Fit,
     look: Look,
     size: (u32, u32),
@@ -2486,6 +2517,7 @@ fn slot_frames<S: Send + 'static, T: Send + 'static>(
     let (vf, extra) = segment_filter(
         slots,
         i,
+        input,
         probe.as_ref(),
         size,
         fit,
@@ -2498,7 +2530,7 @@ fn slot_frames<S: Send + 'static, T: Send + 'static>(
     let last = picks.last().map_or(0, |&n| n + 1);
     let mut cmd = Command::new(ffmpeg);
     cmd.args(["-v", "error"]);
-    segment_input(&mut cmd, slot, slot.duration + extra);
+    segment_input(&mut cmd, slot, &input.path, slot.duration + extra);
     cmd.args(["-vf", &vf])
         .args(["-frames:v", &last.to_string()])
         .args(["-an", "-fps_mode", "passthrough", "-f", "rawvideo", "-"]);
@@ -2991,7 +3023,6 @@ pub fn plan_synced(
     results: &[SearchResult],
     grid: &BeatGrid,
     total_secs: f64,
-    library_dir: &Path,
     scenes: &HashMap<AssetId, Vec<f64>>,
     focus: &HashMap<AssetId, f64>,
     signals: &Signals,
@@ -3021,7 +3052,6 @@ pub fn plan_synced(
             },
         ],
         priority: &hero_spans(&spans, &hot, grid),
-        library_dir,
         scenes,
         focus,
         signals,
@@ -3173,7 +3203,6 @@ pub struct SectionPlan<'a> {
     /// the hook): they get the first pick of their pools. The rest follow
     /// in timeline order.
     pub priority: &'a [usize],
-    pub library_dir: &'a Path,
     pub scenes: &'a HashMap<AssetId, Vec<f64>>,
     pub focus: &'a HashMap<AssetId, f64>,
     pub signals: &'a Signals,
@@ -3313,7 +3342,7 @@ pub fn plan_sections(p: &SectionPlan<'_>) -> Vec<Slot> {
     let mut total = 0.0;
     for (i, s) in p.spans.iter().enumerate().take(n) {
         let hit = hit_for_span[i].expect("every span below n was filled");
-        let slot = fill_span(hit, s.end - total, p.library_dir, p.scenes, p.focus);
+        let slot = fill_span(hit, s.end - total, p.scenes, p.focus);
         total += slot.duration;
         slots.push(slot);
     }
@@ -3337,7 +3366,6 @@ pub fn plan_sections(p: &SectionPlan<'_>) -> Vec<Slot> {
 pub fn fill_span(
     r: &SearchResult,
     span: f64,
-    library_dir: &Path,
     scenes: &HashMap<AssetId, Vec<f64>>,
     focus: &HashMap<AssetId, f64>,
 ) -> Slot {
@@ -3361,7 +3389,7 @@ pub fn fill_span(
             };
             video_slot(r, start, span, focus.get(&r.id).copied())
         }
-        None => photo_slot(r, library_dir, span, !focus.contains_key(&r.id)),
+        None => photo_slot(r, span, !focus.contains_key(&r.id)),
     }
 }
 
@@ -3369,13 +3397,12 @@ pub fn fill_span(
 /// being said during that span) — see `speech_spans` and the reel command.
 pub fn plan_assigned(
     pairs: &[(f64, SearchResult)],
-    library_dir: &Path,
     scenes: &HashMap<AssetId, Vec<f64>>,
     focus: &HashMap<AssetId, f64>,
 ) -> Vec<Slot> {
     pairs
         .iter()
-        .map(|(span, r)| fill_span(r, *span, library_dir, scenes, focus))
+        .map(|(span, r)| fill_span(r, *span, scenes, focus))
         .collect()
 }
 
@@ -3452,27 +3479,45 @@ fn clip_bounds(ts: f64, duration_secs: Option<f64>, scenes: &[f64]) -> (f64, f64
     (start, len)
 }
 
-/// The file ffmpeg should read for a photo segment.
-///
-/// The original can be HEIC or DNG (which ffmpeg does not decode) and its
-/// EXIF orientation would be ignored even for JPEG. The medium thumbnail is
-/// an upright 1024px JPEG, so prefer it whenever it exists; fall back to the
-/// original for the rare un-thumbnailed photo.
-pub fn photo_source(r: &SearchResult, library_dir: &Path) -> PathBuf {
-    if r.thumbnails_generated
-        && let Some(hash) = r
-            .storage_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .and_then(eidetic_core::Sha256::from_hex)
-    {
-        return eidetic_ingest::thumbnail::thumbnail_path(
-            library_dir,
-            &hash,
-            eidetic_ingest::thumbnail::ThumbSize::Medium,
-        );
+/// What the planner judges a photo hit by (its sharpness and its size):
+/// the upright 1024px medium thumbnail when one was made, else the
+/// original. Renders read the original ([`slot_input`]).
+pub fn photo_thumbnail(r: &SearchResult, library_dir: &Path) -> PathBuf {
+    match stem_hash(&r.storage_path) {
+        Some(hash) if r.thumbnails_generated => medium_path(library_dir, &hash),
+        _ => r.storage_path.clone(),
     }
-    r.storage_path.clone()
+}
+
+/// The content hash a library file is named by (its stem).
+fn stem_hash(path: &Path) -> Option<eidetic_core::Sha256> {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(eidetic_core::Sha256::from_hex)
+}
+
+fn medium_path(library_dir: &Path, hash: &eidetic_core::Sha256) -> PathBuf {
+    eidetic_ingest::thumbnail::thumbnail_path(
+        library_dir,
+        hash,
+        eidetic_ingest::thumbnail::ThumbSize::Medium,
+    )
+}
+
+/// The medium thumbnail of the photo at `source` (an original, or a medium
+/// thumbnail, which maps to itself), when it exists.
+pub(crate) fn medium_thumbnail(source: &Path, library_dir: &Path) -> Option<PathBuf> {
+    let thumb = medium_path(library_dir, &stem_hash(source)?);
+    thumb.is_file().then_some(thumb)
+}
+
+/// The hash of the photo whose medium thumbnail `source` is, when `source`
+/// is laid out as one (`…/.thumbs/m/aa/bb/<hash>.jpg`): what projects
+/// saved before renders read originals name as a photo's source.
+pub(crate) fn legacy_thumbnail(source: &Path) -> Option<eidetic_core::Sha256> {
+    let hash = stem_hash(source)?;
+    let library_dir = source.ancestors().nth(5)?;
+    (medium_path(library_dir, &hash) == source).then_some(hash)
 }
 
 /// How `slot`'s picture sits in a `w`x`h` frame, as one still: exactly the
@@ -3560,11 +3605,16 @@ fn focus_filter(w: u32, h: u32, fit: Fit, fx: f64) -> String {
 /// 180x320 frame into a 640000x320 one. Here nothing is ever larger than the
 /// source or the frame.
 fn cover_filter(w: u32, h: u32, fx: Option<f64>) -> String {
+    format!("{},scale={w}:{h}", cover_crop(w, h, fx))
+}
+
+/// The crop of [`cover_filter`]: the largest window of the frame's aspect.
+fn cover_crop(w: u32, h: u32, fx: Option<f64>) -> String {
     let x = match fx {
         Some(fx) => format!("clip(iw*{fx:.4}-ow/2,0,iw-ow)"),
         None => "(iw-ow)/2".to_string(),
     };
-    format!("crop='min(iw,ih*{w}/{h})':'min(ih,iw*{h}/{w})':'{x}':'(ih-oh)/2',scale={w}:{h}")
+    format!("crop='min(iw,ih*{w}/{h})':'min(ih,iw*{h}/{w})':'{x}':'(ih-oh)/2'")
 }
 
 /// Fit the input to the frame per `fit` and normalise fps so concat's
@@ -3613,20 +3663,224 @@ fn fit_inside(w: u32, h: u32) -> String {
     format!("scale='min({w},max(1,round({h}*iw/ih)))':'min({h},max(1,round({w}*ih/iw)))'")
 }
 
-/// Ken Burns for stills: cover-crop to the frame, then a slow centred
-/// push-in over `secs` of output that reaches ~1.15x after `push_secs`
-/// (at most `secs`) and holds there.
-fn ken_burns_filter(w: u32, h: u32, secs: f64, push_secs: f64) -> String {
+/// Ken Burns for stills: cover-crop to the frame's aspect, scaled to
+/// `room` (the frame, or up to 1.15x it when the picture has the pixels;
+/// see [`zoom_room`]), then a slow centred push-in over `secs` of output
+/// that reaches ~1.15x after `push_secs` (at most `secs`) and holds there.
+/// The zoom and its window are fractions of the picture, so `room` changes
+/// only how many pixels the window holds, never the framing or the motion.
+fn ken_burns_filter(w: u32, h: u32, secs: f64, push_secs: f64, room: (u32, u32)) -> String {
     let frames = (secs * 30.0).round().max(1.0) as u32;
     // Zoom rate scales so the push-in always lands at ~1.15x regardless of
     // how long the beat span shows the photo.
     let rate = 0.15 / (push_secs.min(secs) * 30.0).round().max(1.0);
     format!(
-        "{},zoompan=z='min(zoom+{rate:.6},1.15)':\
+        "{},scale={}:{},zoompan=z='min(zoom+{rate:.6},1.15)':\
          x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':\
          d={frames}:s={w}x{h}:fps=30",
-        cover_filter(w, h, None)
+        cover_crop(w, h, None),
+        room.0,
+        room.1
     )
+}
+
+/// How far the push-in zooms ([`ken_burns_filter`] ends at 1.15x).
+const PUSH_IN: f64 = 1.15;
+
+/// The size a photo `decoded` at (before `rotate`) is resized to for a
+/// `frame` reel: the smallest that still frames `kind` without upsampling.
+/// A push-in's cover crop needs [`PUSH_IN`] times the frame, a scenic
+/// photo's fit the frame itself (its blurred backdrop needs no detail).
+/// Never larger than `decoded`: a small original renders as it is.
+pub(crate) fn picture_target(
+    kind: SlotKind,
+    rotate: u16,
+    decoded: (u32, u32),
+    frame: (u32, u32),
+) -> (u32, u32) {
+    let (w, h) = (f64::from(decoded.0), f64::from(decoded.1));
+    let (tw, th) = if rotate.is_multiple_of(180) {
+        (w, h)
+    } else {
+        (h, w)
+    };
+    let (fw, fh) = (f64::from(frame.0), f64::from(frame.1));
+    let s = match kind {
+        SlotKind::Photo => PUSH_IN * (fw / tw).max(fh / th),
+        SlotKind::PhotoScenic => (fw / tw).min(fh / th),
+        SlotKind::Video => 1.0,
+    };
+    if s >= 1.0 || !s.is_finite() {
+        return decoded;
+    }
+    // Up to the pixel, past float noise (1.15 x 0.64 x 4000 is 2944).
+    let side = |v: f64| ((v * s - 1e-6).ceil() as u32).max(1);
+    (side(w), side(h))
+}
+
+/// What a push-in's cover crop is scaled to before it zooms: `frame`
+/// enlarged by as much of [`PUSH_IN`] as the crop of `picture` (its size
+/// before `rotate`) holds pixels for, each side rounded down to even.
+/// `frame` itself when the picture is no larger or its size is unknown
+/// (None), which is the push-in exactly as it was framed before.
+pub(crate) fn zoom_room(picture: Option<(u32, u32)>, rotate: u16, frame: (u32, u32)) -> (u32, u32) {
+    let Some((w, h)) = picture else {
+        return frame;
+    };
+    let (tw, th) = if rotate.is_multiple_of(180) {
+        (w, h)
+    } else {
+        (h, w)
+    };
+    let (fw, fh) = (f64::from(frame.0), f64::from(frame.1));
+    let crop_w = f64::from(tw).min(f64::from(th) * fw / fh);
+    let k = (crop_w / fw).clamp(1.0, PUSH_IN);
+    let even = |v: f64, at_least: u32| (((v / 2.0 + 1e-6).floor() as u32) * 2).max(at_least);
+    (even(fw * k, frame.0), even(fh * k, frame.1))
+}
+
+/// Where a render finds its photos' pictures.
+#[derive(Debug, Clone, Copy)]
+pub struct Photos<'a> {
+    /// The library, whose medium thumbnails a photo falls back to.
+    pub library_dir: &'a Path,
+    /// Decode the originals (every full render), or read the medium
+    /// thumbnail when one exists (half-resolution previews).
+    pub originals: bool,
+}
+
+/// What a segment's ffmpeg run reads for its slot.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Input {
+    pub path: PathBuf,
+    /// The picture's size in `path` (before [`Slot::rotate`]) when it was
+    /// decoded for this render; None when not known, where the slot is
+    /// framed from its file as it always was.
+    pub picture: Option<(u32, u32)>,
+}
+
+impl Input {
+    /// The slot's source, read as it is.
+    fn source(slot: &Slot) -> Input {
+        Input {
+            path: slot.source.clone(),
+            picture: None,
+        }
+    }
+}
+
+/// JPEG quality of a render's photo pictures: visually lossless after the
+/// downscale, and decoded quickly by ffmpeg, which decodes a looped still
+/// again for every frame it reads.
+const PICTURE_QUALITY: u8 = 95;
+
+/// What slot `i`'s segment reads at `frame`, with a note when the slot
+/// could not be read as asked. A video is its source. A photo is decoded
+/// from its original ([`eidetic_ingest::thumbnail::load_image_with_limits`]:
+/// upright, HEIC and DNG included), downscaled to [`picture_target`] and
+/// written as a JPEG at [`PICTURE_QUALITY`] to `photo_NNN.jpg` in `dir`,
+/// the render's work dir; a preview (`photos.originals` false) reads its
+/// medium thumbnail instead, when there is one. A project from before
+/// renders read originals, which names the medium thumbnail, reads it as
+/// it is. An original that is not a regular file or does not decode falls
+/// back to its medium thumbnail, or failing that to the source as it is,
+/// with a note naming the slot. Only a failed write is an error.
+pub(crate) fn slot_input(
+    slot: &Slot,
+    i: usize,
+    frame: (u32, u32),
+    photos: Photos<'_>,
+    dir: &Path,
+) -> Result<(Input, Option<String>)> {
+    if slot.kind == SlotKind::Video || legacy_thumbnail(&slot.source).is_some() {
+        return Ok((Input::source(slot), None));
+    }
+    let thumbnail = medium_thumbnail(&slot.source, photos.library_dir);
+    if !photos.originals
+        && let Some(path) = thumbnail.clone()
+    {
+        return Ok((
+            Input {
+                path,
+                picture: None,
+            },
+            None,
+        ));
+    }
+    let started = std::time::Instant::now();
+    let decoded = std::fs::metadata(&slot.source)
+        .map_err(|e| e.to_string())
+        .and_then(|m| {
+            m.is_file()
+                .then_some(())
+                .ok_or_else(|| "not a regular file".to_string())
+        })
+        .and_then(|()| {
+            eidetic_ingest::thumbnail::load_image_with_limits(&slot.source)
+                .map_err(|e| format!("{e:#}"))
+        });
+    let img = match decoded {
+        Ok(img) => img,
+        Err(why) => {
+            let n = i + 1;
+            let source = slot.source.display();
+            return Ok(match thumbnail {
+                Some(path) => {
+                    let note = format!(
+                        "slot {n}: its original {source} could not be decoded ({why}); rendered \
+                         from its medium thumbnail {}",
+                        path.display()
+                    );
+                    (
+                        Input {
+                            path,
+                            picture: None,
+                        },
+                        Some(note),
+                    )
+                }
+                None => (
+                    Input::source(slot),
+                    Some(format!(
+                        "slot {n}: its original {source} could not be decoded ({why}) and it \
+                         has no medium thumbnail; handed to ffmpeg as it is"
+                    )),
+                ),
+            });
+        }
+    };
+    let decoded_ms = started.elapsed().as_millis();
+    let rgb = img.into_rgb8();
+    let (tw, th) = picture_target(slot.kind, slot.rotate, rgb.dimensions(), frame);
+    let rgb = if (tw, th) == rgb.dimensions() {
+        rgb
+    } else {
+        image::imageops::resize(&rgb, tw, th, image::imageops::FilterType::Lanczos3)
+    };
+    let resized_ms = started.elapsed().as_millis();
+    let path = dir.join(format!("photo_{i:03}.jpg"));
+    let mut bytes = Vec::new();
+    rgb.write_with_encoder(image::codecs::jpeg::JpegEncoder::new_with_quality(
+        &mut bytes,
+        PICTURE_QUALITY,
+    ))
+    .with_context(|| format!("encode slot {}'s picture", i + 1))?;
+    std::fs::write(&path, &bytes).with_context(|| format!("write {}", path.display()))?;
+    tracing::debug!(
+        slot = i + 1,
+        decode_ms = decoded_ms,
+        resize_ms = resized_ms - decoded_ms,
+        total_ms = started.elapsed().as_millis(),
+        size = ?(tw, th),
+        "decoded a photo for the render"
+    );
+    Ok((
+        Input {
+            path,
+            picture: Some((tw, th)),
+        },
+        None,
+    ))
 }
 
 #[cfg(test)]
@@ -3709,7 +3963,7 @@ mod tests {
     fn plan_respects_target_duration() {
         // Ten strong photo hits at 3s each against a 10s target: 3 fit.
         let results: Vec<_> = (0..10).map(|_| hit(0.5, None, None)).collect();
-        let slots = plan(&results, 10.0, &lib(), &HashMap::new(), &Signals::default());
+        let slots = plan(&results, 10.0, &HashMap::new(), &Signals::default());
         assert_eq!(slots.len(), 3);
         assert!((total_secs(&slots) - 9.0).abs() < 1e-9);
     }
@@ -3717,28 +3971,28 @@ mod tests {
     #[test]
     fn plan_drops_weak_tail_even_with_room() {
         let results = vec![hit(0.5, None, None), hit(0.1, None, None)];
-        let slots = plan(&results, 60.0, &lib(), &HashMap::new(), &Signals::default());
+        let slots = plan(&results, 60.0, &HashMap::new(), &Signals::default());
         assert_eq!(slots.len(), 1, "0.1 < 35% of 0.5 is padding");
     }
 
     #[test]
     fn plan_drops_non_positive_scores() {
         let results = vec![hit(0.0, None, None), hit(-0.2, None, None)];
-        assert!(plan(&results, 30.0, &lib(), &HashMap::new(), &Signals::default()).is_empty());
+        assert!(plan(&results, 30.0, &HashMap::new(), &Signals::default()).is_empty());
     }
 
     #[test]
     fn video_clip_leads_into_the_moment_and_respects_bounds() {
         // Moment at 9s of a 10s video: start = 7.5, len clamped to 2.5.
         let results = vec![hit(0.5, Some(9.0), Some(10.0))];
-        let slots = plan(&results, 30.0, &lib(), &HashMap::new(), &Signals::default());
+        let slots = plan(&results, 30.0, &HashMap::new(), &Signals::default());
         assert_eq!(slots[0].kind, SlotKind::Video);
         assert!((slots[0].start - 7.5).abs() < 1e-9);
         assert!((slots[0].duration - 2.5).abs() < 1e-9);
 
         // Moment at 0.5s: lead-in clamps to the file start.
         let results = vec![hit(0.5, Some(0.5), Some(10.0))];
-        let slots = plan(&results, 30.0, &lib(), &HashMap::new(), &Signals::default());
+        let slots = plan(&results, 30.0, &HashMap::new(), &Signals::default());
         assert_eq!(slots[0].start, 0.0);
         assert!((slots[0].duration - 4.0).abs() < 1e-9);
     }
@@ -3749,7 +4003,6 @@ mod tests {
         let slots = plan(
             std::slice::from_ref(&r),
             30.0,
-            &lib(),
             &HashMap::new(),
             &Signals::default(),
         );
@@ -3760,26 +4013,32 @@ mod tests {
     }
 
     #[test]
-    fn photos_render_from_the_medium_thumbnail_when_present() {
+    fn photo_slots_name_their_original_and_the_planner_judges_the_thumbnail() {
         let hash = "ab".repeat(32);
         let mut thumbed = hit(0.5, None, None);
         thumbed.storage_path = PathBuf::from(format!("/lib/ab/ab/{hash}.heic"));
         thumbed.thumbnails_generated = true;
         let slots = plan(
-            &[thumbed],
+            std::slice::from_ref(&thumbed),
             30.0,
-            &lib(),
             &HashMap::new(),
             &Signals::default(),
         );
         assert_eq!(slots[0].kind, SlotKind::Photo);
-        let s = slots[0].source.to_str().unwrap();
-        assert!(s.contains(".thumbs/m/"), "expected thumb path, got {s}");
-        assert!(s.ends_with(".jpg"));
+        assert_eq!(slots[0].source, thumbed.storage_path);
+        // The sharpness gate and the fill judgement still read the thumbnail.
+        let judged = photo_thumbnail(&thumbed, &lib());
+        assert_eq!(
+            judged,
+            PathBuf::from(format!("/lib/.thumbs/m/ab/ab/{hash}.jpg"))
+        );
+        assert_eq!(legacy_thumbnail(&judged).map(|h| h.to_string()), Some(hash));
+        assert_eq!(legacy_thumbnail(&thumbed.storage_path), None);
 
-        // No thumbnail -> the original is used as-is.
+        // No thumbnail -> the original is judged too.
         let raw = hit(0.5, None, None);
-        let slots = plan(&[raw], 30.0, &lib(), &HashMap::new(), &Signals::default());
+        assert_eq!(photo_thumbnail(&raw, &lib()), PathBuf::from("/x"));
+        let slots = plan(&[raw], 30.0, &HashMap::new(), &Signals::default());
         assert_eq!(slots[0].source, PathBuf::from("/x"));
     }
 
@@ -3843,7 +4102,6 @@ mod tests {
                 prefs(Lean::Any, Transition::Whip { secs: 0.2 }),
             ],
             priority: &[1],
-            library_dir: &lib(),
             scenes: &HashMap::new(),
             focus: &HashMap::new(),
             signals: &Signals::default(),
@@ -3876,7 +4134,6 @@ mod tests {
                 pools: &[&pool],
                 prefs: &[prefs(faces, Transition::Cut)],
                 priority: &[],
-                library_dir: &lib(),
                 scenes: &HashMap::new(),
                 focus: &focus,
                 signals: &Signals::default(),
@@ -3904,7 +4161,6 @@ mod tests {
             pools: &[&a, &b],
             prefs: &[prefs(Lean::Any, Transition::Cut); 2],
             priority: &[],
-            library_dir: &lib(),
             scenes: &HashMap::new(),
             focus: &HashMap::new(),
             signals: &Signals::default(),
@@ -4079,7 +4335,6 @@ mod tests {
             pools: &[&pool],
             prefs: &[prefs(Lean::Any, Transition::Cut)],
             priority: &[],
-            library_dir: &lib(),
             scenes: &scenes,
             focus: &HashMap::new(),
             signals: &Signals::default(),
@@ -4383,7 +4638,6 @@ mod tests {
                 prefs(Lean::Any, Transition::Cut),
             ],
             priority: &[],
-            library_dir: &lib(),
             scenes: &HashMap::new(),
             focus: &HashMap::new(),
             signals: &s,
@@ -4420,7 +4674,6 @@ mod tests {
                         pools: &[pool],
                         prefs: &[prefs(Lean::Any, Transition::Cut)],
                         priority: &[],
-                        library_dir: &lib(),
                         scenes: &HashMap::new(),
                         focus: &focus,
                         signals: &Signals::default(),
@@ -4437,8 +4690,7 @@ mod tests {
 
                     let mut plain = Signals::default();
                     plain.judge_fill(pool, &sizes, fit, PORTRAIT, None);
-                    let mut slot =
-                        plan(pool, 30.0, &lib(), &HashMap::new(), &Signals::default()).remove(0);
+                    let mut slot = plan(pool, 30.0, &HashMap::new(), &Signals::default()).remove(0);
                     slot.geometry = Some(geometry((1920, 1080)));
                     assert_eq!(
                         fills_frame(&slot, fit, PORTRAIT),
@@ -4721,7 +4973,6 @@ mod tests {
             &results,
             &grid,
             20.0,
-            &lib(),
             &HashMap::new(),
             &HashMap::new(),
             &Signals::default(),
@@ -4746,7 +4997,6 @@ mod tests {
             &results,
             &grid,
             12.0,
-            &lib(),
             &HashMap::new(),
             &HashMap::new(),
             &Signals::default(),
@@ -4781,7 +5031,6 @@ mod tests {
             &results,
             &grid,
             12.0,
-            &lib(),
             &HashMap::new(),
             &HashMap::new(),
             &Signals::default(),
@@ -4812,7 +5061,6 @@ mod tests {
                 &results,
                 g,
                 10.0,
-                &lib(),
                 &HashMap::new(),
                 &HashMap::new(),
                 &Signals::default(),
@@ -4854,7 +5102,6 @@ mod tests {
                 &results,
                 g,
                 10.0,
-                &lib(),
                 &HashMap::new(),
                 &HashMap::new(),
                 &Signals::default(),
@@ -4885,7 +5132,6 @@ mod tests {
             &results,
             &grid,
             6.0,
-            &lib(),
             &HashMap::new(),
             &HashMap::new(),
             &Signals::default(),
@@ -4899,7 +5145,7 @@ mod tests {
         // Target shorter than the first segment still yields that segment.
         let results = vec![hit(0.5, Some(5.0), Some(60.0))];
         assert_eq!(
-            plan(&results, 1.0, &lib(), &HashMap::new(), &Signals::default()).len(),
+            plan(&results, 1.0, &HashMap::new(), &Signals::default()).len(),
             1
         );
     }
@@ -4934,7 +5180,6 @@ mod tests {
         let mut slots = plan(
             std::slice::from_ref(&r),
             30.0,
-            &lib(),
             &HashMap::new(),
             &Signals::default(),
         );
@@ -5067,13 +5312,12 @@ mod tests {
             let mut pool = hits.clone();
             pool.rotate_left(k);
             let want: Vec<_> = pool.iter().map(|h| h.id).collect();
-            let unsynced = plan(&pool, 30.0, &lib(), &HashMap::new(), &Signals::default());
+            let unsynced = plan(&pool, 30.0, &HashMap::new(), &Signals::default());
             assert_eq!(ids(&unsynced), want, "rotation {k} keeps its order");
             let synced = plan_synced(
                 &pool,
                 &grid_120bpm(30.0),
                 6.0,
-                &lib(),
                 &HashMap::new(),
                 &HashMap::new(),
                 &Signals::default(),
@@ -5096,7 +5340,7 @@ mod tests {
                 (Some(BEACH_AGAIN), None),
             ],
         );
-        let slots = plan(&pool, 6.0, &lib(), &HashMap::new(), &sig);
+        let slots = plan(&pool, 6.0, &HashMap::new(), &sig);
         assert_eq!(ids(&slots), vec![pool[0].id, pool[1].id]);
     }
 
@@ -5255,7 +5499,7 @@ mod tests {
                 (Some(FOREST), None),
             ],
         );
-        let slots = plan(&hits, 6.0, &lib(), &HashMap::new(), &sig);
+        let slots = plan(&hits, 6.0, &HashMap::new(), &sig);
         let ids: Vec<_> = slots.iter().map(|s| s.asset).collect();
         assert_eq!(
             ids,
@@ -5272,7 +5516,7 @@ mod tests {
                 (Some(FOREST), None),
             ],
         );
-        let slots = plan(&hits, 6.0, &lib(), &HashMap::new(), &sig);
+        let slots = plan(&hits, 6.0, &HashMap::new(), &sig);
         assert_eq!(slots[1].asset, hits[1].id);
     }
 
@@ -5280,7 +5524,7 @@ mod tests {
     fn scarcity_uses_the_repeat_and_says_so() {
         let hits = vec![hit(0.50, None, None), hit(0.49, None, None)];
         let sig = signals(&hits, &[(Some(BEACH), None), (Some(BEACH_AGAIN), None)]);
-        let mut slots = plan(&hits, 6.0, &lib(), &HashMap::new(), &sig);
+        let mut slots = plan(&hits, 6.0, &HashMap::new(), &sig);
         assert_eq!(slots.len(), 2, "a repeat beats a shorter reel");
         annotate(&mut slots, &sig);
         assert_eq!(similar_to(&slots, 1), Some(vec![1]));
@@ -5332,7 +5576,6 @@ mod tests {
             &hits,
             &hot_grid(),
             12.0,
-            &lib(),
             &HashMap::new(),
             &HashMap::new(),
             &sig,
@@ -5353,7 +5596,6 @@ mod tests {
             &hits,
             &hot_grid(),
             12.0,
-            &lib(),
             &HashMap::new(),
             &HashMap::new(),
             &sig,
@@ -5362,7 +5604,6 @@ mod tests {
             &hits,
             &hot_grid(),
             12.0,
-            &lib(),
             &HashMap::new(),
             &HashMap::new(),
             &Signals::default(),
@@ -5380,7 +5621,6 @@ mod tests {
             &hits,
             &grid_120bpm(30.0),
             12.0,
-            &lib(),
             &HashMap::new(),
             &HashMap::new(),
             &sig,
@@ -5395,7 +5635,7 @@ mod tests {
             hit(0.5, Some(5.0), Some(60.0)),
             hit(0.5, Some(9.0), Some(60.0)),
         ];
-        let mut slots = plan(&hits, 30.0, &lib(), &HashMap::new(), &Signals::default());
+        let mut slots = plan(&hits, 30.0, &HashMap::new(), &Signals::default());
         let motion = |id| {
             if id == hits[1].id { Some(0.0) } else { None }
         };
@@ -5481,6 +5721,567 @@ mod tests {
         Some(path)
     }
 
+    /// `jpeg` with an APP1 Exif segment carrying EXIF Orientation `o`,
+    /// spliced in after its SOI marker.
+    fn with_orientation(jpeg: &[u8], o: u16) -> Vec<u8> {
+        let mut tiff = b"II*\0".to_vec();
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&u32::from(o).to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        let mut app1 = vec![0xFF, 0xE1];
+        app1.extend_from_slice(&((2 + 6 + tiff.len()) as u16).to_be_bytes());
+        app1.extend_from_slice(b"Exif\0\0");
+        app1.extend_from_slice(&tiff);
+        let mut out = jpeg[..2].to_vec();
+        out.extend_from_slice(&app1);
+        out.extend_from_slice(&jpeg[2..]);
+        out
+    }
+
+    // -- photos at full resolution -------------------------------------------
+
+    /// ffmpeg's lavfi source `src`, one frame, written to `path` (a JPEG at
+    /// its best quality).
+    fn lavfi_still(ffmpeg: &Path, src: &str, path: &Path) {
+        subprocess::run(
+            Command::new(ffmpeg)
+                .args(["-y", "-v", "error", "-f", "lavfi", "-i", src])
+                .args(["-frames:v", "1", "-q:v", "1"])
+                .arg(path),
+            path,
+            Duration::from_secs(120),
+        )
+        .unwrap_or_else(|e| panic!("ffmpeg makes {}: {e:#}", path.display()));
+    }
+
+    /// A `w`x`h` picture of `cell`-pixel value noise, its top half tinted
+    /// red and its bottom half blue.
+    fn tinted_noise(w: u32, h: u32, cell: u32) -> String {
+        format!(
+            "nullsrc=s={}x{},format=gbrp,\
+             geq=r='if(lt(Y,H/2),150,30)+random(1)*75':g='random(2)*255':\
+             b='if(lt(Y,H/2),30,150)+random(3)*75',scale={w}:{h}:flags=neighbor",
+            w / cell,
+            h / cell
+        )
+    }
+
+    /// Store the JPEG at `jpeg` in `lib` as an original is stored
+    /// (`aa/bb/<hash>.jpg`), with EXIF Orientation `orientation`, and make
+    /// its thumbnails as import does. Returns the original's path.
+    fn store_photo(lib: &Path, jpeg: &Path, byte: u8, orientation: u16) -> PathBuf {
+        let hash = eidetic_core::Sha256::from_hex(&format!("{byte:02x}").repeat(32)).unwrap();
+        let hex = hash.to_string();
+        let original = lib
+            .join(&hex[..2])
+            .join(&hex[2..4])
+            .join(format!("{hex}.jpg"));
+        std::fs::create_dir_all(original.parent().unwrap()).unwrap();
+        let bytes = std::fs::read(jpeg).unwrap();
+        std::fs::write(&original, with_orientation(&bytes, orientation)).unwrap();
+        eidetic_ingest::thumbnail::generate_thumbnails(&original, &hash, lib).unwrap();
+        original
+    }
+
+    /// Frame `at` seconds into `video`, as RGB at `size`.
+    fn grab(ffmpeg: &Path, video: &Path, at: f64, (w, h): (u32, u32)) -> image::RgbImage {
+        let out = Command::new(ffmpeg)
+            .args(["-v", "error", "-ss", &format!("{at:.3}"), "-i"])
+            .arg(video)
+            .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        image::RgbImage::from_raw(w, h, out.stdout).expect("one frame of the asked size")
+    }
+
+    /// Laplacian variance of the luma of `frame`'s rows `rows`.
+    fn detail(frame: &image::RgbImage, rows: std::ops::Range<u32>) -> f64 {
+        let band =
+            image::imageops::crop_imm(frame, 0, rows.start, frame.width(), rows.len() as u32)
+                .to_image();
+        eidetic_ingest::sharpness::laplacian_variance(&image::imageops::grayscale(&band))
+    }
+
+    /// Mean red and blue of `frame`'s columns `cols`.
+    fn red_blue(frame: &image::RgbImage, cols: std::ops::Range<u32>) -> (f64, f64) {
+        let (mut r, mut b, mut n) = (0.0, 0.0, 0.0);
+        for y in 0..frame.height() {
+            for x in cols.clone() {
+                let p = frame.get_pixel(x, y);
+                r += f64::from(p[0]);
+                b += f64::from(p[2]);
+                n += 1.0;
+            }
+        }
+        (r / n, b / n)
+    }
+
+    /// Every file and directory under `dir` with its length and mtime.
+    fn snapshot(dir: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
+        let mut all = Vec::new();
+        let mut todo = vec![dir.to_path_buf()];
+        while let Some(d) = todo.pop() {
+            for e in std::fs::read_dir(&d).unwrap() {
+                let e = e.unwrap();
+                let m = e.metadata().unwrap();
+                if m.is_dir() {
+                    todo.push(e.path());
+                }
+                all.push((e.path(), m.len(), m.modified().unwrap()));
+            }
+        }
+        all.sort();
+        all
+    }
+
+    /// A Ken Burns photo and a scenic one, `secs` each, cut from `source`.
+    fn photo_pair(source: &Path, secs: f64) -> Vec<Slot> {
+        let photo = Slot {
+            duration: secs,
+            ..photo_slot(source.to_path_buf())
+        };
+        let scenic = Slot {
+            kind: SlotKind::PhotoScenic,
+            ..photo.clone()
+        };
+        vec![photo, scenic]
+    }
+
+    /// A 4000x3000 photo stored sideways (EXIF Orientation 6) renders into
+    /// a 1080x1920 reel from its original: both its push-in and its scenic
+    /// fit carry far more detail than the same cut rendered from its 1024 px
+    /// medium thumbnail, and it stands upright. The library is not touched.
+    ///
+    /// The thumbnail render scales a 576 px wide crop up 1.875x for the
+    /// push-in (and the scenic fit 1.4x), which leaves nothing above about
+    /// half of the output's Nyquist frequency; the 4 px noise of the
+    /// original lives mostly up there, and the Laplacian measures exactly
+    /// that band. Twice the thumbnail's variance leaves room for x264's
+    /// smoothing of fine noise; the ratios measured are printed.
+    #[test]
+    fn photos_render_from_their_original_at_full_detail_and_upright() {
+        let Some(ffmpeg) = eidetic_ingest::video::ffmpeg() else {
+            eprintln!("skipping: ffmpeg not installed");
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("library");
+        let fixture = tmp.path().join("noise.jpg");
+        lavfi_still(ffmpeg, &tinted_noise(4000, 3000, 4), &fixture);
+        let original = store_photo(&lib, &fixture, 0x5a, 6);
+        let thumbnail = medium_thumbnail(&original, &lib).expect("import made one");
+        let before = snapshot(&lib);
+        let cache = tempfile::tempdir().unwrap();
+        let size = (1080, 1920);
+        let render_from = |source: &Path, name: &str| {
+            let out = tmp.path().join(name);
+            let notes = render(
+                &photo_pair(source, 1.0),
+                &[],
+                &out,
+                size.0,
+                size.1,
+                Fit::Blur,
+                Look::Natural,
+                None,
+                &Publish::default(),
+                originals(&lib),
+                cache.path(),
+                cache.path(),
+                Engine::Ffmpeg,
+            )
+            .unwrap();
+            assert!(notes.is_empty(), "{notes:?}");
+            out
+        };
+        let full = render_from(&original, "full.mp4");
+        let thumbed = render_from(&thumbnail, "thumbnail.mp4");
+        assert_eq!(snapshot(&lib), before, "the render wrote in the library");
+
+        // Frame 0 of each slot. The scenic fit of the upright 3:4 picture
+        // is 1080x1440 from row 240; its band is measured inside that.
+        let (push, band) = (0..size.1, 300..1620);
+        for (at, rows, what) in [(0.0, push, "push-in"), (1.02, band, "scenic")] {
+            let sharp = detail(&grab(ffmpeg, &full, at, size), rows.clone());
+            let soft = detail(&grab(ffmpeg, &thumbed, at, size), rows);
+            eprintln!(
+                "{what}: original {sharp:.1}, thumbnail {soft:.1}, ratio {:.2}",
+                sharp / soft
+            );
+            assert!(sharp >= 2.0 * soft, "{what}: {sharp:.1} vs {soft:.1}");
+        }
+        // Upright: EXIF 6 turns the stored top (red) to the right. On its
+        // side the frame would split top and bottom instead.
+        for at in [0.0, 1.02] {
+            let frame = grab(ffmpeg, &full, at, size);
+            let (lr, lb) = red_blue(&frame, 0..360);
+            let (rr, rb) = red_blue(&frame, 720..1080);
+            assert!(
+                rr > rb + 40.0 && lb > lr + 40.0,
+                "{at} s: left {lr:.0}/{lb:.0}, right {rr:.0}/{rb:.0}"
+            );
+        }
+    }
+
+    /// The decoded picture is a downscaled, upright JPEG with no EXIF (so
+    /// ffmpeg, which turns JPEG stills by their EXIF, cannot turn it again),
+    /// in the work dir, sized for its framing: a push-in's cover crop
+    /// 1.15x the frame, a scenic fit the frame. Each decode is printed.
+    #[test]
+    fn a_photo_is_decoded_once_at_the_size_its_framing_needs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("library");
+        std::fs::create_dir_all(&lib).unwrap();
+        let src = tmp.path().join("big.jpg");
+        image::RgbImage::from_fn(2400, 1800, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 0])
+        })
+        .save(&src)
+        .unwrap();
+        let tagged = tmp.path().join("tagged.jpg");
+        std::fs::write(&tagged, with_orientation(&std::fs::read(&src).unwrap(), 6)).unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let slots = photo_pair(&tagged, 1.0);
+        let frame = (1080, 1920);
+        let started = std::time::Instant::now();
+        let (push, note) = slot_input(&slots[0], 0, frame, originals(&lib), work.path()).unwrap();
+        eprintln!("decode, resize and encode: {:?}", started.elapsed());
+        assert_eq!(note, None);
+        assert_eq!(push.path, work.path().join("photo_000.jpg"));
+        // Upright 1800x2400 under a 9:16 crop: 1.15 x 1920/2400 = 0.92.
+        assert_eq!(push.picture, Some((1656, 2208)));
+        assert_eq!(image::image_dimensions(&push.path).unwrap(), (1656, 2208));
+        assert_eq!(eidetic_core::exif::read_orientation(&push.path), None);
+        assert_eq!(zoom_room(push.picture, 0, frame), (1242, 2208));
+        let (scenic, _) = slot_input(&slots[1], 1, frame, originals(&lib), work.path()).unwrap();
+        // Fitted inside: 1080/1800 = 0.6.
+        assert_eq!(scenic.picture, Some((1080, 1440)));
+        assert_eq!(scenic.path, work.path().join("photo_001.jpg"));
+        assert!(snapshot(&lib).is_empty());
+        if let Some(ffprobe) = eidetic_ingest::video::ffprobe() {
+            let out = Command::new(ffprobe)
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "stream=pix_fmt,width,height",
+                ])
+                .args(["-of", "csv=p=0"])
+                .arg(&push.path)
+                .output()
+                .unwrap();
+            eprintln!("picture: {}", String::from_utf8_lossy(&out.stdout).trim());
+        }
+    }
+
+    #[test]
+    fn pictures_are_only_ever_downscaled_to_what_the_framing_needs() {
+        let portrait = (1080, 1920);
+        // A small original is left as it is, and frames as it always did.
+        for kind in [SlotKind::Photo, SlotKind::PhotoScenic] {
+            assert_eq!(picture_target(kind, 0, (400, 300), portrait), (400, 300));
+        }
+        assert_eq!(zoom_room(Some((400, 300)), 0, portrait), portrait);
+        assert_eq!(zoom_room(None, 0, portrait), portrait);
+        // 4000x3000 landscape into a portrait frame: its crop is 9:16 of the
+        // height, so the height sets the scale.
+        assert_eq!(
+            picture_target(SlotKind::Photo, 0, (4000, 3000), portrait),
+            (2944, 2208)
+        );
+        assert_eq!(zoom_room(Some((2944, 2208)), 0, portrait), (1242, 2208));
+        assert_eq!(
+            picture_target(SlotKind::PhotoScenic, 0, (4000, 3000), portrait),
+            (1080, 810)
+        );
+        // A quarter turn sizes the picture as it will stand.
+        assert_eq!(
+            picture_target(SlotKind::Photo, 90, (4000, 3000), portrait),
+            (2208, 1656)
+        );
+        assert_eq!(zoom_room(Some((2208, 1656)), 90, portrait), (1242, 2208));
+        // Room only for part of the push-in: what the crop holds.
+        assert_eq!(zoom_room(Some((1200, 2000)), 0, portrait), (1124, 2000));
+    }
+
+    /// The zoom room changes only the size the crop is scaled to: the
+    /// curve, its timing and its windows are today's filter, and with no
+    /// room it is today's filter exactly.
+    #[test]
+    fn the_push_in_keeps_its_motion_with_or_without_room() {
+        let today = "crop='min(iw,ih*360/640)':'min(ih,iw*640/360)':'(iw-ow)/2':'(ih-oh)/2',\
+                     scale=360:640,zoompan=z='min(zoom+0.003333,1.15)':\
+                     x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=90:s=360x640:fps=30";
+        assert_eq!(ken_burns_filter(360, 640, 3.0, 1.5, (360, 640)), today);
+        assert_eq!(
+            ken_burns_filter(360, 640, 3.0, 1.5, (414, 736)),
+            today.replace("scale=360:640", "scale=414:736")
+        );
+    }
+
+    /// The frames of slot `slots[0]`'s ProRes segment at `size`, read from
+    /// `input`, as luma.
+    fn segment_luma(
+        ffmpeg: &Path,
+        slots: &[Slot],
+        input: &Input,
+        size: (u32, u32),
+        dir: &Path,
+    ) -> Vec<image::GrayImage> {
+        let (seg, _) = prepare_segment(
+            ffmpeg,
+            slots,
+            0,
+            input,
+            None,
+            size,
+            Fit::Cover,
+            Look::Natural,
+            0.0,
+            false,
+            SegmentCodec::ProRes,
+            dir,
+        )
+        .unwrap();
+        let out = Command::new(ffmpeg)
+            .args(["-v", "error", "-i"])
+            .arg(&seg)
+            .args([
+                "-vf",
+                "scale=in_range=tv:out_range=pc,format=gray",
+                "-f",
+                "rawvideo",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+            .chunks_exact((size.0 * size.1) as usize)
+            .map(|f| image::GrayImage::from_raw(size.0, size.1, f.to_vec()).unwrap())
+            .collect()
+    }
+
+    /// With the room, the push-in's last frame keeps the detail of its
+    /// first; without it (today's filter on the same picture) the last
+    /// frame is the crop's centre upsampled 1.15x, which takes about
+    /// 1 - 1/1.15^2 of the Laplacian's variance off noise. 0.85 sits
+    /// between the two. And on a smooth picture, where a one-pixel shift
+    /// moves luma by about 6 levels, the first, middle and last frames of
+    /// both filters agree to under 2 levels: the framing is today's.
+    #[test]
+    fn the_push_in_never_upsamples_and_frames_as_before() {
+        let Some(ffmpeg) = eidetic_ingest::video::ffmpeg() else {
+            eprintln!("skipping: ffmpeg not installed");
+            return;
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let size = (540, 960);
+        let decode = |name: &str, src: &str| {
+            let file = tmp.path().join(name);
+            lavfi_still(ffmpeg, src, &file);
+            let slots = vec![Slot {
+                duration: 2.0,
+                ..photo_slot(file)
+            }];
+            let (input, _) =
+                slot_input(&slots[0], 0, size, originals(tmp.path()), tmp.path()).unwrap();
+            assert!(input.picture.is_some(), "{input:?}");
+            let today = Input {
+                picture: None,
+                ..input.clone()
+            };
+            (slots, input, today)
+        };
+        let (slots, input, today) = decode("noise.jpg", &tinted_noise(1600, 1200, 2));
+        let sharpness = |input: &Input| {
+            let frames = segment_luma(ffmpeg, &slots, input, size, tmp.path());
+            let l = |f: &image::GrayImage| eidetic_ingest::sharpness::laplacian_variance(f);
+            l(frames.last().unwrap()) / l(&frames[0])
+        };
+        let (kept, upsampled) = (sharpness(&input), sharpness(&today));
+        eprintln!("last/first frame detail: with room {kept:.3}, today {upsampled:.3}");
+        assert!(kept >= 0.85, "{kept:.3}");
+        assert!(upsampled < kept, "{upsampled:.3} vs {kept:.3}");
+
+        // Period 64 px, amplitude 100: about 10 levels a pixel at most.
+        let smooth = "nullsrc=s=1600x1200,format=gray,\
+                      geq=lum='128+50*sin(2*PI*X/64)+50*sin(2*PI*Y/64)'";
+        let (slots, input, today) = decode("smooth.jpg", smooth);
+        let new = segment_luma(ffmpeg, &slots, &input, size, tmp.path());
+        let old = segment_luma(ffmpeg, &slots, &today, size, tmp.path());
+        assert_eq!(new.len(), old.len());
+        for n in [0, new.len() / 2, new.len() - 1] {
+            let d = new[n]
+                .as_raw()
+                .iter()
+                .zip(old[n].as_raw())
+                .map(|(&a, &b)| f64::from(a.abs_diff(b)))
+                .sum::<f64>()
+                / new[n].as_raw().len() as f64;
+            eprintln!("frame {n}: mean |new - today| {d:.2} levels");
+            assert!(d < 2.0, "frame {n}: {d:.2}");
+        }
+    }
+
+    /// An original that is missing, or does not decode, renders from its
+    /// medium thumbnail with one note naming the slot; with no thumbnail
+    /// either, ffmpeg is handed the source and fails on the segment as
+    /// before.
+    #[test]
+    fn a_broken_original_falls_back_to_its_thumbnail_with_a_note() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = tmp.path().join("library");
+        let good = tmp.path().join("good.jpg");
+        image::RgbImage::from_pixel(64, 36, image::Rgb([200, 30, 30]))
+            .save(&good)
+            .unwrap();
+        let original = store_photo(&lib, &good, 0x77, 1);
+        let thumbnail = medium_thumbnail(&original, &lib).unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let slot = photo_slot(original.clone());
+
+        std::fs::write(&original, b"not a jpeg").unwrap();
+        let (input, note) = slot_input(&slot, 0, (64, 36), originals(&lib), work.path()).unwrap();
+        assert_eq!(
+            input,
+            Input {
+                path: thumbnail.clone(),
+                picture: None
+            }
+        );
+        let note = note.expect("a note");
+        assert!(note.starts_with("slot 1: its original"), "{note}");
+        assert!(note.contains(&thumbnail.display().to_string()), "{note}");
+
+        std::fs::remove_file(&original).unwrap();
+        let (input, note) = slot_input(&slot, 0, (64, 36), originals(&lib), work.path()).unwrap();
+        assert_eq!(input.path, thumbnail);
+        assert!(note.unwrap().starts_with("slot 1: its original"));
+
+        // A directory where the original was is not decoded either.
+        std::fs::create_dir(&original).unwrap();
+        let (input, note) = slot_input(&slot, 0, (64, 36), originals(&lib), work.path()).unwrap();
+        assert_eq!(input.path, thumbnail);
+        assert!(note.unwrap().contains("not a regular file"));
+        std::fs::remove_dir(&original).unwrap();
+
+        // A preview reads the thumbnail without trying the original.
+        let preview = Photos {
+            library_dir: &lib,
+            originals: false,
+        };
+        assert_eq!(
+            slot_input(&slot, 0, (64, 36), preview, work.path()).unwrap(),
+            (
+                Input {
+                    path: thumbnail.clone(),
+                    picture: None
+                },
+                None
+            )
+        );
+        // A project naming the thumbnail reads it as it is.
+        let legacy = photo_slot(thumbnail.clone());
+        assert_eq!(
+            slot_input(&legacy, 0, (64, 36), originals(&lib), work.path()).unwrap(),
+            (
+                Input {
+                    path: thumbnail.clone(),
+                    picture: None
+                },
+                None
+            )
+        );
+
+        let Some(_) = eidetic_ingest::video::ffmpeg() else {
+            eprintln!("skipping the render: ffmpeg not installed");
+            return;
+        };
+        let out = tmp.path().join("reel.mp4");
+        let cache = tempfile::tempdir().unwrap();
+        let notes = render(
+            &[slot],
+            &[],
+            &out,
+            64,
+            36,
+            Fit::Blur,
+            Look::Natural,
+            None,
+            &Publish::default(),
+            originals(&lib),
+            cache.path(),
+            cache.path(),
+            Engine::Ffmpeg,
+        )
+        .unwrap();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].starts_with("slot 1: its original"), "{notes:?}");
+        assert!(out.is_file());
+    }
+
+    /// A DNG renders from its full embedded preview, upright, not from the
+    /// 1024 px thumbnail.
+    #[test]
+    fn a_dng_original_renders_from_its_full_preview() {
+        let tmp = tempfile::tempdir().unwrap();
+        let jpeg = tmp.path().join("preview.jpg");
+        image::RgbImage::from_fn(1600, 1200, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, 9])
+        })
+        .save(&jpeg)
+        .unwrap();
+        let jpeg = std::fs::read(&jpeg).unwrap();
+        // One IFD: the preview as JPEG (Compression 7), Orientation 6.
+        let mut dng = b"II*\0".to_vec();
+        dng.extend_from_slice(&8u32.to_le_bytes());
+        let entries: [(u16, u16, u32); 6] = [
+            (256, 4, 1600),
+            (257, 4, 1200),
+            (259, 3, 7),
+            (274, 3, 6),
+            (513, 4, 8 + 2 + 6 * 12 + 4),
+            (514, 4, jpeg.len() as u32),
+        ];
+        dng.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, typ, value) in entries {
+            dng.extend_from_slice(&tag.to_le_bytes());
+            dng.extend_from_slice(&typ.to_le_bytes());
+            dng.extend_from_slice(&1u32.to_le_bytes());
+            dng.extend_from_slice(&value.to_le_bytes());
+        }
+        dng.extend_from_slice(&0u32.to_le_bytes());
+        dng.extend_from_slice(&jpeg);
+        let src = tmp.path().join("raw.dng");
+        std::fs::write(&src, dng).unwrap();
+
+        let slot = photo_slot(src);
+        let g = probe_geometry(&slot).unwrap();
+        assert_eq!(
+            (g.width, g.height, g.rotation_cw, g.rotation_applied),
+            (1200, 1600, Some(90), true)
+        );
+        let (input, note) =
+            slot_input(&slot, 0, (1080, 1920), originals(tmp.path()), tmp.path()).unwrap();
+        assert_eq!(note, None);
+        assert_eq!(input.picture, Some((1200, 1600)));
+        assert_eq!(image::image_dimensions(&input.path).unwrap(), (1200, 1600));
+    }
+
     fn photo_slot(source: PathBuf) -> Slot {
         Slot {
             asset: AssetId::new(),
@@ -5497,6 +6298,14 @@ mod tests {
             motion: None,
             geometry: None,
             near_duplicates: None,
+        }
+    }
+
+    /// Photos decoded from their originals, thumbnails looked up in `lib`.
+    fn originals(lib: &Path) -> Photos<'_> {
+        Photos {
+            library_dir: lib,
+            originals: true,
         }
     }
 
@@ -5538,6 +6347,7 @@ mod tests {
             Look::Natural,
             None,
             &untagged,
+            originals(cache.path()),
             cache.path(),
             cache.path(),
             Engine::Ffmpeg,
@@ -5580,6 +6390,7 @@ mod tests {
                 beats: None,
             }),
             &untagged,
+            originals(cache.path()),
             cache.path(),
             cache.path(),
             Engine::Ffmpeg,
@@ -5618,6 +6429,7 @@ mod tests {
                 beats: None,
             }),
             &untagged,
+            originals(cache.path()),
             cache.path(),
             cache.path(),
             Engine::Ffmpeg,
@@ -5650,6 +6462,7 @@ mod tests {
             Look::Natural,
             None,
             &vetoed,
+            originals(cache.path()),
             cache.path(),
             cache.path(),
             Engine::Ffmpeg,
@@ -5670,6 +6483,7 @@ mod tests {
             Look::Natural,
             None,
             &untagged,
+            originals(cache.path()),
             cache.path(),
             cache.path(),
             Engine::Ffmpeg,
@@ -5740,6 +6554,7 @@ mod tests {
                     beats: None,
                 }),
                 &tagged,
+                originals(cache.path()),
                 cache.path(),
                 cache.path(),
                 Engine::Ffmpeg,
@@ -5946,6 +6761,7 @@ mod tests {
                 Path::new("ffmpeg"),
                 &slots,
                 i,
+                &Input::source(&slots[i]),
                 probe,
                 (360, 640),
                 Fit::Cover,
@@ -5974,6 +6790,7 @@ mod tests {
             Path::new("ffmpeg"),
             &slots,
             2,
+            &Input::source(&slots[2]),
             Some(&probe),
             (360, 640),
             Fit::Cover,
@@ -6021,6 +6838,7 @@ mod tests {
                 Path::new("ffmpeg"),
                 &slots,
                 0,
+                &Input::source(&slots[0]),
                 Some(&sdr),
                 (360, 640),
                 Fit::Cover,
@@ -6137,6 +6955,7 @@ mod tests {
             ffmpeg,
             &slots,
             0,
+            &Input::source(&slots[0]),
             probe_video(&slots[0]).as_ref(),
             size,
             Fit::Cover,
@@ -6211,6 +7030,7 @@ mod tests {
             ffmpeg,
             &slots,
             1,
+            &Input::source(&slots[1]),
             probe_video(&slots[1]).as_ref(),
             (180, 320),
             Fit::Cover,
@@ -6227,6 +7047,7 @@ mod tests {
             ffmpeg,
             &slots,
             2,
+            &Input::source(&slots[1]),
             None,
             (180, 320),
             Fit::Cover,
@@ -6337,6 +7158,7 @@ mod tests {
                 Path::new("ffmpeg"),
                 &slots,
                 0,
+                &Input::source(&slots[0]),
                 Some(probe),
                 (180, 320),
                 Fit::Cover,
@@ -6359,41 +7181,57 @@ mod tests {
             return;
         };
         let ffmpeg = eidetic_ingest::video::ffmpeg().unwrap();
-        let (seg, _) = prepare_segment(
-            ffmpeg,
-            &[photo_slot(photo)],
+        let slots = [photo_slot(photo)];
+        // The PNG as ffmpeg reads it, and the JPEG picture a render decodes.
+        let decoded = slot_input(
+            &slots[0],
             0,
-            None,
             (64, 36),
-            Fit::Cover,
-            Look::Natural,
-            0.0,
-            false,
-            SegmentCodec::ProRes,
+            originals(media.path()),
             media.path(),
         )
-        .unwrap();
-        // Decoded with the BT.709 matrix named, not taken from the tags:
-        // pixels converted with BT.601 come back with green near 25.
-        let out = Command::new(ffmpeg)
-            .args(["-v", "error", "-i"])
-            .arg(&seg)
-            .args(["-frames:v", "1", "-vf"])
-            .arg("scale=in_color_matrix=bt709:in_range=tv,format=rgb24")
-            .args(["-f", "rawvideo", "-"])
-            .output()
+        .unwrap()
+        .0;
+        assert!(decoded.picture.is_some(), "{decoded:?}");
+        for input in [Input::source(&slots[0]), decoded] {
+            let (seg, _) = prepare_segment(
+                ffmpeg,
+                &slots,
+                0,
+                &input,
+                None,
+                (64, 36),
+                Fit::Cover,
+                Look::Natural,
+                0.0,
+                false,
+                SegmentCodec::ProRes,
+                media.path(),
+            )
             .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let at = (18 * 64 + 32) * 3;
-        let px = &out.stdout[at..at + 3];
-        assert!(
-            px[0] >= 240 && px[1] <= 12 && px[2] <= 12,
-            "red came out {px:?}"
-        );
+            // Decoded with the BT.709 matrix named, not taken from the tags:
+            // pixels converted with BT.601 come back with green near 25.
+            let out = Command::new(ffmpeg)
+                .args(["-v", "error", "-i"])
+                .arg(&seg)
+                .args(["-frames:v", "1", "-vf"])
+                .arg("scale=in_color_matrix=bt709:in_range=tv,format=rgb24")
+                .args(["-f", "rawvideo", "-"])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let at = (18 * 64 + 32) * 3;
+            let px = &out.stdout[at..at + 3];
+            assert!(
+                px[0] >= 240 && px[1] <= 12 && px[2] <= 12,
+                "red from {} came out {px:?}",
+                input.path.display()
+            );
+        }
     }
 
     #[test]
@@ -6522,6 +7360,7 @@ mod tests {
                 Look::Natural,
                 None,
                 publish,
+                originals(cache.path()),
                 cache.path(),
                 cache.path(),
                 Engine::Ffmpeg,
@@ -6593,6 +7432,7 @@ mod tests {
                 ffmpeg,
                 &slots,
                 0,
+                &Input::source(&slots[0]),
                 probe_video(&slots[0]).as_ref(),
                 (90, 160),
                 Fit::Cover,
@@ -6656,6 +7496,7 @@ mod tests {
                 Path::new("ffmpeg"),
                 &slots,
                 0,
+                &Input::source(&slots[0]),
                 Some(&probe),
                 (360, 640),
                 Fit::Cover,
@@ -6725,13 +7566,13 @@ mod tests {
     /// push over a hold that later shapes mostly hide.
     #[test]
     fn a_held_photo_pushes_in_at_its_plain_pace() {
-        let held = ken_burns_filter(360, 640, 2.5, 0.5);
+        let held = ken_burns_filter(360, 640, 2.5, 0.5, (360, 640));
         assert!(held.contains("zoom+0.010000,1.15"), "{held}");
         assert!(held.contains("d=75:"), "{held}");
         // A push longer than the output is cut to it.
         assert_eq!(
-            ken_burns_filter(360, 640, 0.5, 2.0),
-            ken_burns_filter(360, 640, 0.5, 0.5)
+            ken_burns_filter(360, 640, 0.5, 2.0, (360, 640)),
+            ken_burns_filter(360, 640, 0.5, 0.5, (360, 640))
         );
     }
 
@@ -7076,62 +7917,13 @@ mod tests {
             Duration::from_secs(60),
         )
         .expect("ffmpeg makes a ramp clip");
-        let slots = vec![Slot {
+        let video = vec![Slot {
             source: clip,
             duration: 1.0,
             ..video_at(AssetId::new(), 0.5)
         }];
         let size = (90, 160);
         let picks = [0, 7, 8, 29];
-        let (seen, got) = slot_frames(
-            ffmpeg,
-            &slots,
-            0,
-            Fit::Cover,
-            Look::Natural,
-            size,
-            &picks,
-            Vec::new(),
-            |seen: &mut Vec<usize>, n, frame: &image::RgbImage| {
-                seen.push(n);
-                Ok(ControlFlow::Continue(frame.clone().into_raw()))
-            },
-        )
-        .unwrap();
-        assert_eq!(seen, picks);
-
-        let (seg, _) = prepare_segment(
-            ffmpeg,
-            &slots,
-            0,
-            probe_video(&slots[0]).as_ref(),
-            size,
-            Fit::Cover,
-            Look::Natural,
-            0.0,
-            false,
-            SegmentCodec::ProRes,
-            media.path(),
-        )
-        .unwrap();
-        let out = Command::new(ffmpeg)
-            .args(["-v", "error", "-i"])
-            .arg(&seg)
-            .args([
-                "-vf",
-                "scale=in_color_matrix=bt709:in_range=tv,format=rgb24",
-            ])
-            .args(["-an", "-f", "rawvideo", "-"])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let bytes = (size.0 * size.1 * 3) as usize;
-        let rendered: Vec<&[u8]> = out.stdout.chunks_exact(bytes).collect();
-        assert!(rendered.len() >= 30, "{} frames", rendered.len());
         let diff = |a: &[u8], b: &[u8]| {
             a.iter()
                 .zip(b)
@@ -7139,20 +7931,103 @@ mod tests {
                 .sum::<f64>()
                 / a.len() as f64
         };
-        for (&n, frame) in picks.iter().zip(&got) {
-            let frame = frame.as_slice();
-            let nearest = (0..rendered.len())
-                .min_by(|&a, &b| diff(frame, rendered[a]).total_cmp(&diff(frame, rendered[b])))
+        // A photo pushing in, read from the picture a render decodes: its
+        // frames change too little to tell neighbours apart, so only their
+        // match with the segment's frames is checked.
+        let photo_file = media.path().join("photo.jpg");
+        image::RgbImage::from_fn(600, 400, |x, y| {
+            image::Rgb([(x % 256) as u8, (y % 256) as u8, ((x * y) % 251) as u8])
+        })
+        .save(&photo_file)
+        .unwrap();
+        let photo = vec![Slot {
+            duration: 1.0,
+            ..photo_slot(photo_file)
+        }];
+        let decoded = slot_input(&photo[0], 0, size, originals(media.path()), media.path())
+            .unwrap()
+            .0;
+        assert!(decoded.picture.is_some(), "{decoded:?}");
+        for (slots, input, distinct) in [
+            (&video, Input::source(&video[0]), true),
+            (&photo, decoded, false),
+        ] {
+            let (seen, got) = slot_frames(
+                ffmpeg,
+                slots,
+                0,
+                &input,
+                Fit::Cover,
+                Look::Natural,
+                size,
+                &picks,
+                Vec::new(),
+                |seen: &mut Vec<usize>, n, frame: &image::RgbImage| {
+                    seen.push(n);
+                    Ok(ControlFlow::Continue(frame.clone().into_raw()))
+                },
+            )
+            .unwrap();
+            assert_eq!(seen, picks);
+
+            let (seg, _) = prepare_segment(
+                ffmpeg,
+                slots,
+                0,
+                &input,
+                probe_video(&slots[0]).as_ref(),
+                size,
+                Fit::Cover,
+                Look::Natural,
+                0.0,
+                false,
+                SegmentCodec::ProRes,
+                media.path(),
+            )
+            .unwrap();
+            let out = Command::new(ffmpeg)
+                .args(["-v", "error", "-i"])
+                .arg(&seg)
+                .args([
+                    "-vf",
+                    "scale=in_color_matrix=bt709:in_range=tv,format=rgb24",
+                ])
+                .args(["-an", "-f", "rawvideo", "-"])
+                .output()
                 .unwrap();
-            assert_eq!(nearest, n, "frame {n} is the segment's frame {nearest}");
-            assert!(diff(frame, rendered[n]) < 2.0, "frame {n}");
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let bytes = (size.0 * size.1 * 3) as usize;
+            let rendered: Vec<&[u8]> = out.stdout.chunks_exact(bytes).collect();
+            assert!(rendered.len() >= 30, "{} frames", rendered.len());
+            for (&n, frame) in picks.iter().zip(&got) {
+                let frame = frame.as_slice();
+                if distinct {
+                    let nearest = (0..rendered.len())
+                        .min_by(|&a, &b| {
+                            diff(frame, rendered[a]).total_cmp(&diff(frame, rendered[b]))
+                        })
+                        .unwrap();
+                    assert_eq!(nearest, n, "frame {n} is the segment's frame {nearest}");
+                }
+                assert!(
+                    diff(frame, rendered[n]) < 2.0,
+                    "{}: frame {n}",
+                    input.path.display()
+                );
+            }
         }
 
         // A break keeps that frame's result and hands no later frame.
+        let slots = video;
         let (seen, got) = slot_frames(
             ffmpeg,
             &slots,
             0,
+            &Input::source(&slots[0]),
             Fit::Cover,
             Look::Natural,
             size,
@@ -7250,6 +8125,7 @@ mod tests {
                 ffmpeg,
                 slots,
                 0,
+                &Input::source(&slots[0]),
                 Fit::Cover,
                 Look::Natural,
                 size,
@@ -7348,6 +8224,7 @@ mod tests {
             ffmpeg,
             &slots,
             0,
+            &Input::source(&slots[0]),
             Fit::Cover,
             Look::Natural,
             size,
@@ -7517,6 +8394,7 @@ mod tests {
             ffmpeg,
             &slots,
             0,
+            &Input::source(&slots[0]),
             Fit::Cover,
             Look::Natural,
             (1080, 1920),
@@ -7555,6 +8433,7 @@ mod tests {
                 ffmpeg,
                 &slots,
                 0,
+                &Input::source(&slots[0]),
                 Fit::Cover,
                 Look::Natural,
                 size,

@@ -699,24 +699,18 @@ impl EideticMcp {
                 target.before_publish = Some(std::sync::Arc::new(check));
                 let engine = p.engine.unwrap_or_default();
                 let rendered_with = engine.resolve(&proj.effects)?;
-                let notes = project::render_project(
-                    &proj,
-                    &target,
-                    &self.config.paths.cache_dir,
-                    &self.config.paths.models_cache,
-                    engine,
-                )
-                .await
-                .map_err(|e| {
-                    if proj.effects.is_empty() {
-                        return e;
-                    }
-                    e.context(
-                        "the render failed and the project is unchanged; if an effect was \
+                let notes = project::render_project(&proj, &target, &self.config.paths, engine)
+                    .await
+                    .map_err(|e| {
+                        if proj.effects.is_empty() {
+                            return e;
+                        }
+                        e.context(
+                            "the render failed and the project is unchanged; if an effect was \
                          refused, remove it with edit_reel {\"op\": \"remove_effect\", \
                          \"effect\": N} (N as the error numbers it) and render again",
-                    )
-                })?;
+                        )
+                    })?;
                 let mut out = json!({
                     "output": target.path,
                     "size": format!("{}x{}", target.width, target.height),
