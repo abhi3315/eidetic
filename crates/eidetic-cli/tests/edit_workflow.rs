@@ -6714,13 +6714,13 @@ fn reel_edit_cli_swaps_an_exact_clip_and_slips_it() {
     assert_eq!(slot["filename"], json!("IMG_2201.MOV"));
 
     // Plain seconds read the same as m:ss.
-    let out = reel_edit(&["--swap", "4", "IMG_2201@2.5", "--dry-run"]);
+    let out = reel_edit(&["--swap", "4", "IMG_2201@3.5", "--dry-run"]);
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(saved(&project)["slots"][3]["start"], json!(2.5));
+    assert_eq!(saved(&project)["slots"][3]["start"], json!(3.5));
 
     let out = reel_edit(&["--swap", "4", "@1.5", "--dry-run"]);
     assert!(

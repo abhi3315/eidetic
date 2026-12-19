@@ -38,6 +38,8 @@ not invented.
 3. **Audit every slot** in the returned cut list:
    - A slot scoring far below its neighbours is filler the planner
      couldn't avoid — `search_library` for alternatives and `swap` it.
+     A score of 0 is not filler: it marks a clip placed by hand (an exact
+     swap, below). Pin it, don't swap it out as weak.
    - The same asset (or near-identical shots of the same scene) twice in a
      row reads as a stutter — swap one for variety.
    - Check `faces_in` on hero shots when the reel is about a person: the
@@ -60,13 +62,30 @@ not invented.
      with `rotate` (`degrees` 90 clockwise, -90 counter-clockwise, 180 for
      upside down) rather than swapping a good shot
      away; rotate after a swap in the same batch turns the new shot, and
-     a later swap of that slot resets the turn with the footage. The
+     a later swap to other footage resets the turn (a slip keeps it). The
      planner already turns clips whose content clearly looks sideways or
      upside down (`sideways.applied: true` in the cut list, `turn` 180 for
      upside down) and flags the doubtful
      ones (`applied: false`): look at those before turning them, and
      check an auto-turned clip too — detection is a zero-shot guess that
      misses some sideways clips and, rarely, picks the wrong way.
+   - **Exact swaps and slips.** When the human names a clip and a moment
+     ("IMG_2201 from 12 seconds"), don't search for it: an exact swap,
+     `{"op":"swap","slot":4,"asset":"IMG_2201","start":12.5}`, puts that
+     clip in the slot from that in-point. `asset` is an asset id, a hash
+     prefix of 8+ hex digits, a storage path or an original filename (any
+     case, extension optional); each slot's `filename`, `asset` and
+     `start` in the cut list are what to give back. `start` is seconds, 0
+     when left out, and photos take none. `start` alone,
+     `{"op":"swap","slot":4,"start":3.5}`, is a slip: the slot's own clip
+     from a new in-point, its turn, framing and score unchanged. Both keep
+     the slot's length and are refused, with the numbers, when it does not
+     fit (the refusal names the latest in-point). A name several assets
+     share takes the one inside the scope; otherwise the refusal lists
+     each candidate by id, date, place and length, so ask the human which
+     one. The pick is placed as asked: it is not screened for repeats and
+     may come from outside the scope (the notes say both), it scores 0,
+     and it is stood upright and framed like a planned shot.
    - A transition belongs to its shot and moves with it on reorder. To
      put a joint into a position the reorder *creates*, use two calls:
      `reorder [3, 1, 2]`, then `transition` slot 2 against the cut list
@@ -411,9 +430,10 @@ and meaning as `eidetic search`.
 Every search the plan makes uses the scope: the prompt's, each recipe
 section's (together with its own `kind` and `person`), the narration's. The
 project saves it; the cut list returns it as `scope` (the CLI prints a
-`Scope:` line under the cut list's title). A `swap` searches within it, so
-it can't bring in a shot from another year. No op changes it: to widen or
-move the window, plan a new reel.
+`Scope:` line under the cut list's title). A query `swap` searches within
+it, so it can't bring in a shot from another year; an exact swap places the
+clip it names even outside the scope, and the edit's notes say so. No op
+changes it: to widen or move the window, plan a new reel.
 
 A scope nothing in the library falls inside is refused naming it, before
 any model loads. A scope with too few shots plans like a small library
@@ -440,7 +460,8 @@ edges matter.
   two. Lead with a strong, legible shot — a face, an action, a vista; not
   a establishing shot that "builds up".
 - **Never end weak.** The last slot is the aftertaste. If the planner's
-  tail slot has the lowest score in the list, swap or drop it. Ending on
+  tail slot has the lowest score in the list, swap or drop it (unless its
+  score is 0: the human placed it by hand). Ending on
   the second-best shot of the reel is a classic move.
 - **Save the hero for the drop.** The planner already puts the best hit on
   the first beat of each high-energy section (with inferred downbeats, the
@@ -461,8 +482,9 @@ edges matter.
 - **Shot diversity beats score order.** Ten best-scoring hits of the same
   sunset make a worse reel than six sunsets, two faces and two wides. The
   planner already holds back near-duplicates (other files of a scene it
-  has placed) until nothing else is left, and swaps skip them the same
-  way. A non-empty `similar_to` means the library ran out of distinct
+  has placed) until nothing else is left, and query swaps skip them the
+  same way (an exact swap or a slip is placed as asked, and the notes say
+  when it repeats a slot). A non-empty `similar_to` means the library ran out of distinct
   shots for that prompt: swap with a more specific query ("kids running on
   the beach", not "beach" again) or drop the repeat.
 - **Motion belongs in the loud parts.** High-energy spans prefer videos
@@ -508,7 +530,7 @@ edges matter.
   Voiceover shots get the same treatment per narration span, but only
   among that span's relevant hits (the usual weak-tail floor): a repeat
   of the right scene beats a fresh but unrelated shot. `--variations`
-  keep their rotated shot order. Swaps try, in order: a new asset that
+  keep their rotated shot order. Query swaps try, in order: a new asset that
   repeats nothing, another scene of a video already in the reel, then a
   new file of a scene already placed. A retime moves a video slot's
   midpoint, so `motion` and `similar_to` are re-read for the new moment.

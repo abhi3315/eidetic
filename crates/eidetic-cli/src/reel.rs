@@ -161,8 +161,10 @@ pub struct Slot {
     /// or no embedding from the active model and no identical footage).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub near_duplicates: Option<Vec<SlotRef>>,
-    /// The asset's original filename, for the cut list only (the source is
-    /// named by its hash). None = not looked up yet (an older project file).
+    /// The asset's original filename, naming the slot's clip to people (the
+    /// cut list, edit messages, OTIO clip names); never used to read the
+    /// file, whose source is named by its hash. None = not looked up yet (an
+    /// older project file).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filename: Option<String>,
 }

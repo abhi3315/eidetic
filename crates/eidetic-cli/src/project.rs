@@ -2612,8 +2612,9 @@ pub enum EditOp {
     /// and/or a start, not both. Score 0 marks a clip placed by hand.
     Swap {
         slot: usize,
-        /// A fresh search within the project's scope, screened so it brings
-        /// in no repeat of a shot already in the reel.
+        /// A fresh search within the project's scope. It prefers shots that
+        /// repeat nothing already in the reel and falls back to a repeat,
+        /// which the cut list's similar_to then shows.
         query: Option<String>,
         /// An exact clip: its asset id, a hash prefix of 8+ hex digits, its
         /// storage path, or its original filename (any case, extension
@@ -2860,10 +2861,16 @@ fn clip_name(slot: &Slot) -> String {
         .unwrap_or_else(|| slot.source.display().to_string())
 }
 
-/// Refuse an in-point `start` from which slot `n`'s `span` seconds do not
-/// fit in the `media` seconds of the clip `name`, naming the latest
-/// in-point that does.
-fn check_fit(n: usize, name: &str, media: f64, span: f64, start: f64) -> Result<()> {
+/// The `media` seconds of the clip `name`, refusing an unknown length and
+/// an in-point `start` from which slot `n`'s `span` seconds do not fit
+/// (naming the latest in-point that does).
+fn check_fit(n: usize, name: &str, media: Option<f64>, span: f64, start: f64) -> Result<f64> {
+    let media = media.with_context(|| {
+        format!(
+            "swap {n}: the length of {name} is unknown (none stored, and its file could not be \
+             probed), so the in-point cannot be checked"
+        )
+    })?;
     anyhow::ensure!(
         media + 1e-6 >= span,
         "swap {n}: {name} is {media:.1} s long, shorter than slot {n}'s {span:.1} s; a swap \
@@ -2876,7 +2883,7 @@ fn check_fit(n: usize, name: &str, media: f64, span: f64, start: f64) -> Result<
         "swap {n}: in-point {start} s plus slot {n}'s {span:.1} s runs past the end of {name} \
          ({media:.1} s); the latest in-point is {latest:.1} s"
     );
-    Ok(())
+    Ok(media)
 }
 
 /// A video's length in seconds: the library's stored value, else probed
@@ -3041,15 +3048,8 @@ async fn exact_slot(
     let span = old.duration;
     let mut slot = if mime.starts_with("video/") {
         let t = start.unwrap_or(0.0);
-        let media = media_length(d.duration_secs, &d.storage_path)
-            .await?
-            .with_context(|| {
-                format!(
-                    "swap {n}: the length of {name} is unknown (none stored, and its file \
-                     could not be probed), so the in-point cannot be checked"
-                )
-            })?;
-        check_fit(n, &name, media, span, t)?;
+        let stored = media_length(d.duration_secs, &d.storage_path).await?;
+        let media = check_fit(n, &name, stored, span, t)?;
         // Framing reads a video's faces only for a hit with a moment.
         let r = SearchResult {
             frame_ts: Some(t),
@@ -3096,12 +3096,7 @@ async fn slip(slot: &mut Slot, i: usize, start: f64, repo: &AssetsRepo) -> Resul
         .context("failed to look up the slot's clip")?
         .and_then(|d| d.duration_secs);
     let name = clip_name(slot);
-    let media = media_length(stored, &slot.source).await?.with_context(|| {
-        format!(
-            "swap {n}: the length of {name} is unknown (none stored, and its file could \
-                 not be probed), so the in-point cannot be checked"
-        )
-    })?;
+    let media = media_length(stored, &slot.source).await?;
     check_fit(n, &name, media, slot.duration, start)?;
     eprintln!(
         "slot {n}: {name} from {} -> from {}",
@@ -3138,7 +3133,8 @@ async fn slip(slot: &mut Slot, i: usize, start: f64, repo: &AssetsRepo) -> Resul
 /// swaps before it. Every edit, even one with no ops, also points a photo slot
 /// that names its medium thumbnail (a project saved before renders read
 /// originals) back at its original, looked up by its asset, with a note;
-/// an effect that draws a cutout on such a slot is checked again.
+/// an effect that draws a cutout on such a slot is checked again, and names
+/// every slot saved without its original filename.
 pub async fn apply_ops(
     proj: &mut ReelProject,
     ops: &[EditOp],
@@ -3488,9 +3484,11 @@ pub async fn apply_ops(
     // A retime moves a video slot's midpoint — the moment its motion and
     // similar_to are read at — and a swap changes which shots repeat, so
     // either one re-annotates the whole list once, after the swaps. Finding
-    // a photo's original needs the library too.
+    // a photo's original needs the library too, as does naming a slot saved
+    // without its filename, when there is a library to ask.
     let reannotate = retimed_video || !swaps.is_empty();
-    let repo = if reannotate || !legacy.is_empty() {
+    let unnamed = proj.slots.iter().any(|s| s.filename.is_none()) && config.database_path.exists();
+    let repo = if reannotate || !legacy.is_empty() || unnamed {
         Some(AssetsRepo::new(
             eidetic_db::connect(config)
                 .await
@@ -7608,6 +7606,12 @@ mod tests {
                     "variations {variations}: {slots:?} (out {out}, manali {manali})"
                 );
                 assert_eq!(p.scope, goa_march());
+                // Each planned slot names its original.
+                let names = ["in1.jpg", "in2.jpg", "in3.jpg"];
+                for s in &p.slots {
+                    let k = inside.iter().position(|&a| a == s.asset).unwrap();
+                    assert_eq!(s.filename.as_deref(), Some(names[k]));
+                }
             }
         }
     }
@@ -8056,6 +8060,98 @@ mod tests {
         );
     }
 
+    /// An exact pick is read as a planned shot is: a clip detection calls
+    /// sideways is turned with its note, a video's framing follows its
+    /// faces at the in-point, and a photo with a face is framed on it.
+    #[tokio::test]
+    async fn an_exact_swap_stands_its_clip_upright_and_frames_its_faces() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let repo = AssetsRepo::new(eidetic_db::connect(&config).await.unwrap());
+        let (model_id, _) = eidetic_ml::active_model().unwrap();
+        let old = clips(&config, &[clip("0dd", "a/OLD.MOV", 20.0)]).await[0];
+        let video = insert_new(
+            &repo,
+            eidetic_db::NewAsset {
+                duration_secs: Some(20.0),
+                pixel_width: Some(1000),
+                ..new_asset(
+                    "ab".repeat(32),
+                    config.paths.library_dir.join("b/SIDE.MOV"),
+                    "video/quicktime",
+                )
+            },
+        )
+        .await;
+        // Clearly sideways, upright once turned counter-clockwise (the
+        // video thresholds base and so400m share).
+        let frames: Vec<eidetic_db::NewFrame> = [1.0, 5.0]
+            .into_iter()
+            .map(|ts_secs| eidetic_db::NewFrame {
+                ts_secs,
+                vector: vec![1.0, 0.0],
+                motion: None,
+                sideways: Some([0.012, 0.014, 0.004, -0.02]),
+            })
+            .collect();
+        repo.store_frame_embeddings(video, &frames, model_id)
+            .await
+            .unwrap();
+        let photo = insert_new(
+            &repo,
+            new_asset(
+                "cd".repeat(32),
+                config.paths.library_dir.join("c/face.heic"),
+                "image/heic",
+            ),
+        )
+        .await;
+        let faces = eidetic_db::FacesRepo::new(eidetic_db::connect(&config).await.unwrap());
+        for asset_id in [video, photo] {
+            let face = eidetic_db::NewFace {
+                asset_id,
+                bbox: (700.0, 100.0, 100.0, 100.0),
+                landmarks: [(750.0, 150.0); 5],
+                score: 0.9,
+                embedding: vec![0.0; 512],
+                ts_secs: (asset_id == video).then_some(2.0),
+            };
+            faces
+                .record_detection(asset_id, &[face], "test-detector", "test-embedder")
+                .await
+                .unwrap();
+        }
+
+        let mut p = cut(vec![turned_video(old, 4.0), photo_of(old)]);
+        edit(
+            &mut p,
+            &config,
+            serde_json::json!([
+                {"op": "swap", "slot": 1, "asset": "SIDE", "start": 2},
+                {"op": "swap", "slot": 2, "asset": "face"},
+            ]),
+        )
+        .await
+        .unwrap();
+        let s = &p.slots[0];
+        assert_eq!(
+            (s.rotate, s.sideways),
+            (
+                270,
+                Some(reel::SidewaysNote {
+                    turn_cw: 270,
+                    applied: true
+                })
+            )
+        );
+        assert!(
+            s.focus_x.is_some_and(|x| (x - 0.75).abs() < 1e-6),
+            "the face's centre, 750 of 1000 px: {:?}",
+            s.focus_x
+        );
+        assert_eq!(p.slots[1].kind, SlotKind::Photo, "framed on its face");
+    }
+
     /// The CLI's rule: `@TIME` is a slip, `CLIP@TIME` an exact clip, a
     /// word that names a clip an exact clip from 0, anything else a search.
     #[tokio::test]
@@ -8137,6 +8233,14 @@ mod tests {
                     place: "Manali",
                     ..clip("d2", "f/IMG_2201.MOV", 12.0)
                 },
+                Clip {
+                    video: false,
+                    ..clip("0b", "g/pier.heic", 0.0)
+                },
+                Clip {
+                    video: false,
+                    ..clip("0c", "h/pier.heic", 0.0)
+                },
             ],
         )
         .await;
@@ -8154,6 +8258,10 @@ mod tests {
             (
                 serde_json::json!({"asset": "beach", "start": 1}),
                 "swap 1: beach.heic is a photo; photos take no in-point",
+            ),
+            (
+                serde_json::json!({"asset": "pier", "start": 1}),
+                "swap 1: \"pier\" names only photos; photos take no in-point",
             ),
             (
                 serde_json::json!({"asset": "IMG_9999"}),
@@ -8356,6 +8464,15 @@ mod tests {
                     taken: "2024-01-21",
                     ..clip("f3", "g/IMG_4400.MOV", 20.0)
                 },
+                Clip {
+                    taken: "2024-03-10",
+                    ..clip("f4", "h/IMG_5500.MOV", 20.0)
+                },
+                Clip {
+                    taken: "2025-03-12",
+                    place: "Manali",
+                    ..clip("f5", "i/IMG_5500.MOV", 20.0)
+                },
             ],
         )
         .await;
@@ -8393,6 +8510,27 @@ mod tests {
         );
         assert!(err.contains(&ids[4].to_string()) && err.contains(&ids[5].to_string()));
         assert!(!err.contains(&ids[6].to_string()), "{err}");
+
+        // Several matches, none in the scope: every one is listed.
+        let err = edit(
+            &mut scoped(),
+            &config,
+            serde_json::json!([{"op": "swap", "slot": 1, "asset": "IMG_5500"}]),
+        )
+        .await
+        .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.contains(&format!(
+                "\"IMG_5500\" matches 2 clips, none of them within the scope ({})",
+                goa_march()
+            )),
+            "{err}"
+        );
+        assert!(
+            err.contains(&ids[7].to_string()) && err.contains(&ids[8].to_string()),
+            "{err}"
+        );
 
         let mut p = scoped();
         let notes = edit(

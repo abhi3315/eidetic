@@ -1592,6 +1592,15 @@ impl AssetsRepo {
     /// last extension (`img_2201` names `IMG_2201.MOV`, not
     /// `IMG_2201.edited.jpg`). Several can match; the caller picks.
     pub async fn find_assets(&self, needle: &str) -> crate::Result<Vec<AssetDetail>> {
+        // A hyphenated id that names an asset is a primary-key read, not the
+        // scan the other forms need. (Unhyphenated, it may be a hash prefix;
+        // naming nothing, it may still be a file's name.)
+        if needle.contains('-')
+            && let Ok(id) = uuid::Uuid::parse_str(needle)
+            && let Some(d) = self.fetch_by_id(AssetId::from(id)).await?
+        {
+            return Ok(vec![d]);
+        }
         let id = uuid::Uuid::parse_str(needle).ok().map(|u| u.to_string());
         let prefix = ((8..=64).contains(&needle.len())
             && needle.bytes().all(|b| b.is_ascii_hexdigit()))
