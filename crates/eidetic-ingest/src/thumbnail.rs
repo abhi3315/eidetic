@@ -124,42 +124,73 @@ pub fn generate_thumbnails_from_image(
     Ok(())
 }
 
-fn load_image_with_limits(path: &Path) -> Result<image::DynamicImage> {
-    crate::ensure_heic_registered();
-
-    let mut img = if eidetic_core::dng::is_dng_path(path) {
-        let bytes = eidetic_core::dng::extract_largest_jpeg_preview(path).map_err(Error::Dng)?;
-        let reader = image::ImageReader::new(Cursor::new(bytes))
-            .with_guessed_format()
-            .map_err(|source| Error::Io {
-                path: path.to_path_buf(),
-                source,
-            })?;
-        apply_limits_and_decode(reader, path)?
-    } else {
-        let reader = image::ImageReader::open(path).map_err(|source| Error::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        let reader = reader.with_guessed_format().map_err(|source| Error::Io {
-            path: path.to_path_buf(),
-            source,
-        })?;
-        apply_limits_and_decode(reader, path)?
-    };
-
-    // HEIC went through libheif which applied the irot transform already.
-    // Everything else (JPEG, DNG preview, PNG with EXIF, etc.) carries raw
-    // sensor-orientation pixels + an EXIF Orientation tag; rotate to match.
-    if !eidetic_core::exif::is_heic_path(path)
-        && let Some(orient) = eidetic_core::exif::read_orientation(path)
-        && let Some(transform) = image::metadata::Orientation::from_exif(orient)
-        && transform != image::metadata::Orientation::NoTransforms
-    {
+/// Decode the photo at `path` upright: HEIC through the libheif hook (which
+/// applies `irot` itself), DNG from its largest embedded JPEG preview, and
+/// anything else through the `image` crate, then turned by its EXIF
+/// Orientation. Bounded to 512 MB of allocation and 16384 px a side. The
+/// one photo decoder thumbnails and reel renders share, so a render's
+/// picture is upright exactly as the thumbnail is.
+pub fn load_image_with_limits(path: &Path) -> Result<image::DynamicImage> {
+    let mut img = apply_limits_and_decode(photo_reader(path)?, path)?;
+    if let Some(transform) = exif_transform(path) {
         img.apply_orientation(transform);
     }
-
     Ok(img)
+}
+
+/// The size [`load_image_with_limits`] decodes `path` to, from the image
+/// header (a DNG's whole embedded preview is read to reach its header).
+pub fn upright_dimensions(path: &Path) -> Result<(u32, u32)> {
+    let (w, h) = photo_reader(path)?
+        .into_dimensions()
+        .map_err(|source| Error::ImageDecode {
+            path: path.to_path_buf(),
+            source,
+        })?;
+    let turned = exif_transform(path).is_some_and(|t| {
+        use image::metadata::Orientation::*;
+        matches!(t, Rotate90 | Rotate270 | Rotate90FlipH | Rotate270FlipH)
+    });
+    Ok(if turned { (h, w) } else { (w, h) })
+}
+
+/// The reader [`load_image_with_limits`] decodes from: a DNG's largest
+/// JPEG preview, else the file itself (its format named by its extension,
+/// as `ImageReader::open` does), the format then guessed from the bytes.
+fn photo_reader(path: &Path) -> Result<image::ImageReader<std::io::BufReader<Box<dyn ReadSeek>>>> {
+    crate::ensure_heic_registered();
+    let io = |source| Error::Io {
+        path: path.to_path_buf(),
+        source,
+    };
+    let reader = if eidetic_core::dng::is_dng_path(path) {
+        let bytes = eidetic_core::dng::extract_largest_jpeg_preview(path).map_err(Error::Dng)?;
+        let inner: Box<dyn ReadSeek> = Box::new(Cursor::new(bytes));
+        image::ImageReader::new(std::io::BufReader::new(inner))
+    } else {
+        let inner: Box<dyn ReadSeek> = Box::new(std::fs::File::open(path).map_err(io)?);
+        let mut reader = image::ImageReader::new(std::io::BufReader::new(inner));
+        if let Ok(format) = image::ImageFormat::from_path(path) {
+            reader.set_format(format);
+        }
+        reader
+    };
+    reader.with_guessed_format().map_err(io)
+}
+
+trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
+
+/// The turn `path`'s EXIF Orientation asks for, None when it asks for none.
+/// HEIC is skipped: libheif already applied its `irot`. Everything else
+/// (JPEG, DNG preview, PNG with EXIF) carries the sensor's pixels.
+fn exif_transform(path: &Path) -> Option<image::metadata::Orientation> {
+    if eidetic_core::exif::is_heic_path(path) {
+        return None;
+    }
+    let transform =
+        image::metadata::Orientation::from_exif(eidetic_core::exif::read_orientation(path)?)?;
+    (transform != image::metadata::Orientation::NoTransforms).then_some(transform)
 }
 
 fn apply_limits_and_decode<R: Read + Seek + std::io::BufRead>(
@@ -330,5 +361,90 @@ mod tests {
         let img = load_image_with_limits(&src).expect("decode synthetic HEIC");
         assert_eq!(img.width(), 64);
         assert_eq!(img.height(), 32);
+    }
+
+    /// A HEIC larger than the medium thumbnail decodes at its own size, and
+    /// its header says so.
+    #[test]
+    #[cfg(feature = "heic")]
+    fn a_large_heic_decodes_at_full_size() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let src = make_synthetic_heic(tmp.path(), 1600, 1200);
+        let img = load_image_with_limits(&src).expect("decode synthetic HEIC");
+        assert_eq!((img.width(), img.height()), (1600, 1200));
+        assert_eq!(upright_dimensions(&src).expect("header"), (1600, 1200));
+    }
+
+    /// A minimal little-endian DNG: one IFD declaring `jpeg` as its JPEG
+    /// preview, with EXIF Orientation `orientation`.
+    fn dng_wrapping(jpeg: &[u8], (w, h): (u32, u32), orientation: u16) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(b"II");
+        b.extend_from_slice(&42u16.to_le_bytes());
+        b.extend_from_slice(&8u32.to_le_bytes());
+        let entries: [(u16, u16, u32); 6] = [
+            (256, 4, w),                      // ImageWidth
+            (257, 4, h),                      // ImageLength
+            (259, 3, 7),                      // Compression = JPEG
+            (274, 3, u32::from(orientation)), // Orientation
+            (513, 4, 8 + 2 + 6 * 12 + 4),     // JPEGInterchangeFormat
+            (514, 4, jpeg.len() as u32),      // JPEGInterchangeFormatLength
+        ];
+        b.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        for (tag, typ, value) in entries {
+            b.extend_from_slice(&tag.to_le_bytes());
+            b.extend_from_slice(&typ.to_le_bytes());
+            b.extend_from_slice(&1u32.to_le_bytes());
+            b.extend_from_slice(&value.to_le_bytes());
+        }
+        b.extend_from_slice(&0u32.to_le_bytes());
+        b.extend_from_slice(jpeg);
+        b
+    }
+
+    /// A DNG decodes from its full embedded preview, turned upright by its
+    /// Orientation, and its header size is the upright one.
+    #[test]
+    fn a_dng_decodes_its_preview_upright_at_full_size() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let jpeg = std::fs::read(make_real_jpeg(tmp.path(), 1600, 1200)).expect("read jpeg");
+        let src = tmp.path().join("raw.dng");
+        std::fs::write(&src, dng_wrapping(&jpeg, (1600, 1200), 6)).expect("write dng");
+
+        let img = load_image_with_limits(&src).expect("decode DNG preview");
+        assert_eq!((img.width(), img.height()), (1200, 1600));
+        assert_eq!(upright_dimensions(&src).expect("header"), (1200, 1600));
+    }
+
+    /// The header size follows the EXIF Orientation as the decode does, for
+    /// each of the eight: 5 to 8 turn the picture a quarter, 1 to 4 do not.
+    #[test]
+    fn upright_dimensions_match_the_decode() {
+        let tmp = tempfile::tempdir().expect("tmpdir");
+        let src = make_real_jpeg(tmp.path(), 320, 200);
+        assert_eq!(upright_dimensions(&src).expect("header"), (320, 200));
+        let img = load_image_with_limits(&src).expect("decode");
+        assert_eq!((img.width(), img.height()), (320, 200));
+        assert!(upright_dimensions(&tmp.path().join("missing.jpg")).is_err());
+
+        let jpeg = std::fs::read(&src).expect("read jpeg");
+        for orientation in 1..=8u16 {
+            let tagged = tmp.path().join(format!("o{orientation}.dng"));
+            std::fs::write(&tagged, dng_wrapping(&jpeg, (320, 200), orientation))
+                .expect("write dng");
+            let img = load_image_with_limits(&tagged).expect("decode");
+            let header = upright_dimensions(&tagged).expect("header");
+            assert_eq!(
+                header,
+                (img.width(), img.height()),
+                "orientation {orientation}"
+            );
+            let turned = orientation >= 5;
+            assert_eq!(
+                header,
+                if turned { (200, 320) } else { (320, 200) },
+                "orientation {orientation}"
+            );
+        }
     }
 }

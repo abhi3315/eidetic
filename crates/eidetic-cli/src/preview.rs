@@ -1,16 +1,18 @@
 //! Contact sheets of a reel's cut list — the agent gets eyes
 //! (goals-v0.9.md phase 1).
 //!
-//! One tile per slot: the midpoint frame of a video slot's span, or the
-//! photo itself, fitted into the project's frame shape the way the render
-//! fits it, with the slot number, duration and incoming transition drawn
-//! underneath. Every tile is decoded by ffmpeg — the same decoder, display
-//! rotation and framing filters the render uses — so a tile shows what the
+//! One tile per slot: the midpoint frame of a video slot's span, or a
+//! photo's medium thumbnail (the slot's source when it has none), fitted
+//! into the project's frame shape the way the render fits it, with the slot
+//! number, duration and incoming transition drawn underneath. Tiles are cut
+//! by ffmpeg with the render's rotation and framing filters. A video tile
+//! is decoded as the render decodes it; a photo's thumbnail was made upright
+//! by the decoder the render runs on its original. So a tile shows what the
 //! reel will, sideways clips included.
 //!
 //! Everything is bounded because the input is an arbitrary project file:
-//! the project read is bounded by `ReelProject::load_untrusted`, only
-//! sources that resolve to regular files inside the library are decoded
+//! the project read is bounded by `ReelProject::load_untrusted`, only tile
+//! files that resolve to regular files inside the library are decoded
 //! (one outside it refuses the whole project — see [`library_sources`]), at most
 //! [`MAX_TILES`] slots per sheet, tiles at most [`TILE_EDGE`] px, sources over [`MAX_SOURCE_PIXELS`] refused by the
 //! decoder, every ffmpeg buffer capped by `-max_alloc` (the framing filters
@@ -117,10 +119,12 @@ pub fn tile_timestamp(n: usize, slot: &Slot) -> Result<f64> {
     }
 }
 
-/// Every slot's source, resolved (symlinks and `..` followed), if each one
-/// is a regular file inside `library_dir`; any other source refuses the
-/// whole project, whichever page is asked for. Both sides are resolved, so
-/// a library directory reached through a symlink still matches.
+/// The file each slot's tile is grabbed from — a photo's medium thumbnail
+/// when it has one, else the slot's source — resolved (symlinks and `..`
+/// followed), if each one is a regular file inside `library_dir`; any
+/// other file refuses the whole project, whichever page is asked for. Both
+/// sides are resolved, so a library directory reached through a symlink
+/// still matches.
 ///
 /// Hard links and a path component swapped after this check are not
 /// caught; only someone who can already write to the library can do either.
@@ -137,15 +141,22 @@ fn library_sources(slots: &[Slot], library_dir: &Path) -> Result<Vec<PathBuf>> {
         .enumerate()
         .map(|(i, slot)| {
             let n = i + 1;
-            let real = match std::fs::canonicalize(&slot.source) {
+            let tile = match slot.kind {
+                SlotKind::Video => None,
+                SlotKind::Photo | SlotKind::PhotoScenic => {
+                    reel::medium_thumbnail(&slot.source, library_dir)
+                }
+            };
+            let file = tile.as_ref().unwrap_or(&slot.source);
+            let real = match std::fs::canonicalize(file) {
                 Ok(real) => real,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(
                     "slot {n}'s source is missing: {} — swap or drop the slot",
-                    slot.source.display()
+                    file.display()
                 ),
                 Err(e) => bail!(
                     "slot {n}'s source cannot be resolved ({e}): {}",
-                    slot.source.display()
+                    file.display()
                 ),
             };
             ensure!(
@@ -153,13 +164,13 @@ fn library_sources(slots: &[Slot], library_dir: &Path) -> Result<Vec<PathBuf>> {
                 "slot {n}'s source is outside the library ({}): {} — preview_sheet only shows \
                  files from the library; swap the slot or re-plan with create_reel",
                 root.display(),
-                slot.source.display()
+                file.display()
             );
             // Directories and FIFOs would fail or block the decoder.
             ensure!(
                 std::fs::metadata(&real).is_ok_and(|m| m.is_file()),
                 "slot {n}'s source is not a regular file: {} — swap or drop the slot",
-                slot.source.display()
+                file.display()
             );
             Ok(real)
         })
@@ -167,9 +178,9 @@ fn library_sources(slots: &[Slot], library_dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// Build the sheet for slots `first..` (1-based) of `proj`, at most
-/// [`MAX_TILES`] of them. Every slot's source must lie inside
-/// `library_dir` (see [`library_sources`]), which is checked before ffmpeg
-/// is even looked up.
+/// [`MAX_TILES`] of them. Every slot's tile file (a photo's medium
+/// thumbnail, else the slot's source) must lie inside `library_dir` (see
+/// [`library_sources`]), which is checked before ffmpeg is even looked up.
 pub async fn contact_sheet(
     proj: &ReelProject,
     first: usize,
@@ -573,26 +584,32 @@ mod tests {
             stored(&lib, 0xcd, "png", false, true),
             stored(&lib, 0xef, "png", false, false),
         ];
-        let slots = reel::plan(
-            &hits,
-            60.0,
-            &lib,
-            &HashMap::new(),
-            &reel::Signals::default(),
-        );
+        let slots = reel::plan(&hits, 60.0, &HashMap::new(), &reel::Signals::default());
         assert_eq!(slots.len(), 3);
-        // One slot reads a thumbnail, one an original photo, one a video.
-        assert!(
-            slots
-                .iter()
-                .any(|s| s.source.starts_with(lib.join(".thumbs")))
-        );
+        // Every slot names its original; the thumbnailed photo's tile is
+        // grabbed from its medium thumbnail, the other photo's from itself.
         let real_lib = std::fs::canonicalize(&lib).unwrap();
-        let want: Vec<PathBuf> = slots
-            .iter()
-            .map(|s| std::fs::canonicalize(&s.source).unwrap())
-            .collect();
-        assert_eq!(library_sources(&slots, &lib).unwrap(), want);
+        let thumb = |r: &SearchResult| reel::photo_thumbnail(r, &lib);
+        let want: Vec<PathBuf> = [
+            hits[0].storage_path.clone(),
+            thumb(&hits[1]),
+            thumb(&hits[2]),
+        ]
+        .iter()
+        .map(|p| std::fs::canonicalize(p).unwrap())
+        .collect();
+        assert!(want[1].starts_with(real_lib.join(".thumbs")));
+        assert_eq!(
+            want[2],
+            std::fs::canonicalize(&hits[2].storage_path).unwrap()
+        );
+        let by_hit = |slots: &[Slot]| {
+            let got = library_sources(slots, &lib).unwrap();
+            hits.iter()
+                .map(|h| got[slots.iter().position(|s| s.asset == h.id).unwrap()].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(by_hit(&slots), want);
         assert!(want.iter().all(|p| p.starts_with(&real_lib)));
 
         // The same library reached through a symlinked directory, with the
@@ -601,17 +618,40 @@ mod tests {
         {
             let link = dir.path().join("library-link");
             std::os::unix::fs::symlink(&lib, &link).unwrap();
-            assert_eq!(library_sources(&slots, &link).unwrap(), want);
-            let via_link = reel::plan(
-                &hits,
-                60.0,
-                &link,
-                &HashMap::new(),
-                &reel::Signals::default(),
-            );
-            assert_eq!(library_sources(&via_link, &link).unwrap(), want);
-            assert_eq!(library_sources(&via_link, &lib).unwrap(), want);
+            let mut via_link = slots.clone();
+            for s in &mut via_link {
+                s.source = link.join(s.source.strip_prefix(&lib).unwrap());
+            }
+            for (spelled, root) in [(&slots, &link), (&via_link, &link), (&via_link, &lib)] {
+                let got = library_sources(spelled, root).unwrap();
+                assert_eq!(got, library_sources(&slots, &lib).unwrap());
+            }
+            assert_eq!(by_hit(&via_link), want);
         }
+    }
+
+    /// A photo's medium thumbnail is checked as its tile's file: one that
+    /// is a symlink out of the library refuses the project.
+    #[cfg(unix)]
+    #[test]
+    fn a_thumbnail_linked_out_of_the_library_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = dir.path().join("library");
+        let hit = stored(&lib, 0xcd, "png", false, false);
+        let thumb = reel::photo_thumbnail(
+            &SearchResult {
+                thumbnails_generated: true,
+                ..hit.clone()
+            },
+            &lib,
+        );
+        let secret = dir.path().join("secret.jpg");
+        std::fs::write(&secret, b"TOP SECRET").unwrap();
+        std::fs::create_dir_all(thumb.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&secret, &thumb).unwrap();
+        let slots = reel::plan(&[hit], 60.0, &HashMap::new(), &reel::Signals::default());
+        let err = library_sources(&slots, &lib).unwrap_err().to_string();
+        assert!(err.contains("outside the library"), "{err}");
     }
 
     #[test]

@@ -699,24 +699,18 @@ impl EideticMcp {
                 target.before_publish = Some(std::sync::Arc::new(check));
                 let engine = p.engine.unwrap_or_default();
                 let rendered_with = engine.resolve(&proj.effects)?;
-                let notes = project::render_project(
-                    &proj,
-                    &target,
-                    &self.config.paths.cache_dir,
-                    &self.config.paths.models_cache,
-                    engine,
-                )
-                .await
-                .map_err(|e| {
-                    if proj.effects.is_empty() {
-                        return e;
-                    }
-                    e.context(
-                        "the render failed and the project is unchanged; if an effect was \
+                let notes = project::render_project(&proj, &target, &self.config.paths, engine)
+                    .await
+                    .map_err(|e| {
+                        if proj.effects.is_empty() {
+                            return e;
+                        }
+                        e.context(
+                            "the render failed and the project is unchanged; if an effect was \
                          refused, remove it with edit_reel {\"op\": \"remove_effect\", \
                          \"effect\": N} (N as the error numbers it) and render again",
-                    )
-                })?;
+                        )
+                    })?;
                 let mut out = json!({
                     "output": target.path,
                     "size": format!("{}x{}", target.width, target.height),
@@ -777,7 +771,7 @@ impl EideticMcp {
         description = "PRIVACY OPT-IN: available only when the operator started the server with `eidetic mcp --allow-previews`; otherwise it is refused and nothing is read. \
             Returns a JPEG contact sheet of a reel project so you can judge the cut with your own vision: one tile per slot (the midpoint frame of a video slot's span, or the photo), framed and rotated the way the render frames it, labelled with slot number, duration and incoming transition (OPEN on slot 1). \
             These are real frames from the user's library; with a cloud client they are sent to its provider. \
-            Every slot source must resolve to a regular file inside the library directory: a project naming any other file (an absolute path elsewhere, a `..` escape, or a symlink out of the library) is refused before anything is decoded, and the error names the slot. \
+            Every tile's file (a photo's medium thumbnail, found by the hash its source names, else the slot's source) must resolve to a regular file inside the library directory: a project leading to any other file (an absolute path elsewhere, a `..` escape, or a symlink out of the library) is refused before anything is decoded, and the error names the slot. \
             At most 24 slots per sheet (page with first); tiles are at most 320px on the long edge. \
             A text block with the per-tile timestamps comes first, so clients that cannot show images still get the metadata. \
             Reads only: the project file and any rendered video are left untouched, and no sheet file is written."

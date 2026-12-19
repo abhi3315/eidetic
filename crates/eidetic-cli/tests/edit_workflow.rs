@@ -6364,3 +6364,208 @@ fn edit_reel_swaps_within_the_saved_scope() {
     drop(mcp);
     assert_no_model_touched(dir);
 }
+
+// ---------------------------------------------------------------------------
+// Photos at full resolution
+// ---------------------------------------------------------------------------
+
+/// Every entry under `dir` with its length and mtime.
+fn tree(dir: &Path) -> Vec<(PathBuf, u64, std::time::SystemTime)> {
+    let mut all = Vec::new();
+    let mut todo = vec![dir.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        for e in std::fs::read_dir(&d).unwrap() {
+            let e = e.unwrap();
+            let m = e.metadata().unwrap();
+            if m.is_dir() {
+                todo.push(e.path());
+            }
+            all.push((e.path(), m.len(), m.modified().unwrap()));
+        }
+    }
+    all.sort();
+    all
+}
+
+/// Laplacian variance of the luma of `video`'s first frame.
+fn first_frame_detail(video: &Path) -> f64 {
+    let (w, h) = size_of(video);
+    let out = Command::new(eidetic_ingest::video::ffmpeg().unwrap())
+        .args(["-v", "error", "-i"])
+        .arg(video)
+        .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+        .output()
+        .unwrap();
+    let luma = image::GrayImage::from_raw(w as u32, h as u32, out.stdout).expect("one frame");
+    eidetic_ingest::sharpness::laplacian_variance(&luma)
+}
+
+/// A project saved before renders read originals names a photo's medium
+/// thumbnail as its source. `reel edit` points the slot back at the
+/// original of its asset, says so, saves it and renders from it: the frame
+/// carries far more detail than the same project rendered from the
+/// thumbnail, as one whose asset the library does not know still is.
+/// Neither edit writes anything in the library.
+#[test]
+fn reel_edit_moves_a_legacy_project_from_photo_thumbnails_to_originals() {
+    if eidetic_ingest::video::ffmpeg().is_none() {
+        eprintln!("skipping: ffmpeg not installed");
+        return;
+    }
+    let home = scratch();
+    let dir = home.path();
+    let lib = dir.join("library");
+    let hex = "5e".repeat(32);
+    let hash = eidetic_core::Sha256::from_hex(&hex).unwrap();
+    let original = lib
+        .join(&hex[..2])
+        .join(&hex[2..4])
+        .join(format!("{hex}.jpg"));
+    std::fs::create_dir_all(original.parent().unwrap()).unwrap();
+    // 2 px value noise: detail the 1024 px thumbnail cannot hold.
+    ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "nullsrc=s=1200x900,format=gray,geq=lum='random(1)*255',scale=2400:1800:flags=neighbor",
+        "-frames:v",
+        "1",
+        "-q:v",
+        "1",
+        original.to_str().unwrap(),
+    ]);
+    eidetic_ingest::thumbnail::generate_thumbnails(&original, &hash, &lib).unwrap();
+    let thumbnail = eidetic_ingest::thumbnail::thumbnail_path(
+        &lib,
+        &hash,
+        eidetic_ingest::thumbnail::ThumbSize::Medium,
+    );
+    assert!(thumbnail.is_file());
+
+    let config = eidetic_core::Config {
+        database_path: dir.join("eidetic.db"),
+        paths: eidetic_core::Paths {
+            library_dir: lib.clone(),
+            models_cache: dir.join("models"),
+            cache_dir: dir.join("eidetic-cache"),
+        },
+    };
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    // The photo, and another photo whose hash is not the thumbnail's.
+    let other_hex = "6f".repeat(32);
+    let assets = [
+        (&hex, original.clone()),
+        (&other_hex, dir.join("other.jpg")),
+    ];
+    let ids = rt.block_on(async {
+        let pool = eidetic_db::connect(&config).await.unwrap();
+        let repo = eidetic_db::AssetsRepo::new(pool.clone());
+        let mut ids = Vec::new();
+        for (hash, storage_path) in assets {
+            let outcome = repo
+                .insert_asset(eidetic_db::NewAsset {
+                    hash: hash.clone(),
+                    original_filename: "noise.jpg".into(),
+                    storage_path,
+                    file_size: 1,
+                    mime_type: Some("image/jpeg".into()),
+                    date_taken: None,
+                    latitude: None,
+                    longitude: None,
+                    camera_make: None,
+                    camera_model: None,
+                    lens_make: None,
+                    lens_model: None,
+                    focal_length: None,
+                    focal_length_35mm: None,
+                    aperture: None,
+                    shutter: None,
+                    iso: None,
+                    orientation: None,
+                    altitude: None,
+                    gps_direction: None,
+                    exif_raw: None,
+                    country_code: None,
+                    country_name: None,
+                    admin1: None,
+                    place: None,
+                    place_distance_m: None,
+                    thumbnails_generated: true,
+                    duration_secs: None,
+                    video_codec: None,
+                    pixel_width: None,
+                    pixel_height: None,
+                })
+                .await
+                .unwrap();
+            ids.push(match outcome {
+                eidetic_db::InsertOutcome::Inserted(id) => id,
+                eidetic_db::InsertOutcome::Existing(_) => panic!("a fresh database"),
+            });
+        }
+        pool.close().await;
+        ids
+    });
+    let (id, other) = (ids[0], ids[1]);
+    let before = tree(&lib);
+
+    // Projects in the old format, each naming the thumbnail: one for the
+    // asset, one for an asset the library does not know, one for an asset
+    // that is another photo.
+    let legacy = |name: &str, asset: Option<String>| {
+        let sub = dir.join(name);
+        std::fs::create_dir_all(&sub).unwrap();
+        let path = write_project(&sub, (720, 1280), "cover", &[photo(&thumbnail, 1.0)]);
+        if let Some(asset) = asset {
+            let mut p = saved(&path);
+            p["slots"][0]["asset"] = json!(asset);
+            std::fs::write(&path, serde_json::to_vec_pretty(&p).unwrap()).unwrap();
+        }
+        path
+    };
+    let known = legacy("known", Some(id.to_string()));
+    let unknown = legacy("unknown", None);
+    let edit = |project: &Path| {
+        let out = eidetic(dir, &["reel", "edit", project.to_str().unwrap()]);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{stderr}");
+        (stderr, saved(project))
+    };
+
+    let (stderr, moved) = edit(&known);
+    assert_eq!(moved["slots"][0]["source"], json!(original), "{moved}");
+    let note = format!(
+        "slot 1: renders from its original {} (the project named its medium thumbnail)",
+        original.display()
+    );
+    assert!(stderr.contains(&note), "{stderr}");
+    let (stderr, kept) = edit(&unknown);
+    assert_eq!(kept["slots"][0]["source"], json!(thumbnail), "{kept}");
+    assert!(!stderr.contains("renders from its original"), "{stderr}");
+    // Its render says it is still on the thumbnail.
+    assert!(
+        stderr.contains("slot 1: the project names its medium thumbnail"),
+        "{stderr}"
+    );
+    let (stderr, mismatched) = edit(&legacy("other", Some(other.to_string())));
+    assert_eq!(
+        mismatched["slots"][0]["source"],
+        json!(thumbnail),
+        "{mismatched}"
+    );
+    assert!(!stderr.contains("renders from its original"), "{stderr}");
+    assert_eq!(tree(&lib), before, "an edit wrote in the library");
+
+    // Noise this fine loses most of its Laplacian energy in the 1024 px
+    // thumbnail; from the original the frame keeps well over twice as much.
+    let sharp = first_frame_detail(&dir.join("known/reel.mp4"));
+    let soft = first_frame_detail(&dir.join("unknown/reel.mp4"));
+    eprintln!(
+        "original {sharp:.1}, thumbnail {soft:.1}, ratio {:.2}",
+        sharp / soft
+    );
+    assert!(sharp >= 2.0 * soft, "{sharp:.1} vs {soft:.1}");
+}

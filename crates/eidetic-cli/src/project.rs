@@ -1385,19 +1385,11 @@ pub async fn plan_projects(
                 pool.rotate_left(k);
             }
             let mut slots = match &grid {
-                Some(g) => reel::plan_synced(
-                    &pool,
-                    g,
-                    total,
-                    &config.paths.library_dir,
-                    &scenes,
-                    &focus,
-                    &signals,
-                ),
-                None => reel::plan(&pool, total, &config.paths.library_dir, &scenes, &signals),
+                Some(g) => reel::plan_synced(&pool, g, total, &scenes, &focus, &signals),
+                None => reel::plan(&pool, total, &scenes, &signals),
             };
             reel::restyle(&mut slots, v - 1);
-            finish_slots(&repo, model_id, &mut slots, &results, &within).await?;
+            finish_slots(&repo, model_id, &mut slots, &within).await?;
             anyhow::ensure!(
                 !slots.is_empty(),
                 "nothing in the library matches {:?}{within} confidently enough for a reel",
@@ -1430,29 +1422,15 @@ pub async fn plan_projects(
             let chosen: Vec<SearchResult> = pairs.iter().map(|(_, r)| r.clone()).collect();
             focus.extend(framing_focus(config, &repo, &chosen).await?);
             scenes.extend(fetch_scenes(&repo, &chosen).await?);
-            let mut slots = reel::plan_assigned(pairs, &config.paths.library_dir, &scenes, &focus);
-            finish_slots(&repo, model_id, &mut slots, &chosen, &within).await?;
+            let mut slots = reel::plan_assigned(pairs, &scenes, &focus);
+            finish_slots(&repo, model_id, &mut slots, &within).await?;
             slots
         }
-        (None, Some(g)) => reel::plan_synced(
-            &results,
-            g,
-            total,
-            &config.paths.library_dir,
-            &scenes,
-            &focus,
-            &signals,
-        ),
-        (None, None) => reel::plan(
-            &results,
-            total,
-            &config.paths.library_dir,
-            &scenes,
-            &signals,
-        ),
+        (None, Some(g)) => reel::plan_synced(&results, g, total, &scenes, &focus, &signals),
+        (None, None) => reel::plan(&results, total, &scenes, &signals),
     };
     if voiceover_pairs.is_none() {
-        finish_slots(&repo, model_id, &mut slots, &results, &within).await?;
+        finish_slots(&repo, model_id, &mut slots, &within).await?;
     }
     anyhow::ensure!(
         !slots.is_empty(),
@@ -1515,7 +1493,7 @@ type Matte = Option<std::result::Result<eidetic_ml::matte::PersonMatte, String>>
 /// when those already decide it.
 fn matte_check<'a>(
     matte: &'a mut Matte,
-    models_dir: &'a Path,
+    paths: &'a eidetic_core::Paths,
     fit: reel::Fit,
     size: (u32, u32),
     look: reel::Look,
@@ -1523,28 +1501,87 @@ fn matte_check<'a>(
 {
     use crate::recipe::{Cutout, Refusal};
     let mut shares = Shares::new();
+    let mut inputs = CheckInputs::default();
     // The model comes back with the frames; with any error it is lost and
     // `matte` stays empty, so the next check loads it again (from the
     // cache, digest-checked).
     move |slots, i, cutout| match cutout {
         Cutout::Text(p) => {
-            let (ffmpeg, m) = matte_ready(matte, models_dir)?;
+            let (ffmpeg, m) = matte_ready(matte, &paths.models_cache)?;
+            let input = check_input(slots, i, size, paths, &mut inputs)
+                .map_err(|e| Refusal::Unavailable(format!("{e:#}")))?;
             crate::recipe::check_candidate(slots, i, p, size, |picks| {
                 let (back, bands, fractions) =
-                    reel::matte_bands(ffmpeg, slots, i, fit, look, size, p, picks, m)?;
+                    reel::matte_bands(ffmpeg, slots, i, &input, fit, look, size, p, picks, m)?;
                 *matte = Some(Ok(back));
                 shares.insert(i, (joint_out(slots, i), fractions));
                 Ok(bands)
             })
         }
         Cutout::Pop => pop_check(&mut shares, slots, i, |rest| {
-            let (ffmpeg, m) = matte_ready(matte, models_dir)?;
-            let (back, more) = reel::matte_fractions(ffmpeg, slots, i, fit, look, size, rest, m)
-                .map_err(|e| Refusal::Shot(format!("{e:#}")))?;
+            let (ffmpeg, m) = matte_ready(matte, &paths.models_cache)?;
+            let input = check_input(slots, i, size, paths, &mut inputs)
+                .map_err(|e| Refusal::Unavailable(format!("{e:#}")))?;
+            let (back, more) =
+                reel::matte_fractions(ffmpeg, slots, i, &input, fit, look, size, rest, m)
+                    .map_err(|e| Refusal::Shot(format!("{e:#}")))?;
             *matte = Some(Ok(back));
             Ok(more)
         }),
     }
+}
+
+/// What checks read: the `check-*` work dir under `<cache_dir>/render/`
+/// that photo pictures go to (made on first use, removed when dropped),
+/// and each slot's last input with the source, kind and turn it was read
+/// for.
+#[derive(Default)]
+struct CheckInputs {
+    work: Option<tempfile::TempDir>,
+    held: std::collections::HashMap<usize, (PathBuf, reel::SlotKind, u16, reel::Input)>,
+}
+
+/// What a check of slot `i` reads at `size`: what a full render reads
+/// ([`reel::slot_input`]), so the check judges the render's frames. A slot
+/// checked again with the same source, kind and turn reuses its input, so
+/// a photo is decoded once however many checks it gets.
+fn check_input(
+    slots: &[Slot],
+    i: usize,
+    size: (u32, u32),
+    paths: &eidetic_core::Paths,
+    inputs: &mut CheckInputs,
+) -> Result<reel::Input> {
+    let slot = &slots[i];
+    if let Some((source, kind, rotate, input)) = inputs.held.get(&i)
+        && (source, *kind, *rotate) == (&slot.source, slot.kind, slot.rotate)
+    {
+        return Ok(input.clone());
+    }
+    let work = &mut inputs.work;
+    let dir = match work {
+        Some(dir) => dir,
+        None => {
+            let root = paths.cache_dir.join("render");
+            std::fs::create_dir_all(&root).with_context(|| format!("create {}", root.display()))?;
+            work.insert(
+                tempfile::Builder::new()
+                    .prefix("check-")
+                    .tempdir_in(&root)
+                    .with_context(|| format!("create a check work dir in {}", root.display()))?,
+            )
+        }
+    };
+    let photos = reel::Photos {
+        library_dir: &paths.library_dir,
+        originals: true,
+    };
+    let input = reel::slot_input(slot, i, size, photos, dir.path())?.0;
+    inputs.held.insert(
+        i,
+        (slot.source.clone(), slot.kind, slot.rotate, input.clone()),
+    );
+    Ok(input)
 }
 
 /// ffmpeg and the person-matte model, taken out of `matte` or loaded (and
@@ -1887,7 +1924,6 @@ async fn plan_recipe(
             pools: &pool_refs,
             prefs: &prefs,
             priority: &priority,
-            library_dir: &config.paths.library_dir,
             scenes: &scenes,
             focus: &focus,
             signals: &signals,
@@ -1909,7 +1945,7 @@ async fn plan_recipe(
                  out of distinct matches{within}."
             );
         }
-        finish_slots(&repo, model_id, &mut slots, &union, &within).await?;
+        finish_slots(&repo, model_id, &mut slots, &within).await?;
         anyhow::ensure!(
             !slots.is_empty(),
             "nothing in the library matches the recipe {:?}{within} confidently enough for a reel",
@@ -1985,7 +2021,7 @@ async fn plan_recipe(
                 }
             }
             let (section_of, sections) = (section_of.clone(), sections.clone());
-            let (off, models_dir) = (off.clone(), config.paths.models_cache.clone());
+            let (off, paths) = (off.clone(), config.paths.clone());
             let (size, look) = ((project.width, project.height), project.look);
             let (back, held, placed) = tokio::task::spawn_blocking(move || {
                 let mut project = project;
@@ -1996,7 +2032,7 @@ async fn plan_recipe(
                     &sections,
                     &places,
                     off.as_deref(),
-                    matte_check(&mut matte, &models_dir, fit, size, look),
+                    matte_check(&mut matte, &paths, fit, size, look),
                 );
                 (project, matte, placed)
             })
@@ -2023,6 +2059,9 @@ pub struct RenderTarget {
     /// Run just before the finished render replaces `path` (see
     /// [`reel::Publish`]). Unset for the operator's own CLI renders.
     pub before_publish: Option<PublishCheck>,
+    /// A half-resolution preview, whose photos are read from their medium
+    /// thumbnails (see [`reel::Photos`]).
+    pub preview: bool,
 }
 
 impl ReelProject {
@@ -2038,6 +2077,7 @@ impl ReelProject {
                 width: self.width,
                 height: self.height,
                 before_publish: None,
+                preview,
             };
         }
         RenderTarget {
@@ -2045,6 +2085,7 @@ impl ReelProject {
             width: (self.width / 2) & !1,
             height: (self.height / 2) & !1,
             before_publish: None,
+            preview,
         }
     }
 }
@@ -2060,13 +2101,14 @@ pub fn preview_path(output: &Path) -> PathBuf {
 
 /// Render a project's cut list to `target` (see
 /// [`ReelProject::render_target`]), tagged with the project's id, working
-/// in `cache_dir`, with models from `models_dir` and `engine` (see
-/// [`reel::render`], whose notes it returns).
+/// in `paths.cache_dir`, with models from `paths.models_cache`, photos from
+/// their originals (from their medium thumbnails in `paths.library_dir`
+/// for a preview) and `engine` (see [`reel::render`], whose notes it
+/// returns).
 pub async fn render_project(
     proj: &ReelProject,
     target: &RenderTarget,
-    cache_dir: &Path,
-    models_dir: &Path,
+    paths: &eidetic_core::Paths,
     engine: reel::Engine,
 ) -> Result<Vec<String>> {
     let (w, h) = (target.width, target.height);
@@ -2112,8 +2154,8 @@ pub async fn render_project(
     let beats = proj.grid.as_ref().map(|g| g.beats.clone());
     let tag = proj.id.map(ProjectId::render_tag);
     let check = target.before_publish.clone();
-    let cache_dir = cache_dir.to_path_buf();
-    let models_dir = models_dir.to_path_buf();
+    let paths = paths.clone();
+    let originals = !target.preview;
     tokio::task::spawn_blocking(move || {
         let publish = reel::Publish {
             tag: tag.as_deref(),
@@ -2134,8 +2176,12 @@ pub async fn render_project(
             look,
             music,
             &publish,
-            &cache_dir,
-            &models_dir,
+            reel::Photos {
+                library_dir: &paths.library_dir,
+                originals,
+            },
+            &paths.cache_dir,
+            &paths.models_cache,
             engine,
         )
     })
@@ -2246,24 +2292,18 @@ async fn extend_signals(
 
 /// Everything a planned cut list carries besides its shots: motion and
 /// repeat annotations read at each slot's own moment (one batched lookup),
-/// and probed geometry (the photo's original comes from `results`, for its
-/// EXIF rotation). Scarcity that forced a repeat in is reported, not hidden,
-/// with `within` naming the plan's scope ([`Scope::within`]).
+/// and probed geometry. Scarcity that forced a repeat in is reported, not
+/// hidden, with `within` naming the plan's scope ([`Scope::within`]).
 async fn finish_slots(
     repo: &AssetsRepo,
     model_id: &str,
     slots: &mut [Slot],
-    results: &[SearchResult],
     within: &str,
 ) -> Result<()> {
     let signals = load_signals(repo, model_id, &slot_keys(slots)).await?;
     reel::annotate(slots, &signals);
     stand_upright(slots, &signals);
-    let originals: std::collections::HashMap<_, _> = results
-        .iter()
-        .map(|r| (r.id, r.storage_path.clone()))
-        .collect();
-    probe_geometry(slots, &originals).await?;
+    probe_geometry(slots).await?;
     let repeats = slots
         .iter()
         .filter(|s| s.near_duplicates.as_ref().is_some_and(|d| !d.is_empty()))
@@ -2398,27 +2438,13 @@ async fn orientation_verdicts(
     Ok(Some(o))
 }
 
-/// Fill each slot's [`reel::Geometry`] from its files (ffprobe for videos,
-/// the image header + original's EXIF for photos). Per slot, never per
+/// Fill each slot's [`reel::Geometry`] from its source (ffprobe for
+/// videos, the image header and EXIF for photos). Per slot, never per
 /// library; runs off the async runtime.
-async fn probe_geometry(
-    slots: &mut [Slot],
-    originals: &std::collections::HashMap<eidetic_core::AssetId, PathBuf>,
-) -> Result<()> {
-    let work: Vec<(Slot, PathBuf)> = slots
-        .iter()
-        .map(|s| {
-            let original = originals
-                .get(&s.asset)
-                .cloned()
-                .unwrap_or_else(|| s.source.clone());
-            (s.clone(), original)
-        })
-        .collect();
+async fn probe_geometry(slots: &mut [Slot]) -> Result<()> {
+    let work: Vec<Slot> = slots.to_vec();
     let geometry = tokio::task::spawn_blocking(move || {
-        work.iter()
-            .map(|(s, o)| reel::probe_geometry(s, o))
-            .collect::<Vec<_>>()
+        work.iter().map(reel::probe_geometry).collect::<Vec<_>>()
     })
     .await
     .context("geometry probe thread panicked")?;
@@ -2428,11 +2454,11 @@ async fn probe_geometry(
     Ok(())
 }
 
-/// The picture size the render reads for each hit, for
+/// The picture size each hit renders in, for
 /// [`reel::Signals::judge_fill`]: a video's stored display size, a photo's
-/// header of the file [`reel::photo_source`] names (what
-/// [`reel::probe_geometry`] reads later). Absent = unknown: a never-probed
-/// video, or a photo whose file cannot be read.
+/// upright size from the header of the file [`reel::photo_thumbnail`]
+/// names (the same shape as the original the render decodes). Absent =
+/// unknown: a never-probed video, or a photo whose file cannot be read.
 async fn picture_sizes(
     repo: &AssetsRepo,
     hits: &[SearchResult],
@@ -2447,12 +2473,16 @@ async fn picture_sizes(
         .context("failed to load video sizes")?;
     let files: Vec<(eidetic_core::AssetId, PathBuf)> = photos
         .iter()
-        .map(|r| (r.id, reel::photo_source(r, library_dir)))
+        .map(|r| (r.id, reel::photo_thumbnail(r, library_dir)))
         .collect();
     let read = tokio::task::spawn_blocking(move || {
         files
             .into_iter()
-            .filter_map(|(id, f)| image::image_dimensions(f).ok().map(|d| (id, d)))
+            .filter_map(|(id, f)| {
+                eidetic_ingest::thumbnail::upright_dimensions(&f)
+                    .ok()
+                    .map(|d| (id, d))
+            })
             .collect::<Vec<_>>()
     })
     .await
@@ -2739,7 +2769,10 @@ pub(crate) fn choose_voiceover<'a>(
 /// (an effect removed or shrunk, a clamped retime, an ignored transition)
 /// is returned as notes, and the caller prints (or returns) the new cut
 /// list. Swaps search within the project's scope, their queries embedded by
-/// `embed`.
+/// `embed`. Every edit, even one with no ops, also points a photo slot
+/// that names its medium thumbnail (a project saved before renders read
+/// originals) back at its original, looked up by its asset, with a note;
+/// an effect that draws a cutout on such a slot is checked again.
 pub async fn apply_ops(
     proj: &mut ReelProject,
     ops: &[EditOp],
@@ -2905,11 +2938,26 @@ pub async fn apply_ops(
         );
     }
 
+    // Photo slots of a project saved before renders read originals, which
+    // name the photo's medium thumbnail: each is pointed back at its
+    // original below, which changes the footage its effects are checked on.
+    let mut legacy: Vec<usize> = (0..n)
+        .filter(|&i| {
+            proj.slots[i].kind != reel::SlotKind::Video
+                && reel::legacy_thumbnail(&proj.slots[i].source).is_some()
+        })
+        .collect();
+
     // The ops that change what a slot shows: an effect that draws a cutout
     // on one of those slots is sampled again, as if just added.
-    let reframed: HashMap<usize, String> = retimes
+    let reframed: HashMap<usize, String> = legacy
         .iter()
-        .map(|(i, _)| (*i, format!("retime {}", i + 1)))
+        .map(|i| (*i, format!("slot {}'s original", i + 1)))
+        .chain(
+            retimes
+                .iter()
+                .map(|(i, _)| (*i, format!("retime {}", i + 1))),
+        )
         .chain(
             rotations
                 .iter()
@@ -3021,8 +3069,10 @@ pub async fn apply_ops(
 
     // A retime moves a video slot's midpoint — the moment its motion and
     // similar_to are read at — and a swap changes which shots repeat, so
-    // either one re-annotates the whole list once, after the swaps.
-    let repo = if retimed_video || !swaps.is_empty() {
+    // either one re-annotates the whole list once, after the swaps. Finding
+    // a photo's original needs the library too.
+    let reannotate = retimed_video || !swaps.is_empty();
+    let repo = if reannotate || !legacy.is_empty() {
         Some(AssetsRepo::new(
             eidetic_db::connect(config)
                 .await
@@ -3081,20 +3131,12 @@ pub async fn apply_ops(
             let scenes = fetch_scenes(repo, std::slice::from_ref(hit)).await?;
             let focus = framing_focus(config, repo, std::slice::from_ref(hit)).await?;
             let old = &proj.slots[*i];
-            let mut slot = reel::fill_span(
-                hit,
-                old.duration,
-                &config.paths.library_dir,
-                &scenes,
-                &focus,
-            );
+            let mut slot = reel::fill_span(hit, old.duration, &scenes, &focus);
             // A swap replaces the footage, not the edit decision: the
             // slot keeps its joint (and its length, above, unless the clip
             // is shorter).
             slot.transition_in = old.transition_in;
-            let mut geometry_for = std::collections::HashMap::new();
-            geometry_for.insert(hit.id, hit.storage_path.clone());
-            probe_geometry(std::slice::from_mut(&mut slot), &geometry_for).await?;
+            probe_geometry(std::slice::from_mut(&mut slot)).await?;
             stand_upright(std::slice::from_mut(&mut slot), &signals);
             used.insert(slot.asset);
             eprintln!("slot {}: {} -> {}", i + 1, old.describe(), slot.describe());
@@ -3109,10 +3151,38 @@ pub async fn apply_ops(
         proj.slots[i].sideways = None;
     }
 
+    // A swapped slot already names its original. The thumbnail was made
+    // upright from the original, so a turn by hand still applies to it. An
+    // asset that has gone, or whose hash is not the thumbnail's, keeps the
+    // thumbnail.
+    legacy.retain(|&i| reel::legacy_thumbnail(&proj.slots[i].source).is_some());
+    if let Some(repo) = &repo {
+        for i in legacy {
+            let slot = &mut proj.slots[i];
+            let Some(asset) = repo
+                .fetch_by_id(slot.asset)
+                .await
+                .context("look up a photo's original")?
+            else {
+                continue;
+            };
+            if reel::legacy_thumbnail(&slot.source) != Some(asset.hash) {
+                continue;
+            }
+            notes.push(format!(
+                "slot {}: renders from its original {} (the project named its medium thumbnail)",
+                i + 1,
+                asset.storage_path.display()
+            ));
+            slot.source = asset.storage_path;
+            probe_geometry(std::slice::from_mut(slot)).await?;
+        }
+    }
+
     // Every slot is re-annotated, pinned ones included: their footage is
     // untouched, but what repeats them (and, after a retime, the moment
     // their motion describes) may have changed.
-    if let Some(repo) = &repo {
+    if let Some(repo) = repo.as_ref().filter(|_| reannotate) {
         let (model_id, _dim) =
             eidetic_ml::active_model().context("failed to resolve the active embedding model")?;
         let signals = load_signals(repo, model_id, &slot_keys(&proj.slots)).await?;
@@ -3202,7 +3272,7 @@ async fn check_cutouts(
     }
     let slots = proj.slots.clone();
     let fx = proj.effects.clone();
-    let models_dir = config.paths.models_cache.clone();
+    let paths = config.paths.clone();
     let (size, look) = ((proj.width, proj.height), proj.look);
     tokio::task::spawn_blocking(move || -> Result<()> {
         let ffmpeg = eidetic_ingest::video::ffmpeg().context(
@@ -3210,20 +3280,23 @@ async fn check_cutouts(
              text-behind-subject or subject-pop",
         )?;
         let mut held = Some(
-            eidetic_ml::matte::PersonMatte::load(&models_dir, eidetic_ml::Fetch::Download)
+            eidetic_ml::matte::PersonMatte::load(&paths.models_cache, eidetic_ml::Fetch::Download)
                 .context("load the person-matte model")?,
         );
+        let mut inputs = CheckInputs::default();
         for (k, i) in effects::cutout_uses(&fx) {
             let Some(op) = ops.get(&i) else { continue };
             let m = held
                 .take()
                 .expect("the model comes back from every check that passes");
             let secs = slots[i].duration;
+            let input = check_input(&slots, i, size, &paths, &mut inputs)?;
             let checked = match &fx[k].effect {
                 Effect::TextBehindSubject(p) => {
                     reel::check_text_behind(secs, reel::Frames::Sample, p, size, |picks| {
-                        let (back, bands, _) =
-                            reel::matte_bands(ffmpeg, &slots, i, fit, look, size, p, picks, m)?;
+                        let (back, bands, _) = reel::matte_bands(
+                            ffmpeg, &slots, i, &input, fit, look, size, p, picks, m,
+                        )?;
                         held = Some(back);
                         Ok(bands)
                     })
@@ -3231,8 +3304,9 @@ async fn check_cutouts(
                 }
                 Effect::SubjectPop(_) => {
                     reel::check_subject_pop(secs, reel::Frames::Sample, |picks| {
-                        let (back, fractions) =
-                            reel::matte_fractions(ffmpeg, &slots, i, fit, look, size, picks, m)?;
+                        let (back, fractions) = reel::matte_fractions(
+                            ffmpeg, &slots, i, &input, fit, look, size, picks, m,
+                        )?;
                         held = Some(back);
                         Ok(fractions)
                     })
@@ -5531,7 +5605,8 @@ mod tests {
     #[test]
     fn without_the_effects_engine_a_recipe_places_no_effects() {
         let cache = tempfile::tempdir().unwrap();
-        let models = cache.path().join("models");
+        let paths = config(cache.path()).paths;
+        let models = paths.models_cache.clone();
         let sections = postcard();
         // Opening, calm, a drop of short shots, closing, joined by
         // crossfades: a shape-split would fit the drop.
@@ -5564,7 +5639,7 @@ mod tests {
                 &sections,
                 &places,
                 Some(&off),
-                matte_check(&mut matte, &models, fit, size, look),
+                matte_check(&mut matte, &paths, fit, size, look),
             )
             .unwrap();
             assert_eq!(
@@ -5596,7 +5671,7 @@ mod tests {
             &sections,
             &places,
             None,
-            matte_check(&mut Some(Err("offline".into())), &models, fit, size, look),
+            matte_check(&mut Some(Err("offline".into())), &paths, fit, size, look),
         )
         .unwrap();
         // Both opening alternatives are skipped, each saying why.
@@ -5631,7 +5706,7 @@ mod tests {
     #[tokio::test]
     async fn a_recipe_places_punch_ins_the_edit_checks_accept() {
         let cache = tempfile::tempdir().unwrap();
-        let models = cache.path().join("models");
+        let paths = config(cache.path()).paths;
         let sections = postcard();
         let mut p = photos(9);
         for (i, s) in p.slots.iter_mut().enumerate() {
@@ -5650,7 +5725,7 @@ mod tests {
             &sections,
             &places,
             None,
-            matte_check(&mut Some(Err("offline".into())), &models, fit, size, look),
+            matte_check(&mut Some(Err("offline".into())), &paths, fit, size, look),
         )
         .unwrap();
         assert_eq!(effect_ranges(&p), [(3, 3), (4, 7), (8, 8), (9, 9)]);

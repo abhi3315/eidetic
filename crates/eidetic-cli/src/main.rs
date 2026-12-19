@@ -2359,7 +2359,6 @@ async fn render_stoppable(
     paths: &eidetic_core::Paths,
     engine: reel::Engine,
 ) -> anyhow::Result<bool> {
-    let (cache_dir, models_dir) = (&paths.cache_dir, &paths.models_cache);
     anyhow::ensure!(
         !CTRL_C.load(Ordering::SeqCst),
         "interrupted (Ctrl-C) before rendering {}",
@@ -2367,7 +2366,7 @@ async fn render_stoppable(
     );
     let engine = engine.resolve(&proj.effects)?;
     if engine != reel::Engine::Hyperframes {
-        for note in project::render_project(proj, &target, cache_dir, models_dir, engine).await? {
+        for note in project::render_project(proj, &target, paths, engine).await? {
             eprintln!("note: {note}");
         }
         return Ok(false);
@@ -2377,7 +2376,7 @@ async fn render_stoppable(
         anyhow::ensure!(!CTRL_C.load(Ordering::SeqCst), "interrupted (Ctrl-C)");
         earlier.as_ref().map_or(Ok(()), |check| check())
     }));
-    let render = project::render_project(proj, &target, cache_dir, models_dir, engine);
+    let render = project::render_project(proj, &target, paths, engine);
     match kill_groups_on_ctrl_c(render).await {
         (Err(e), true) => {
             // A failed engine run keeps its composition to debug; one the
