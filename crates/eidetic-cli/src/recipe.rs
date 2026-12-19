@@ -1054,7 +1054,7 @@ impl Cutout<'_> {
     pub fn text(self, secs: f64) -> Option<(TextBehindParams, reel::Frames)> {
         match self {
             Cutout::Text(p) => Some((p.clone(), reel::Frames::Every)),
-            Cutout::Freeze(p) => Some((p.text_behind(), reel::Frames::freeze(secs, p))),
+            Cutout::Freeze(p) => Some((p.text_behind(), reel::Frames::freeze(secs, p.hold))),
             Cutout::Pop => None,
         }
     }

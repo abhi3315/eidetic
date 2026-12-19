@@ -357,6 +357,21 @@ impl Effect {
         }
     }
 
+    /// The line the effect sets behind the person, checked and laid out as
+    /// a text-behind-subject's text, with the seconds the footage holds
+    /// still under it at the slot's end (a freeze-title's `hold`; None when
+    /// the shot keeps moving). None for an effect with no such line.
+    pub fn behind_text(&self) -> Option<(TextBehindParams, Option<f64>)> {
+        match self {
+            Effect::TextBehindSubject(p) => Some((p.clone(), None)),
+            Effect::FreezeTitle(p) => Some((p.text_behind(), Some(p.hold))),
+            Effect::Title(_)
+            | Effect::ShapeSplit(_)
+            | Effect::SubjectPop(_)
+            | Effect::PunchIn(_) => None,
+        }
+    }
+
     /// Refuse params that do not fit the range `first..=last` of the cut
     /// list `slots`: a shape-split `shapes` list of the wrong length, a
     /// freeze-title off the last slot or whose hold does not fit it.

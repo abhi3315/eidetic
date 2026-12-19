@@ -109,21 +109,24 @@ pub struct Segment {
 }
 
 /// A segment's person cutout: the segment's own frames with the matte as
-/// alpha, drawn inside the segment's panel above what its effect puts
-/// between it and the footage.
+/// alpha (for a freeze-title, no person before the freeze and the freeze
+/// frame's matte from it on), drawn inside the segment's panel above what
+/// its effect puts between it and the footage.
 #[derive(Debug, Clone)]
 pub struct Foreground {
     /// A VP9 WebM with alpha, as long as the segment.
     pub path: PathBuf,
-    /// What the cutout sits over, which says the effect it was made for.
+    /// What the cutout sits over: a text effect's line or a treated copy.
     pub under: Under,
 }
 
 /// What a cutout sits over.
 #[derive(Debug, Clone)]
 pub enum Under {
-    /// A text-behind-subject's text, placed from the highest head top over
-    /// the shot (y, frame pixels).
+    /// A text effect's line (a text-behind-subject's text, a freeze-title's
+    /// title), placed from the highest head top over the frames it was
+    /// measured on, for a freeze-title its freeze frame alone (y, frame
+    /// pixels).
     Text { head_top: f64 },
     /// A subject-pop's treated copy of the segment: the same codec, size,
     /// frame count and colour tags, its background treated.
@@ -386,13 +389,12 @@ fn validate(t: &Timeline) -> Result<()> {
                 fg.path.display()
             ));
         }
-        let text = match &t.effects[k].effect {
-            effects::Effect::TextBehindSubject(p) => Some(p.clone()),
-            effects::Effect::FreezeTitle(p) => Some(p.text_behind()),
-            _ => None,
-        };
-        match (text, &t.effects[k].effect, &fg.under) {
-            (Some(p), _, &Under::Text { head_top }) => {
+        match (
+            t.effects[k].effect.behind_text(),
+            &t.effects[k].effect,
+            &fg.under,
+        ) {
+            (Some((p, _)), _, &Under::Text { head_top }) => {
                 if !(head_top.is_finite() && (0.0..f64::from(t.height)).contains(&head_top)) {
                     return invalid(format!(
                         "segment {n}'s head top {head_top} is outside the frame's 0..{}",
@@ -690,10 +692,7 @@ fn effect_parts(t: &Timeline) -> EffectParts {
         .filter(|&k| !t.effects[k].effect.kind().cutout())
         .map(|k| format!(r#"<div id="fx{k}" class="fx"></div>"#))
         .collect();
-    let behind_style = if kinds(t)
-        .iter()
-        .any(|k| matches!(k, EffectKind::TextBehindSubject | EffectKind::FreezeTitle))
-    {
+    let behind_style = if t.effects.iter().any(|u| u.effect.behind_text().is_some()) {
         r#"
 .tbs text{font-family:"Eidetic Inter";font-synthesis:none;font-kerning:none;font-feature-settings:"kern" 0}.tbs .t{font-weight:900;font-variation-settings:"wght" 900,"opsz" 32}.tbs .k{font-weight:400;font-variation-settings:"wght" 400,"opsz" 14}"#
     } else {
@@ -3340,6 +3339,22 @@ console.log(JSON.stringify(out));
             !html.contains("flash") && !html.contains("const F="),
             "{html}"
         );
+    }
+
+    /// A flash is a cut, so a covering effect accepts one inside its range,
+    /// and the flash layer still draws it.
+    #[test]
+    fn a_shape_split_over_a_flash_joint_writes_and_draws_the_flash() {
+        let src = tempfile::tempdir().unwrap();
+        let comp = tempfile::tempdir().unwrap();
+        let mut t = seven(src.path(), serde_json::json!({}), 0);
+        t.segments[2].joint = Joint::Flash {
+            strength: 0.6,
+            fade: 0.3,
+        };
+        write(&t, comp.path()).unwrap();
+        let html = read(&comp.path().join("index.html"));
+        assert!(html.contains("const F=[{at:2,d:0.3,s:0.6,u:3}];"), "{html}");
     }
 
     #[test]

@@ -4213,15 +4213,12 @@ async fn check_cutouts(
                 .expect("the model comes back from every check that passes");
             let secs = slots[i].duration;
             let input = check_input(&slots, i, size, &paths, &mut inputs)?;
-            // The text effects share one check: a freeze-title's title is
-            // judged as a text-behind-subject's text, on its frozen frame.
-            let text = match &fx[k].effect {
-                Effect::TextBehindSubject(p) => Some((p.clone(), reel::Frames::Sample)),
-                Effect::FreezeTitle(p) => Some((p.text_behind(), reel::Frames::freeze(secs, p))),
-                _ => None,
-            };
-            let checked = match (text, &fx[k].effect) {
-                (Some((p, frames)), _) => {
+            let checked = match (fx[k].effect.behind_text(), &fx[k].effect) {
+                // The text effects share one check; a freeze-title's title
+                // is judged on its frozen frame alone.
+                (Some((p, hold)), _) => {
+                    let frames =
+                        hold.map_or(reel::Frames::Sample, |h| reel::Frames::freeze(secs, h));
                     reel::check_text_behind(secs, frames, &p, size, |picks| {
                         let (back, bands, _) = reel::matte_bands(
                             ffmpeg, &slots, i, &input, fit, look, size, &p, picks, m,
@@ -6300,7 +6297,7 @@ pub(crate) mod tests {
             // the shot is checked again.
             assert!(
                 err.contains("load the person-matte model")
-                    || err.contains("to check a text-behind-subject or subject-pop"),
+                    || err.contains("to check a text-behind-subject"),
                 "{op}: {err}"
             );
         }
@@ -6702,7 +6699,12 @@ pub(crate) mod tests {
             ["closing: freeze-title \"Goa\" placed on slot 3 (Goa)"],
             "{notes:?}"
         );
-        assert!(p.slots[1].transition_in.is_cut() && p.slots[2].transition_in.is_cut());
+        let flash = Transition::Flash {
+            strength: 0.6,
+            fade: 0.25,
+        };
+        assert_eq!(p.slots[1].transition_in, flash);
+        assert_eq!(p.slots[2].transition_in, flash);
         reel::render(
             &p.slots,
             &p.effects,
@@ -6732,6 +6734,10 @@ pub(crate) mod tests {
         let frame = (size.0 * size.1 * 3) as usize;
         let frames: Vec<&[u8]> = rgb.stdout.chunks_exact(frame).collect();
         assert_eq!(frames.len(), 78, "2.6 s at 30 fps");
+        // The flash into slot 2 lands on reel frame 15.
+        let mean = |f: &[u8]| f.iter().map(|&b| f64::from(b)).sum::<f64>() / f.len() as f64;
+        let (before, cut) = (mean(frames[14]), mean(frames[15]));
+        assert!(cut > before + 10.0, "frame 15 {cut} vs frame 14 {before}");
         // The freeze is at reel frame 30 + 3; the title lands by 0.5 s
         // before the end.
         let landed = frames.len() - 14;
@@ -6742,7 +6748,9 @@ pub(crate) mod tests {
                 .map(|(a, b)| a.abs_diff(*b))
                 .max()
                 .unwrap_or(0);
-            assert!(off <= 3, "frame {n} is {off} levels off frame {landed}");
+            // x264 codes a held picture with a few levels of drift (measured:
+            // max 6, mean 0.02); a moving title is tens of levels off.
+            assert!(off <= 8, "frame {n} is {off} levels off frame {landed}");
         }
     }
 

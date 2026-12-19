@@ -26,8 +26,7 @@ use eidetic_ingest::subprocess::{self, Budget};
 use eidetic_ml::matte::PersonMatte;
 use eidetic_render::effects::text_behind::{self, FrameBand};
 use eidetic_render::effects::{
-    Effect, EffectUse, FreezeTitleParams, SubjectPopParams, TextBehindParams, freeze_title,
-    subject_pop,
+    Effect, EffectUse, SubjectPopParams, TextBehindParams, freeze_title, subject_pop,
 };
 use eidetic_render::{compose, engine};
 use serde::{Deserialize, Serialize};
@@ -1595,8 +1594,17 @@ pub fn render(
             // Names the slot too: `effect K (subject-pop over slots N-N)`.
             let who = fx[k].name(k + 1);
             let size = (width, height);
-            let (back, path, under) = match &fx[k].effect {
-                Effect::TextBehindSubject(p) => {
+            let (back, path, under) = match (&fx[k].effect, fx[k].effect.behind_text()) {
+                (_, Some((p, hold))) => {
+                    // A freeze-title's one frozen frame is the shot: matted,
+                    // measured and judged alone.
+                    let freeze = hold.map(|_| {
+                        freezes
+                            .iter()
+                            .find(|&&(j, _)| j == i)
+                            .map(|&(_, f)| f)
+                            .expect("every freeze-title's frame is worked out above")
+                    });
                     let (back, path, head_top) = cutout(
                         ffmpeg,
                         seg,
@@ -1604,43 +1612,17 @@ pub fn render(
                         &who,
                         size,
                         matte,
-                        None,
+                        freeze,
                         |_, frame, mask| ControlFlow::Continue(band_of(frame, mask)),
                         |bands| {
-                            text_behind::check_shot(bands, p, size)
+                            text_behind::check_shot(bands, &p, size)
                                 .map(|pl| pl.head_top)
                                 .map_err(|r| r.to_string())
                         },
                     )?;
                     (back, path, compose::Under::Text { head_top })
                 }
-                Effect::FreezeTitle(p) => {
-                    // The one frozen frame is the shot: matted, measured and
-                    // judged as a text-behind-subject's frame.
-                    let f = freezes
-                        .iter()
-                        .find(|&&(j, _)| j == i)
-                        .map(|&(_, f)| f)
-                        .expect("every freeze-title's frame is worked out above");
-                    let behind = p.text_behind();
-                    let (back, path, head_top) = cutout(
-                        ffmpeg,
-                        seg,
-                        secs,
-                        &who,
-                        size,
-                        matte,
-                        Some(f),
-                        |_, frame, mask| ControlFlow::Continue(band_of(frame, mask)),
-                        |bands| {
-                            text_behind::check_shot(bands, &behind, size)
-                                .map(|pl| pl.head_top)
-                                .map_err(|r| r.to_string())
-                        },
-                    )?;
-                    (back, path, compose::Under::Text { head_top })
-                }
-                Effect::SubjectPop(p) => {
+                (Effect::SubjectPop(p), None) => {
                     // The shot is checked before anything is treated; each
                     // frame is judged alone, so the first refused one
                     // refuses the shot and the rest need no matte.
@@ -1665,9 +1647,7 @@ pub fn render(
                         .with_context(|| format!("{who}: ffmpeg could not treat the background"))?;
                     (back, path, compose::Under::Treated(treated))
                 }
-                Effect::Title(_) | Effect::ShapeSplit(_) | Effect::PunchIn(_) => {
-                    unreachable!("cutout_uses holds only effects that draw a cutout")
-                }
+                _ => unreachable!("cutout_uses holds only effects that draw a cutout"),
             };
             matte = back;
             cutouts[i] = Some(compose::Foreground { path, under });
@@ -2657,9 +2637,10 @@ pub(crate) enum Frames {
 }
 
 impl Frames {
-    /// The frames a freeze-title `p` on a slot of `secs` checks.
-    pub(crate) fn freeze(secs: f64, p: &FreezeTitleParams) -> Frames {
-        Frames::At(freeze_title::freeze_frame(secs, p.hold, 30))
+    /// The frames a freeze-title holding its last `hold` seconds checks on
+    /// a slot of `secs`.
+    pub(crate) fn freeze(secs: f64, hold: f64) -> Frames {
+        Frames::At(freeze_title::freeze_frame(secs, hold, 30))
     }
 
     /// The frame indices (0-based, at 30 fps) to check in a slot of
@@ -5857,7 +5838,7 @@ mod tests {
             Effect::FreezeTitle(p) => p,
             other => panic!("{other:?}"),
         };
-        let frames = Frames::freeze(2.0, &p);
+        let frames = Frames::freeze(2.0, p.hold);
         assert_eq!(frames, Frames::At(15));
         let size = (1080, 1920);
         let band = |head_top| FrameBand {
@@ -5995,6 +5976,37 @@ mod tests {
         );
         assert!(m[30] >= 240.0, "into a photo: {}", m[30]);
         assert!(m[45] < 200.0, "the photo after the fade: {}", m[45]);
+
+        // A fade longer than its 0.3 s slot ends with the slot: the
+        // crossfade out of it (reel frames 39-44) matches a reel cut plainly
+        // into that slot.
+        let short = |transition_in| {
+            [
+                clip(&dark, Transition::Cut),
+                Slot {
+                    duration: 0.3,
+                    ..clip(&grey, transition_in)
+                },
+                clip(&dark, Transition::Crossfade { secs: 0.2 }),
+            ]
+        };
+        let long = Transition::parse("flash:0.6:1").unwrap();
+        let flashed = run(&short(long), Look::Natural, "short-flash.mp4");
+        let plain = run(&short(Transition::Cut), Look::Natural, "short-cut.mp4");
+        assert_eq!(flashed.len(), plain.len());
+        assert!(
+            flashed[30] >= 240.0,
+            "near white at the cut: {}",
+            flashed[30]
+        );
+        for n in 39..45 {
+            assert!(
+                (flashed[n] - plain[n]).abs() <= 3.0,
+                "frame {n} in the crossfade out: {} vs {}",
+                flashed[n],
+                plain[n]
+            );
+        }
     }
 
     /// A freeze-title's segment (always ProRes: only the effects engine
@@ -9445,6 +9457,95 @@ mod tests {
             fractions.len()
         );
         check_subject_pop(slots[0].duration, Frames::Every, |_| Ok(fractions)).unwrap();
+    }
+
+    /// A freeze-title's cutout over 1 s of the selfie: only the freeze frame
+    /// is measured, the frames before it hold no person, and every frame
+    /// from it on carries its matte.
+    #[test]
+    fn a_freeze_cutout_is_empty_before_its_frame_and_holds_its_matte_after() {
+        let Some((models, clip, ffmpeg)) = matte_fixture("selfie-sky.mp4") else {
+            return;
+        };
+        let (w, h) = (540, 960);
+        let dir = tempfile::tempdir().unwrap();
+        let seg = dir.path().join("seg_001.mp4");
+        let mut cmd = Command::new(ffmpeg);
+        cmd.args(["-y", "-v", "error", "-ss", "0.4", "-t", "1", "-i"])
+            .arg(&clip)
+            .args([
+                "-vf",
+                &format!(
+                    "scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},\
+                     setsar=1,fps=30,format=yuv420p"
+                ),
+            ])
+            .args(["-an", "-c:v", "libx264", "-crf", "12"])
+            .arg(&seg);
+        subprocess::run(&mut cmd, &seg, Duration::from_secs(60)).expect("ffmpeg cuts a segment");
+        let matte = PersonMatte::load(&models, eidetic_ml::Fetch::CachedOnly).unwrap();
+        let f = 15;
+        let (_, fg, measured) = cutout(
+            ffmpeg,
+            &seg,
+            (1.0, 1.0),
+            "the freeze test",
+            (w, h),
+            matte,
+            Some(f),
+            |_, _, mask| {
+                ControlFlow::Continue(
+                    mask.pixels()
+                        .filter(|p| p[0] >= text_behind::PERSON)
+                        .count(),
+                )
+            },
+            |m| Ok::<_, String>(m.to_vec()),
+        )
+        .unwrap();
+        assert_eq!(measured.len(), 1, "the freeze frame alone: {measured:?}");
+        assert!((measured[0].0 - 0.5).abs() < 1e-9, "{measured:?}");
+        assert!(measured[0].1 > 0, "a person on the freeze frame");
+        // The native VP9 decoder drops alpha; libvpx keeps it.
+        let out = Command::new(ffmpeg)
+            .args(["-v", "error", "-c:v", "libvpx-vp9", "-i"])
+            .arg(&fg)
+            .args(["-vf", "alphaextract,format=gray", "-f", "rawvideo", "-"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let px = (w * h) as usize;
+        let alpha: Vec<&[u8]> = out.stdout.chunks_exact(px).collect();
+        assert!(alpha.len() > f + 1, "{} frames", alpha.len());
+        for (n, a) in alpha[..f].iter().enumerate() {
+            let max = a.iter().copied().max().unwrap_or(0);
+            assert!(
+                max <= 8,
+                "frame {n}, before the freeze, has alpha up to {max}"
+            );
+        }
+        let held = alpha[f];
+        let person = held.iter().filter(|&&v| v >= 128).count();
+        assert!(
+            person * 100 >= px,
+            "the freeze frame's cutout holds {person} px"
+        );
+        for (n, a) in alpha.iter().enumerate().skip(f + 1) {
+            let off = a
+                .iter()
+                .zip(held)
+                .map(|(x, y)| f64::from(x.abs_diff(*y)))
+                .sum::<f64>()
+                / px as f64;
+            assert!(
+                off <= 1.0,
+                "frame {n}'s alpha is {off:.2} levels off the freeze frame's"
+            );
+        }
     }
 
     /// The club shot under its magenta stage light holds almost no person

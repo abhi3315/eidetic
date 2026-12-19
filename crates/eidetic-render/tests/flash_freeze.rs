@@ -220,19 +220,21 @@ fn a_freeze_title_holds_its_frame_and_sets_its_title_behind_the_person() {
         "no cutout after the freeze"
     );
 
-    // Once the title has landed every frame is the same picture; below
+    // Once the title has landed every frame is the same picture (x264
+    // codes a held picture with a few levels of drift; a moving title is
+    // tens of levels off); below
     // the rising letters the footage holds from the flash's end on.
     let m = text_behind::motion(1.5, 3, false);
     let landed = freeze + (m.text_landed(3) * f64::from(FPS)).ceil() as usize + 1;
     assert!(landed < frames.len(), "lands before the end");
     for n in landed..frames.len() {
         let off = max_diff(&frames[landed], &frames[n], 0..H);
-        assert!(off <= 2, "frame {n} is {off} levels off frame {landed}");
+        assert!(off <= 8, "frame {n} is {off} levels off frame {landed}");
     }
     let below = (pl.baseline + 260.0 * f64::from(W) / 1080.0 + 4.0).ceil() as u32;
     for n in flash_end..frames.len() {
         let off = max_diff(&frames[flash_end], &frames[n], below..H);
-        assert!(off <= 2, "frame {n} rows {below}.. are {off} levels off");
+        assert!(off <= 8, "frame {n} rows {below}.. are {off} levels off");
     }
 
     // Inside the title's box the ellipse is in front (green, never red)
