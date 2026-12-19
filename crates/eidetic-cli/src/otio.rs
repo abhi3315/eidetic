@@ -128,7 +128,8 @@ fn clip(slot: &Slot) -> Value {
     json!({
         "OTIO_SCHEMA": "Clip.2",
         "metadata": metadata,
-        "name": stem(&slot.source),
+        // The original's name where known: the source is named by its hash.
+        "name": stem(slot.filename.as_deref().map_or(slot.source.as_path(), Path::new)),
         "source_range": time_range(slot.start, slot.duration, rate),
         "effects": [],
         "markers": [],
@@ -236,6 +237,7 @@ mod tests {
                     motion: None,
                     geometry: None,
                     near_duplicates: None,
+                    filename: Some("IMG_2201.MOV".into()),
                 },
                 Slot {
                     asset: AssetId::new(),
@@ -252,6 +254,7 @@ mod tests {
                     motion: None,
                     geometry: None,
                     near_duplicates: None,
+                    filename: None,
                 },
             ],
         )
@@ -281,6 +284,10 @@ mod tests {
             clips[0]["media_references"]["DEFAULT_MEDIA"]["target_url"],
             "file:///lib/ab/cd/abcd.mp4"
         );
+        // A clip is named after its original where the name is known, and
+        // after its source file otherwise.
+        assert_eq!(clips[0]["name"], "IMG_2201");
+        assert_eq!(clips[1]["name"], "eeff");
 
         // The photo holds 1.5s = 45 frames from frame 0.
         assert_eq!(clips[1]["source_range"]["start_time"]["value"], 0.0);

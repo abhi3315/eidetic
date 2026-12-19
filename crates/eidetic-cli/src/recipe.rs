@@ -2350,6 +2350,7 @@ mod tests {
                 motion: None,
                 geometry: None,
                 near_duplicates: Some(Vec::new()),
+                filename: None,
             })
             .collect()
     }

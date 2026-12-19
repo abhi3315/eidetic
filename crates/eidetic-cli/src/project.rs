@@ -149,7 +149,8 @@ pub struct ReelProject {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipe: Option<serde_json::Value>,
     /// The date window and place every search of the plan was limited to;
-    /// swaps search within it too. Empty = the whole library.
+    /// query swaps search within it too (an exact swap may name a clip
+    /// outside it). Empty = the whole library.
     #[serde(default, skip_serializing_if = "Scope::is_empty")]
     pub scope: Scope,
 }
@@ -2292,8 +2293,9 @@ async fn extend_signals(
 
 /// Everything a planned cut list carries besides its shots: motion and
 /// repeat annotations read at each slot's own moment (one batched lookup),
-/// and probed geometry. Scarcity that forced a repeat in is reported, not
-/// hidden, with `within` naming the plan's scope ([`Scope::within`]).
+/// probed geometry and each original's filename. Scarcity that forced a
+/// repeat in is reported, not hidden, with `within` naming the plan's scope
+/// ([`Scope::within`]).
 async fn finish_slots(
     repo: &AssetsRepo,
     model_id: &str,
@@ -2304,6 +2306,7 @@ async fn finish_slots(
     reel::annotate(slots, &signals);
     stand_upright(slots, &signals);
     probe_geometry(slots).await?;
+    name_slots(repo, slots).await?;
     let repeats = slots
         .iter()
         .filter(|s| s.near_duplicates.as_ref().is_some_and(|d| !d.is_empty()))
@@ -2313,6 +2316,23 @@ async fn finish_slots(
             "{repeats} slot(s) are near-duplicates of another shot (not enough distinct \
              candidates{within}); see similar_to in the cut list."
         );
+    }
+    Ok(())
+}
+
+/// Fill in the original filename of every slot that has none, in one lookup.
+async fn name_slots(repo: &AssetsRepo, slots: &mut [Slot]) -> Result<()> {
+    let ids: Vec<eidetic_core::AssetId> = slots
+        .iter()
+        .filter(|s| s.filename.is_none())
+        .map(|s| s.asset)
+        .collect();
+    let names = repo
+        .fetch_original_filenames(&ids)
+        .await
+        .context("failed to look up the slots' filenames")?;
+    for slot in slots.iter_mut().filter(|s| s.filename.is_none()) {
+        slot.filename = names.get(&slot.asset).cloned();
     }
     Ok(())
 }
@@ -2561,7 +2581,9 @@ pub enum EditOp {
     Unpin {
         slot: usize,
     },
-    /// Set a slot's length in seconds (videos clamp to real media).
+    /// Set a slot's length in seconds (videos clamp to real media, except
+    /// a slot an exact swap or slip in the same edit moves: that swap
+    /// checks the new length against its clip instead).
     Retime {
         slot: usize,
         secs: f64,
@@ -2583,11 +2605,27 @@ pub enum EditOp {
         slot: usize,
         degrees: i64,
     },
-    /// Replace a slot with the best library hit for a fresh query; the
-    /// slot's length is kept so beat sync survives.
+    /// Replace a slot's footage, keeping its length so beat sync survives:
+    /// with the best library hit for a fresh `query`, or with the exact
+    /// clip `asset` names from `start`, or (`start` alone) with the slot's
+    /// own clip from a new in-point (a slip). Give a query, or an asset
+    /// and/or a start, not both. Score 0 marks a clip placed by hand.
     Swap {
         slot: usize,
-        query: String,
+        /// A fresh search within the project's scope, screened so it brings
+        /// in no repeat of a shot already in the reel.
+        query: Option<String>,
+        /// An exact clip: its asset id, a hash prefix of 8+ hex digits, its
+        /// storage path, or its original filename (any case, extension
+        /// optional, e.g. "IMG_2201"). Placed as asked, even outside the
+        /// project's scope (the notes say so). A name several assets share
+        /// is refused, listing them, unless exactly one is in the scope.
+        asset: Option<String>,
+        /// The in-point in seconds; a video without one starts at 0, and
+        /// photos take none. The in-point plus the slot's length must fit
+        /// in the clip. Given alone, it moves the slot's own in-point and
+        /// keeps everything else (turn, score, framing).
+        start: Option<f64>,
     },
     /// Remove a slot (later cuts move earlier).
     Drop {
@@ -2752,6 +2790,328 @@ pub(crate) fn choose_voiceover<'a>(
         .or_else(|| hits.first())
 }
 
+/// The swap `reel edit --swap SLOT VALUE` asks for, by the first rule that
+/// fits VALUE:
+///
+/// 1. `@TIME`: a slip, the slot's own clip from TIME;
+/// 2. `CLIP@TIME`, with CLIP free of whitespace and TIME valid: that clip
+///    from TIME (never a search, so a CLIP that names nothing is refused);
+/// 3. a value free of whitespace that names a clip in the library
+///    ([`AssetsRepo::find_assets`]): that clip, from 0 for a video;
+/// 4. anything else: a search, as `query`.
+///
+/// TIME is seconds (12.5) or minutes:seconds (0:12.5). Which clip a name
+/// means, and every refusal, is settled by [`apply_ops`]. The library is
+/// read only for rule 3, and only when its database exists.
+pub async fn cli_swap(slot: usize, value: &str, config: &Config) -> Result<EditOp> {
+    let value = value.trim();
+    let swap = |query: Option<String>, asset: Option<String>, start: Option<f64>| EditOp::Swap {
+        slot,
+        query,
+        asset,
+        start,
+    };
+    if let Some(time) = value.strip_prefix('@') {
+        let start = reel::parse_time(time).with_context(|| format!("--swap {slot} {value}"))?;
+        return Ok(swap(None, None, Some(start)));
+    }
+    let bare = !value.is_empty() && !value.contains(char::is_whitespace);
+    if bare
+        && let Some((clip, time)) = value.rsplit_once('@')
+        && !clip.is_empty()
+        && let Ok(start) = reel::parse_time(time)
+    {
+        return Ok(swap(None, Some(clip.to_string()), Some(start)));
+    }
+    if bare && config.database_path.exists() {
+        let repo = AssetsRepo::new(
+            eidetic_db::connect(config)
+                .await
+                .context("failed to connect to database")?,
+        );
+        if !repo
+            .find_assets(value)
+            .await
+            .context("failed to look up the clip")?
+            .is_empty()
+        {
+            return Ok(swap(None, Some(value.to_string()), None));
+        }
+    }
+    Ok(swap(Some(value.to_string()), None, None))
+}
+
+/// What a swap op asks for, read from its fields (see [`EditOp::Swap`]).
+enum SwapTo {
+    /// A fresh search within the scope, screened for repeats.
+    Query(String),
+    /// The clip `needle` names, from `start` (a video without one starts
+    /// at 0; photos take none).
+    Clip { needle: String, start: Option<f64> },
+    /// The slot's own clip from a new in-point.
+    Slip(f64),
+}
+
+/// What an edit's messages call a slot's clip: its original filename, or
+/// its source path when the name is unknown.
+fn clip_name(slot: &Slot) -> String {
+    slot.filename
+        .clone()
+        .unwrap_or_else(|| slot.source.display().to_string())
+}
+
+/// Refuse an in-point `start` from which slot `n`'s `span` seconds do not
+/// fit in the `media` seconds of the clip `name`, naming the latest
+/// in-point that does.
+fn check_fit(n: usize, name: &str, media: f64, span: f64, start: f64) -> Result<()> {
+    anyhow::ensure!(
+        media + 1e-6 >= span,
+        "swap {n}: {name} is {media:.1} s long, shorter than slot {n}'s {span:.1} s; a swap \
+         keeps the slot's length (beat sync), so pick a longer clip or retime the slot"
+    );
+    // Floored to a tenth, so the value printed is itself a valid in-point.
+    let latest = ((media - span) * 10.0 + 1e-6).floor() / 10.0;
+    anyhow::ensure!(
+        start + span <= media + 1e-6,
+        "swap {n}: in-point {start} s plus slot {n}'s {span:.1} s runs past the end of {name} \
+         ({media:.1} s); the latest in-point is {latest:.1} s"
+    );
+    Ok(())
+}
+
+/// A video's length in seconds: the library's stored value, else probed
+/// from `path` off the async executor (ffprobe blocks); None when neither
+/// knows it.
+async fn media_length(stored: Option<f64>, path: &Path) -> Result<Option<f64>> {
+    if stored.is_some() {
+        return Ok(stored);
+    }
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        eidetic_ingest::video::probe(&path)
+            .ok()
+            .flatten()
+            .and_then(|p| p.duration_secs)
+    })
+    .await
+    .context("probe thread panicked")
+}
+
+/// `taken 2023-07-14`, or `imported …` for an undated asset.
+fn dated(d: &eidetic_db::AssetDetail) -> String {
+    match d.date_taken {
+        Some(t) => format!("taken {}", t.format("%Y-%m-%d")),
+        None => format!("imported {}", d.imported_at.format("%Y-%m-%d")),
+    }
+}
+
+/// One candidate of an ambiguous clip name: id, filename, date, place and
+/// what it is.
+fn candidate_line(d: &eidetic_db::AssetDetail) -> String {
+    let mut parts: Vec<&str> = [&d.place, &d.admin1, &d.country_name]
+        .into_iter()
+        .flatten()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    parts.dedup();
+    let place = if parts.is_empty() {
+        "no place".to_string()
+    } else {
+        parts.join(", ")
+    };
+    let kind = match d.mime_type.as_deref() {
+        Some(m) if m.starts_with("video/") => match d.duration_secs {
+            Some(s) => format!("video {s:.1} s"),
+            None => "video, length unknown".to_string(),
+        },
+        Some(m) if m.starts_with("image/") => "photo".to_string(),
+        Some(m) => m.to_string(),
+        None => "no type recorded".to_string(),
+    };
+    format!(
+        "  {}  {}  {}  {place}  {kind}",
+        d.id,
+        d.original_filename,
+        dated(d)
+    )
+}
+
+/// The asset an exact swap of slot `n` names (see [`EditOp::Swap`]'s
+/// `asset`), with a note when it lies outside the project's scope. With an
+/// in-point (`timed`) photos are set aside, so a Live Photo's still and
+/// movie resolve to the movie. One candidate is taken; among several, the
+/// one inside the scope; otherwise the refusal lists them by id.
+async fn resolve_clip(
+    repo: &AssetsRepo,
+    scope: &Scope,
+    n: usize,
+    needle: &str,
+    timed: bool,
+) -> Result<(eidetic_db::AssetDetail, Option<String>)> {
+    let found = repo
+        .find_assets(needle)
+        .await
+        .context("failed to look up the clip")?;
+    anyhow::ensure!(
+        !found.is_empty(),
+        "swap {n}: no clip matches {needle:?} (looked for an asset id, a hash prefix of 8+ hex \
+         digits, a storage path and an original filename, any case, extension optional)"
+    );
+    let photo = |d: &eidetic_db::AssetDetail| {
+        d.mime_type
+            .as_deref()
+            .is_some_and(|m| m.starts_with("image/"))
+    };
+    let mut candidates = found;
+    if timed {
+        if let [only] = candidates.as_slice()
+            && photo(only)
+        {
+            anyhow::bail!(
+                "swap {n}: {} is a photo; photos take no in-point",
+                only.original_filename
+            );
+        }
+        candidates.retain(|d| !photo(d));
+        anyhow::ensure!(
+            !candidates.is_empty(),
+            "swap {n}: {needle:?} names only photos; photos take no in-point"
+        );
+    }
+    let inside = repo
+        .fetch_filtered_ids(&scope.filters(None, None))
+        .await
+        .context("failed to look up the scope")?;
+    let in_scope =
+        |d: &eidetic_db::AssetDetail| inside.as_ref().is_none_or(|ids| ids.contains(&d.id));
+    let pick = if candidates.len() == 1 {
+        candidates.remove(0)
+    } else {
+        let (mut within, outside): (Vec<_>, Vec<_>) =
+            candidates.into_iter().partition(|d| in_scope(d));
+        let list = |ds: &[eidetic_db::AssetDetail]| {
+            ds.iter().map(candidate_line).collect::<Vec<_>>().join("\n")
+        };
+        match within.len() {
+            1 => within.remove(0),
+            0 => anyhow::bail!(
+                "swap {n}: {needle:?} matches {} clips, none of them{}; name one by its asset \
+                 id:\n{}",
+                outside.len(),
+                scope.within(),
+                list(&outside)
+            ),
+            k => anyhow::bail!(
+                "swap {n}: {needle:?} matches {k} clips{}; name one by its asset id:\n{}",
+                scope.within(),
+                list(&within)
+            ),
+        }
+    };
+    let note = (!in_scope(&pick)).then(|| {
+        format!(
+            "swap {n}: {} ({}) is outside the project's scope ({scope}); placed as asked",
+            pick.original_filename,
+            dated(&pick)
+        )
+    });
+    Ok((pick, note))
+}
+
+/// The slot an exact swap puts in place of slot `i`: the clip `needle`
+/// names ([`resolve_clip`]) from `start`, keeping the slot's length and
+/// joint, framed and stood upright as a planned shot is, with score 0
+/// (placed by hand). Refused, with the numbers, when the slot's length does
+/// not fit in the clip from `start`. Returns the slot and the scope note.
+async fn exact_slot(
+    proj: &ReelProject,
+    i: usize,
+    needle: &str,
+    start: Option<f64>,
+    config: &Config,
+    repo: &AssetsRepo,
+    model_id: &str,
+) -> Result<(Slot, Option<String>)> {
+    let n = i + 1;
+    let old = &proj.slots[i];
+    let (d, note) = resolve_clip(repo, &proj.scope, n, needle, start.is_some()).await?;
+    let name = d.original_filename.clone();
+    let mime = d.mime_type.clone().unwrap_or_default();
+    let span = old.duration;
+    let mut slot = if mime.starts_with("video/") {
+        let t = start.unwrap_or(0.0);
+        let media = media_length(d.duration_secs, &d.storage_path)
+            .await?
+            .with_context(|| {
+                format!(
+                    "swap {n}: the length of {name} is unknown (none stored, and its file \
+                     could not be probed), so the in-point cannot be checked"
+                )
+            })?;
+        check_fit(n, &name, media, span, t)?;
+        // Framing reads a video's faces only for a hit with a moment.
+        let r = SearchResult {
+            frame_ts: Some(t),
+            duration_secs: Some(media),
+            ..SearchResult::from(d)
+        };
+        let focus = framing_focus(config, repo, std::slice::from_ref(&r)).await?;
+        reel::video_slot(&r, t, span, focus.get(&r.id).copied())
+    } else if mime.starts_with("image/") {
+        let r = SearchResult::from(d);
+        let focus = framing_focus(config, repo, std::slice::from_ref(&r)).await?;
+        reel::fill_span(&r, span, &std::collections::HashMap::new(), &focus)
+    } else {
+        anyhow::bail!(
+            "swap {n}: {name} is neither a photo nor a video ({})",
+            if mime.is_empty() {
+                "no type recorded"
+            } else {
+                &mime
+            }
+        )
+    };
+    // The footage changes, not the edit decision: the joint stays.
+    slot.transition_in = old.transition_in;
+    slot.filename = Some(name);
+    probe_geometry(std::slice::from_mut(&mut slot)).await?;
+    let signals = load_signals(repo, model_id, &[reel::MomentRef::of_slot(&slot)]).await?;
+    stand_upright(std::slice::from_mut(&mut slot), &signals);
+    Ok((slot, note))
+}
+
+/// Move video slot `i`'s in-point to `start`, changing nothing else: the
+/// clip, its turn, sideways note, score and framing stay. Refused, with the
+/// numbers, when the slot's length does not fit in the clip from `start`.
+async fn slip(slot: &mut Slot, i: usize, start: f64, repo: &AssetsRepo) -> Result<()> {
+    let n = i + 1;
+    anyhow::ensure!(
+        slot.kind == reel::SlotKind::Video,
+        "swap {n}: slot {n} is a photo; it has no in-point to move"
+    );
+    let stored = repo
+        .fetch_by_id(slot.asset)
+        .await
+        .context("failed to look up the slot's clip")?
+        .and_then(|d| d.duration_secs);
+    let name = clip_name(slot);
+    let media = media_length(stored, &slot.source).await?.with_context(|| {
+        format!(
+            "swap {n}: the length of {name} is unknown (none stored, and its file could \
+                 not be probed), so the in-point cannot be checked"
+        )
+    })?;
+    check_fit(n, &name, media, slot.duration, start)?;
+    eprintln!(
+        "slot {n}: {name} from {} -> from {}",
+        reel::clock(slot.start),
+        reel::clock(start)
+    );
+    slot.start = start;
+    Ok(())
+}
+
 /// Apply a batch of ops to a project, in the documented fixed order:
 /// pin/unpin → retime → transition → swap → rotate → drop → reorder, every slot
 /// number meaning the ORIGINAL position. Pins apply first, so a batch that
@@ -2768,8 +3128,14 @@ pub(crate) fn choose_voiceover<'a>(
 /// decisions go to stderr; what the caller should report about the edit
 /// (an effect removed or shrunk, a clamped retime, an ignored transition)
 /// is returned as notes, and the caller prints (or returns) the new cut
-/// list. Swaps search within the project's scope, their queries embedded by
-/// `embed`. Every edit, even one with no ops, also points a photo slot
+/// list. Query swaps search within the project's scope, their queries
+/// embedded by `embed`, and are screened for repeats ([`choose_swap`]). An
+/// exact swap places the clip it names ([`resolve_clip`]) and a slip moves
+/// a slot's in-point; neither loads a model or is screened, and each is
+/// refused when the slot's length does not fit in its clip. A retime of a
+/// slot one of them moves skips the media clamp: the swap checks the new
+/// length against its own clip. Every swap, in listed order, sees the
+/// swaps before it. Every edit, even one with no ops, also points a photo slot
 /// that names its medium thumbnail (a project saved before renders read
 /// originals) back at its original, looked up by its asset, with a note;
 /// an effect that draws a cutout on such a slot is checked again.
@@ -2806,7 +3172,7 @@ pub async fn apply_ops(
     let mut retimes = Vec::new();
     let mut transitions = Vec::new();
     let mut rotations = Vec::new();
-    let mut swaps: Vec<(usize, String)> = Vec::new();
+    let mut swaps: Vec<(usize, SwapTo)> = Vec::new();
     let mut drops: HashSet<usize> = HashSet::new();
     let mut reorder: Option<Vec<usize>> = None;
     let mut look: Option<reel::Look> = None;
@@ -2871,7 +3237,46 @@ pub async fn apply_ops(
             EditOp::Rotate { slot, degrees } => {
                 rotations.push((idx(*slot)?, reel::parse_rotation(*degrees)?));
             }
-            EditOp::Swap { slot, query } => swaps.push((idx(*slot)?, query.clone())),
+            EditOp::Swap {
+                slot,
+                query,
+                asset,
+                start,
+            } => {
+                let i = idx(*slot)?;
+                if let Some(t) = start {
+                    anyhow::ensure!(
+                        t.is_finite() && *t >= 0.0,
+                        "swap {slot}: start {t} is not an in-point; give seconds, 0 or more"
+                    );
+                }
+                let to = match (query, asset, *start) {
+                    (Some(_), Some(_), _) | (Some(_), None, Some(_)) => anyhow::bail!(
+                        "swap {slot}: give a query, or an asset with an optional start, not both"
+                    ),
+                    (Some(q), None, None) => SwapTo::Query(q.clone()),
+                    (None, Some(a), start) => {
+                        anyhow::ensure!(
+                            !a.trim().is_empty(),
+                            "swap {slot}: the asset is empty; give an asset id, a hash prefix, \
+                             a storage path or an original filename"
+                        );
+                        SwapTo::Clip {
+                            needle: a.trim().to_string(),
+                            start,
+                        }
+                    }
+                    (None, None, Some(t)) => SwapTo::Slip(t),
+                    (None, None, None) => {
+                        anyhow::bail!("swap {slot}: needs a query, an asset or a start")
+                    }
+                };
+                anyhow::ensure!(
+                    !swaps.iter().any(|(j, _)| *j == i),
+                    "slot {slot} is swapped twice; give one swap per slot"
+                );
+                swaps.push((i, to));
+            }
             EditOp::Drop { slot } => {
                 drops.insert(idx(*slot)?);
             }
@@ -2937,6 +3342,13 @@ pub async fn apply_ops(
             i + 1
         );
     }
+    for (i, _) in &swaps {
+        anyhow::ensure!(
+            !proj.slots[*i].pinned,
+            "slot {} is pinned; unpin it first if you really want to swap it",
+            i + 1
+        );
+    }
 
     // Photo slots of a project saved before renders read originals, which
     // name the photo's medium thumbnail: each is pointed back at its
@@ -2967,10 +3379,16 @@ pub async fn apply_ops(
         .collect();
 
     // Media length of every retimed video, probed off the async executor
-    // because ffprobe blocks.
+    // because ffprobe blocks. A slot an exact swap or a slip moves is left
+    // out: its swap checks the new length against the clip it ends on.
+    let placed: HashSet<usize> = swaps
+        .iter()
+        .filter(|(_, to)| !matches!(to, SwapTo::Query(_)))
+        .map(|(i, _)| *i)
+        .collect();
     let to_probe: Vec<(usize, PathBuf)> = retimes
         .iter()
-        .filter(|(i, _)| proj.slots[*i].kind == reel::SlotKind::Video)
+        .filter(|(i, _)| proj.slots[*i].kind == reel::SlotKind::Video && !placed.contains(i))
         .map(|(i, _)| (*i, proj.slots[*i].source.clone()))
         .collect();
     let media_secs: std::collections::HashMap<usize, f64> =
@@ -3083,27 +3501,55 @@ pub async fn apply_ops(
     };
 
     if let Some(repo) = repo.as_ref().filter(|_| !swaps.is_empty()) {
-        for (i, _) in &swaps {
-            anyhow::ensure!(
-                !proj.slots[*i].pinned,
-                "slot {} is pinned; unpin it first if you really want to swap it",
-                i + 1
-            );
-        }
-        let queries: Vec<String> = swaps.iter().map(|(_, q)| q.clone()).collect();
-        repo.check_model(eidetic_ml::active_model()?.0).await?;
-        require_in_scope(repo, &proj.scope, "nothing was changed").await?;
-        let (model_id, embs) = embed_texts(embed, queries)
-            .await?
-            .context("failed to embed swap queries")?;
+        let queries: Vec<String> = swaps
+            .iter()
+            .filter_map(|(_, to)| match to {
+                SwapTo::Query(q) => Some(q.clone()),
+                SwapTo::Clip { .. } | SwapTo::Slip(_) => None,
+            })
+            .collect();
+        // Only a search needs the model and a scope that holds something;
+        // an exact pick or a slip loads neither.
+        let (model_id, mut embs) = if queries.is_empty() {
+            let (model_id, _) = eidetic_ml::active_model()
+                .context("failed to resolve the active embedding model")?;
+            (model_id, Vec::new().into_iter())
+        } else {
+            repo.check_model(eidetic_ml::active_model()?.0).await?;
+            require_in_scope(repo, &proj.scope, "nothing was changed").await?;
+            let (model_id, embs) = embed_texts(embed, queries)
+                .await?
+                .context("failed to embed swap queries")?;
+            (model_id, embs.into_iter())
+        };
 
         let mut used: std::collections::HashSet<eidetic_core::AssetId> =
             proj.slots.iter().map(|s| s.asset).collect();
         let (filters, within) = (proj.scope.filters(None, None), proj.scope.within());
 
-        for ((i, query), emb) in swaps.iter().zip(&embs) {
+        for (i, to) in &swaps {
+            let query = match to {
+                SwapTo::Query(q) => q,
+                SwapTo::Clip { needle, start } => {
+                    let (slot, note) =
+                        exact_slot(proj, *i, needle, *start, config, repo, model_id).await?;
+                    notes.extend(note);
+                    let old = &proj.slots[*i];
+                    eprintln!("slot {}: {} -> {}", i + 1, old.describe(), slot.describe());
+                    used.insert(slot.asset);
+                    proj.slots[*i] = slot;
+                    continue;
+                }
+                SwapTo::Slip(start) => {
+                    slip(&mut proj.slots[*i], *i, *start, repo).await?;
+                    continue;
+                }
+            };
+            let emb = embs
+                .next()
+                .expect("one embedding per query swap, in the same order");
             let hits = repo
-                .search(query, emb, model_id, 20, &filters)
+                .search(query, &emb, model_id, 20, &filters)
                 .await
                 .context("swap search failed")?;
             // Near-duplicate screening compares each hit's matched moment
@@ -3187,6 +3633,37 @@ pub async fn apply_ops(
             eidetic_ml::active_model().context("failed to resolve the active embedding model")?;
         let signals = load_signals(repo, model_id, &slot_keys(&proj.slots)).await?;
         reel::annotate(&mut proj.slots, &signals);
+    }
+    if let Some(repo) = &repo {
+        name_slots(repo, &mut proj.slots).await?;
+    }
+    // Screening never steers an exact pick or a slip, so say when one
+    // repeats a shot the edited reel keeps.
+    for (i, to) in &swaps {
+        if matches!(to, SwapTo::Query(_)) || drops.contains(i) {
+            continue;
+        }
+        let repeats: Vec<String> = reel::similar_to(&proj.slots, *i)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| !drops.contains(&(p - 1)))
+            .map(|p| p.to_string())
+            .collect();
+        if repeats.is_empty() {
+            continue;
+        }
+        let slot = &proj.slots[*i];
+        let at = match slot.kind {
+            reel::SlotKind::Video => format!(" at {} s", slot.start),
+            reel::SlotKind::Photo | reel::SlotKind::PhotoScenic => String::new(),
+        };
+        notes.push(format!(
+            "swap {}: {}{at} repeats a moment already in the reel (slot{} {})",
+            i + 1,
+            clip_name(slot),
+            if repeats.len() > 1 { "s" } else { "" },
+            repeats.join(", ")
+        ));
     }
 
     if transitioned.contains(&order[0]) {
@@ -3354,6 +3831,7 @@ mod tests {
             motion: None,
             geometry: None,
             near_duplicates: None,
+            filename: None,
         }
     }
 
@@ -4072,6 +4550,9 @@ mod tests {
             serde_json::json!([{"op": "swap", "slot": 2, "query": "beach"}]),
             serde_json::json!([{"op": "pin", "slot": 3}, {"op": "drop", "slot": 3}]),
             serde_json::json!([{"op": "swap", "slot": 3, "query": "beach"}, {"op": "pin", "slot": 3}]),
+            serde_json::json!([{"op": "swap", "slot": 2, "asset": "IMG_2201", "start": 1}]),
+            serde_json::json!([{"op": "swap", "slot": 2, "start": 1}]),
+            serde_json::json!([{"op": "swap", "slot": 3, "asset": "IMG_2201"}, {"op": "pin", "slot": 3}]),
         ] {
             let mut q = four();
             q.slots[1].pinned = true;
@@ -7328,5 +7809,788 @@ mod tests {
             vec![ids[3], ids[4]],
             "a failed swap changes no slot"
         );
+    }
+
+    // -- exact swaps and slips -------------------------------------------------
+
+    /// One asset for the exact-swap tests. Its hash starts with `hash`, its
+    /// file sits under its own directory (so names can repeat), and its one
+    /// embedding is `vector` (a video's, on its frame at 5 s). No file
+    /// exists.
+    struct Clip<'a> {
+        hash: &'a str,
+        path: &'a str,
+        video: bool,
+        secs: f64,
+        taken: &'a str,
+        place: &'a str,
+        vector: [f32; 2],
+    }
+
+    fn clip<'a>(hash: &'a str, path: &'a str, secs: f64) -> Clip<'a> {
+        Clip {
+            hash,
+            path,
+            video: true,
+            secs,
+            taken: "2023-07-14",
+            place: "Goa",
+            vector: [1.0, 0.0],
+        }
+    }
+
+    async fn clips(config: &Config, items: &[Clip<'_>]) -> Vec<AssetId> {
+        let repo = AssetsRepo::new(eidetic_db::connect(config).await.unwrap());
+        let (model_id, _) = eidetic_ml::active_model().unwrap();
+        let mut ids = Vec::new();
+        for (n, c) in items.iter().enumerate() {
+            let mime = if c.video {
+                "video/quicktime"
+            } else {
+                "image/heic"
+            };
+            let asset = eidetic_db::NewAsset {
+                date_taken: Some(day(c.taken).and_hms_opt(12, 0, 0).unwrap().and_utc()),
+                place: Some(c.place.into()),
+                duration_secs: c.video.then_some(c.secs),
+                ..new_asset(
+                    format!("{}{n:0>w$x}", c.hash, w = 64 - c.hash.len()),
+                    config.paths.library_dir.join(c.path),
+                    mime,
+                )
+            };
+            let id = insert_new(&repo, asset).await;
+            if c.video {
+                let frame = eidetic_db::NewFrame {
+                    ts_secs: 5.0,
+                    vector: c.vector.to_vec(),
+                    motion: None,
+                    sideways: None,
+                };
+                repo.store_frame_embeddings(id, &[frame], model_id)
+                    .await
+                    .unwrap();
+            } else {
+                repo.store_embedding(id, &c.vector, model_id).await.unwrap();
+            }
+            ids.push(id);
+        }
+        ids
+    }
+
+    /// A video slot of `asset` from 1 s for `secs`, turned 90° with a
+    /// sideways note, framed at x 0.3, joined by a crossfade, unpinned.
+    fn turned_video(asset: AssetId, secs: f64) -> Slot {
+        Slot {
+            asset,
+            source: PathBuf::from("/missing/old.mov"),
+            kind: SlotKind::Video,
+            start: 1.0,
+            duration: secs,
+            focus_x: Some(0.3),
+            rotate: 90,
+            sideways: Some(reel::SidewaysNote {
+                turn_cw: 90,
+                applied: true,
+            }),
+            score: 0.4,
+            pinned: false,
+            transition_in: Transition::Crossfade { secs: 0.5 },
+            ..slot()
+        }
+    }
+
+    fn cut(slots: Vec<Slot>) -> ReelProject {
+        ReelProject::new(
+            "x".into(),
+            (320, 180),
+            "auto".into(),
+            None,
+            None,
+            Path::new("/tmp/x.mp4"),
+            slots,
+        )
+    }
+
+    fn photo_of(asset: AssetId) -> Slot {
+        Slot {
+            asset,
+            kind: SlotKind::Photo,
+            start: 0.0,
+            focus_x: None,
+            pinned: false,
+            transition_in: Transition::Cut,
+            ..slot()
+        }
+    }
+
+    async fn edit(
+        p: &mut ReelProject,
+        config: &Config,
+        ops: serde_json::Value,
+    ) -> Result<Vec<String>> {
+        let ops: Vec<EditOp> = serde_json::from_value(ops).unwrap();
+        apply_ops(p, &ops, config, &no_model()).await
+    }
+
+    #[test]
+    fn swap_ops_read_the_query_form_and_the_exact_form() {
+        let ops: Vec<EditOp> = serde_json::from_value(serde_json::json!([
+            {"op": "swap", "slot": 3, "query": "beach"},
+            {"op": "swap", "slot": 4, "asset": "IMG_2201", "start": 12.5},
+            {"op": "swap", "slot": 5, "start": 2},
+        ]))
+        .unwrap();
+        assert!(
+            matches!(&ops[0], EditOp::Swap { slot: 3, query: Some(q), asset: None, start: None } if q == "beach")
+        );
+        assert!(
+            matches!(&ops[1], EditOp::Swap { slot: 4, query: None, asset: Some(a), start: Some(s) } if a == "IMG_2201" && *s == 12.5)
+        );
+        assert!(matches!(
+            &ops[2],
+            EditOp::Swap {
+                slot: 5,
+                query: None,
+                asset: None,
+                start: Some(2.0)
+            }
+        ));
+    }
+
+    /// By id, by hash prefix and by name in any case without its
+    /// extension, an exact swap puts that clip at that in-point: the slot's
+    /// length and joint stay, the score is 0, the turn and sideways note go
+    /// with the old footage, and the list is re-annotated. No model loads.
+    #[tokio::test]
+    async fn an_exact_swap_places_the_named_clip_from_its_in_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let ids = clips(
+            &config,
+            &[
+                clip("0dd", "a/OLD.MOV", 20.0),
+                Clip {
+                    vector: [0.0, 1.0],
+                    ..clip("a1b2c3d4", "b/IMG_2201.MOV", 20.0)
+                },
+                Clip {
+                    video: false,
+                    vector: [0.6, 0.8],
+                    ..clip("beac", "c/beach.heic", 0.0)
+                },
+            ],
+        )
+        .await;
+        let (old, target, photo) = (ids[0], ids[1], ids[2]);
+        for asset in [target.to_string(), "A1B2C3D4".into(), "img_2201".into()] {
+            let mut p = cut(vec![turned_video(old, 4.0), photo_of(photo)]);
+            let notes = edit(
+                &mut p,
+                &config,
+                serde_json::json!([{"op": "swap", "slot": 1, "asset": asset, "start": 12.5}]),
+            )
+            .await
+            .unwrap();
+            let s = &p.slots[0];
+            assert_eq!(s.asset, target, "{asset}");
+            assert_eq!((s.kind, s.start, s.duration), (SlotKind::Video, 12.5, 4.0));
+            assert_eq!(s.score, 0.0, "placed by hand");
+            assert_eq!(s.transition_in, Transition::Crossfade { secs: 0.5 });
+            assert_eq!(s.filename.as_deref(), Some("IMG_2201.MOV"));
+            assert_eq!(s.source, config.paths.library_dir.join("b/IMG_2201.MOV"));
+            assert_eq!(
+                s.focus_x, None,
+                "framed for the new clip, which has no faces"
+            );
+            assert!(
+                p.slots.iter().all(|s| s.near_duplicates.is_some()),
+                "the whole list is re-annotated"
+            );
+            assert!(notes.is_empty(), "{notes:?}");
+
+            // The turn and its note went with the old footage, on disk too.
+            let path = dir.path().join("reel.eidetic.json");
+            p.save(&path).unwrap();
+            let saved = ReelProject::load(&path).unwrap();
+            assert_eq!((saved.slots[0].rotate, saved.slots[0].sideways), (0, None));
+            assert_eq!(saved.slots[0].filename.as_deref(), Some("IMG_2201.MOV"));
+            assert!(
+                saved.slots[0].describe().starts_with(&format!(
+                    "IMG_2201.MOV (asset {target}) [from 0:12.5, 4.0s]"
+                )),
+                "{}",
+                saved.slots[0].describe()
+            );
+            // The edit names the slot it did not swap too.
+            assert_eq!(saved.slots[1].filename.as_deref(), Some("beach.heic"));
+        }
+
+        // A video without a start starts at 0; a photo takes the slot's
+        // length and no in-point, framed as a planned photo is.
+        let mut p = cut(vec![turned_video(old, 4.0), photo_of(photo)]);
+        edit(
+            &mut p,
+            &config,
+            serde_json::json!([
+                {"op": "swap", "slot": 1, "asset": "IMG_2201"},
+                {"op": "swap", "slot": 2, "asset": "OLD.MOV"},
+            ]),
+        )
+        .await
+        .unwrap();
+        assert_eq!((p.slots[0].asset, p.slots[0].start), (target, 0.0));
+        assert_eq!((p.slots[1].asset, p.slots[1].kind), (old, SlotKind::Video));
+        let mut p = cut(vec![turned_video(old, 4.0)]);
+        edit(
+            &mut p,
+            &config,
+            serde_json::json!([{"op": "swap", "slot": 1, "asset": "beach"}]),
+        )
+        .await
+        .unwrap();
+        let s = &p.slots[0];
+        assert_eq!(
+            (s.asset, s.kind, s.start, s.duration),
+            (photo, SlotKind::PhotoScenic, 0.0, 4.0)
+        );
+    }
+
+    /// The CLI's rule: `@TIME` is a slip, `CLIP@TIME` an exact clip, a
+    /// word that names a clip an exact clip from 0, anything else a search.
+    #[tokio::test]
+    async fn cli_swap_tells_a_clip_from_a_query() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let swap = |value: &'static str| {
+            let config = &config;
+            async move {
+                match cli_swap(4, value, config).await.unwrap() {
+                    EditOp::Swap {
+                        slot: 4,
+                        query,
+                        asset,
+                        start,
+                    } => (query, asset, start),
+                    other => panic!("{other:?}"),
+                }
+            }
+        };
+        let query = |q: &str| (Some(q.to_string()), None, None);
+        // No library yet: a bare word is a search, and nothing is created.
+        assert_eq!(swap("IMG_2201").await, query("IMG_2201"));
+        assert!(!config.database_path.exists());
+
+        clips(
+            &config,
+            &[
+                clip("aa", "a/IMG_2201.MOV", 20.0),
+                clip("bb", "a/IMG_2202.MOV", 20.0),
+                clip("cc", "b/IMG_2202.MOV", 20.0),
+            ],
+        )
+        .await;
+        let exact = |a: &str, s: Option<f64>| (None, Some(a.to_string()), s);
+        assert_eq!(swap("IMG_2201@0:12.5").await, exact("IMG_2201", Some(12.5)));
+        assert_eq!(swap("IMG_2201@12.5").await, exact("IMG_2201", Some(12.5)));
+        assert_eq!(swap("IMG_2201@5").await, exact("IMG_2201", Some(5.0)));
+        // Never a search: what CLIP names is settled by the edit.
+        assert_eq!(swap("IMG_9999@1").await, exact("IMG_9999", Some(1.0)));
+        assert_eq!(swap("img_2201").await, exact("img_2201", None));
+        assert_eq!(
+            swap("IMG_2202").await,
+            exact("IMG_2202", None),
+            "ambiguous: refused later"
+        );
+        assert_eq!(swap("@0:05").await, (None, None, Some(5.0)));
+        assert_eq!(swap("@1.5").await, (None, None, Some(1.5)));
+        assert_eq!(swap("waterfall").await, query("waterfall"));
+        assert_eq!(swap("the waterfall").await, query("the waterfall"));
+        assert_eq!(
+            swap("lunch with mom@12:30").await,
+            query("lunch with mom@12:30")
+        );
+        assert_eq!(swap("me@home").await, query("me@home"));
+        let err = cli_swap(4, "@soon", &config).await.unwrap_err();
+        assert!(format!("{err:#}").contains("bad time \"soon\""), "{err:#}");
+    }
+
+    /// Each refusal names its numbers or its candidates, and leaves the
+    /// cut list as it was.
+    #[tokio::test]
+    async fn exact_swaps_that_do_not_fit_are_refused_with_the_numbers() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let ids = clips(
+            &config,
+            &[
+                clip("0dd", "a/OLD.MOV", 20.0),
+                clip("10", "b/TEN.MOV", 10.0),
+                clip("30", "c/SHORT.MOV", 3.0),
+                Clip {
+                    video: false,
+                    ..clip("0a", "d/beach.heic", 0.0)
+                },
+                clip("d1", "e/IMG_2201.MOV", 20.0),
+                Clip {
+                    taken: "2024-12-25",
+                    place: "Manali",
+                    ..clip("d2", "f/IMG_2201.MOV", 12.0)
+                },
+            ],
+        )
+        .await;
+        let old = ids[0];
+        for (op, want) in [
+            (
+                serde_json::json!({"asset": "TEN", "start": 7}),
+                "swap 1: in-point 7 s plus slot 1's 4.0 s runs past the end of TEN.MOV \
+                 (10.0 s); the latest in-point is 6.0 s",
+            ),
+            (
+                serde_json::json!({"asset": "SHORT"}),
+                "swap 1: SHORT.MOV is 3.0 s long, shorter than slot 1's 4.0 s",
+            ),
+            (
+                serde_json::json!({"asset": "beach", "start": 1}),
+                "swap 1: beach.heic is a photo; photos take no in-point",
+            ),
+            (
+                serde_json::json!({"asset": "IMG_9999"}),
+                "swap 1: no clip matches \"IMG_9999\" (looked for an asset id",
+            ),
+            (
+                serde_json::json!({"asset": "IMG_2201", "start": 1}),
+                "swap 1: \"IMG_2201\" matches 2 clips; name one by its asset id:",
+            ),
+            (
+                serde_json::json!({"query": "beach", "asset": "TEN"}),
+                "swap 1: give a query, or an asset with an optional start, not both",
+            ),
+            (
+                serde_json::json!({"query": "beach", "start": 1}),
+                "not both",
+            ),
+            (
+                serde_json::json!({}),
+                "swap 1: needs a query, an asset or a start",
+            ),
+            (
+                serde_json::json!({"asset": "TEN", "start": -1}),
+                "swap 1: start -1 is not an in-point",
+            ),
+            (
+                serde_json::json!({"start": 16.5}),
+                "the latest in-point is 16.0 s",
+            ),
+        ] {
+            let mut op = op.clone();
+            op["op"] = "swap".into();
+            op["slot"] = 1.into();
+            let mut p = cut(vec![turned_video(old, 4.0)]);
+            let before = serde_json::to_value(&p.slots).unwrap();
+            let err = edit(&mut p, &config, serde_json::json!([op.clone()]))
+                .await
+                .unwrap_err();
+            assert!(format!("{err:#}").contains(want), "{op}: {err:#}");
+            assert_eq!(serde_json::to_value(&p.slots).unwrap(), before, "{op}");
+        }
+
+        // The ambiguity lists every candidate with its id, date, place and
+        // length.
+        let mut p = cut(vec![turned_video(old, 4.0)]);
+        let err = edit(
+            &mut p,
+            &config,
+            serde_json::json!([{"op": "swap", "slot": 1, "asset": "img_2201.mov"}]),
+        )
+        .await
+        .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.contains(&format!(
+                "{}  IMG_2201.MOV  taken 2023-07-14  Goa  video 20.0 s",
+                ids[4]
+            )),
+            "{err}"
+        );
+        assert!(
+            err.contains(&format!(
+                "{}  IMG_2201.MOV  taken 2024-12-25  Manali  video 12.0 s",
+                ids[5]
+            )),
+            "{err}"
+        );
+
+        // A pinned slot refuses an exact swap and a slip alike.
+        for op in [
+            serde_json::json!({"op": "swap", "slot": 1, "asset": "TEN"}),
+            serde_json::json!({"op": "swap", "slot": 1, "start": 2}),
+        ] {
+            let mut p = cut(vec![Slot {
+                pinned: true,
+                ..turned_video(old, 4.0)
+            }]);
+            let err = edit(&mut p, &config, serde_json::json!([op.clone()]))
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("slot 1 is pinned"),
+                "{op}: {err:#}"
+            );
+        }
+        // One swap per slot.
+        let mut p = cut(vec![turned_video(old, 4.0)]);
+        let err = edit(
+            &mut p,
+            &config,
+            serde_json::json!([
+                {"op": "swap", "slot": 1, "asset": "TEN"},
+                {"op": "swap", "slot": 1, "start": 2},
+            ]),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("slot 1 is swapped twice"),
+            "{err:#}"
+        );
+    }
+
+    /// A slip moves only the in-point: the clip, its turn, sideways note,
+    /// score and framing stay. A photo has no in-point to move.
+    #[tokio::test]
+    async fn a_slip_moves_only_the_in_point() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let ids = clips(
+            &config,
+            &[
+                clip("0dd", "a/OLD.MOV", 20.0),
+                Clip {
+                    video: false,
+                    ..clip("0a", "d/beach.heic", 0.0)
+                },
+            ],
+        )
+        .await;
+        let mut p = cut(vec![turned_video(ids[0], 4.0), photo_of(ids[1])]);
+        let before = p.slots[0].clone();
+        edit(
+            &mut p,
+            &config,
+            serde_json::json!([{"op": "swap", "slot": 1, "start": 3.5}]),
+        )
+        .await
+        .unwrap();
+        let s = &p.slots[0];
+        assert_eq!(s.start, 3.5);
+        assert_eq!(
+            (
+                s.asset, &s.source, s.kind, s.duration, s.rotate, s.sideways, s.score, s.focus_x
+            ),
+            (
+                before.asset,
+                &before.source,
+                before.kind,
+                before.duration,
+                before.rotate,
+                before.sideways,
+                before.score,
+                before.focus_x
+            )
+        );
+        assert_eq!(s.transition_in, before.transition_in);
+        assert!(
+            s.near_duplicates.is_some(),
+            "re-annotated at the new midpoint"
+        );
+
+        let err = edit(
+            &mut p,
+            &config,
+            serde_json::json!([{"op": "swap", "slot": 2, "start": 1}]),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("swap 2: slot 2 is a photo; it has no in-point to move"),
+            "{err:#}"
+        );
+    }
+
+    /// A name with exactly one match in the project's scope takes it; two
+    /// in the scope are refused, listing only those; an explicit clip from
+    /// outside the scope is placed, and the notes say so.
+    #[tokio::test]
+    async fn an_exact_swap_prefers_the_scope_and_may_leave_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let ids = clips(
+            &config,
+            &[
+                clip("0dd", "a/OLD.MOV", 20.0),
+                Clip {
+                    taken: "2024-03-10",
+                    ..clip("e1", "b/IMG_3300.MOV", 20.0)
+                },
+                Clip {
+                    taken: "2025-03-12",
+                    ..clip("e2", "c/IMG_3300.MOV", 20.0)
+                },
+                Clip {
+                    taken: "2025-03-12",
+                    place: "Manali",
+                    ..clip("e3", "d/IMG_3300.MOV", 20.0)
+                },
+                Clip {
+                    taken: "2025-03-20",
+                    ..clip("f1", "e/IMG_4400.MOV", 20.0)
+                },
+                Clip {
+                    taken: "2025-03-21",
+                    ..clip("f2", "f/IMG_4400.MOV", 20.0)
+                },
+                Clip {
+                    taken: "2024-01-21",
+                    ..clip("f3", "g/IMG_4400.MOV", 20.0)
+                },
+            ],
+        )
+        .await;
+        let scoped = || {
+            let mut p = cut(vec![turned_video(ids[0], 4.0)]);
+            p.scope = goa_march();
+            p
+        };
+
+        let mut p = scoped();
+        let notes = edit(
+            &mut p,
+            &config,
+            serde_json::json!([{"op": "swap", "slot": 1, "asset": "IMG_3300", "start": 2}]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(p.slots[0].asset, ids[2], "the one inside the scope");
+        assert!(notes.iter().all(|n| !n.contains("outside")), "{notes:?}");
+
+        let err = edit(
+            &mut scoped(),
+            &config,
+            serde_json::json!([{"op": "swap", "slot": 1, "asset": "IMG_4400"}]),
+        )
+        .await
+        .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.contains(&format!(
+                "\"IMG_4400\" matches 2 clips within the scope ({})",
+                goa_march()
+            )),
+            "{err}"
+        );
+        assert!(err.contains(&ids[4].to_string()) && err.contains(&ids[5].to_string()));
+        assert!(!err.contains(&ids[6].to_string()), "{err}");
+
+        let mut p = scoped();
+        let notes = edit(
+            &mut p,
+            &config,
+            serde_json::json!([{"op": "swap", "slot": 1, "asset": ids[3].to_string()}]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(p.slots[0].asset, ids[3]);
+        assert_eq!(
+            notes,
+            vec![format!(
+                "swap 1: IMG_3300.MOV (taken 2025-03-12) is outside the project's scope ({}); \
+                 placed as asked",
+                goa_march()
+            )]
+        );
+        assert_eq!(p.scope, goa_march(), "the scope stays");
+    }
+
+    /// A Live Photo's still and movie share a name: with an in-point the
+    /// movie is meant; without one the name is ambiguous.
+    #[tokio::test]
+    async fn a_live_photo_name_with_an_in_point_means_its_movie() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let ids = clips(
+            &config,
+            &[
+                clip("0dd", "a/OLD.MOV", 20.0),
+                Clip {
+                    video: false,
+                    ..clip("1a", "b/IMG_2201.HEIC", 0.0)
+                },
+                clip("1b", "b/IMG_2201.MOV", 3.0),
+            ],
+        )
+        .await;
+        let mut p = cut(vec![turned_video(ids[0], 2.0)]);
+        edit(
+            &mut p,
+            &config,
+            serde_json::json!([{"op": "swap", "slot": 1, "asset": "IMG_2201", "start": 1}]),
+        )
+        .await
+        .unwrap();
+        assert_eq!((p.slots[0].asset, p.slots[0].start), (ids[2], 1.0));
+        let err = edit(
+            &mut cut(vec![turned_video(ids[0], 2.0)]),
+            &config,
+            serde_json::json!([{"op": "swap", "slot": 1, "asset": "IMG_2201"}]),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("\"IMG_2201\" matches 2 clips"),
+            "{err:#}"
+        );
+    }
+
+    /// A retime of the slot an exact swap moves is checked against the new
+    /// clip, not clamped to the old one.
+    #[tokio::test]
+    async fn a_retime_and_an_exact_swap_check_the_new_length_on_the_new_clip() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let ids = clips(
+            &config,
+            &[
+                clip("0dd", "a/OLD.MOV", 5.0),
+                clip("10", "b/TEN.MOV", 10.0),
+                clip("05", "c/FIVE.MOV", 5.0),
+            ],
+        )
+        .await;
+        let mut p = cut(vec![turned_video(ids[0], 4.0)]);
+        let notes = edit(
+            &mut p,
+            &config,
+            serde_json::json!([
+                {"op": "retime", "slot": 1, "secs": 6.0},
+                {"op": "swap", "slot": 1, "asset": "TEN", "start": 3},
+            ]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (p.slots[0].asset, p.slots[0].start, p.slots[0].duration),
+            (ids[1], 3.0, 6.0)
+        );
+        assert!(notes.is_empty(), "nothing clamped: {notes:?}");
+
+        let mut p = cut(vec![turned_video(ids[0], 4.0)]);
+        let err = edit(
+            &mut p,
+            &config,
+            serde_json::json!([
+                {"op": "retime", "slot": 1, "secs": 6.0},
+                {"op": "swap", "slot": 1, "asset": "FIVE"},
+            ]),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("FIVE.MOV is 5.0 s long, shorter than slot 1's 6.0 s"),
+            "{err:#}"
+        );
+    }
+
+    /// In one batch a query swap takes its own search's hit and an exact
+    /// swap its named clip; a rotate in the batch turns the exact pick; an
+    /// effect stays on its slot; and a pick that repeats a slot the reel
+    /// keeps is reported, one the same edit drops is not.
+    #[tokio::test]
+    async fn exact_and_query_swaps_share_a_batch_with_rotate_and_effects() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let ids = clips(
+            &config,
+            &[
+                Clip {
+                    vector: [0.0, 1.0],
+                    ..clip("0dd", "a/OLD.MOV", 20.0)
+                },
+                Clip {
+                    video: false,
+                    vector: [1.0, 0.0],
+                    ..clip("be", "b/best.heic", 0.0)
+                },
+                Clip {
+                    video: false,
+                    vector: [0.6, 0.8],
+                    ..clip("0e", "c/repeat.heic", 0.0)
+                },
+                Clip {
+                    vector: [0.6, 0.8],
+                    ..clip("a1b2c3d4", "d/IMG_2201.MOV", 20.0)
+                },
+                Clip {
+                    video: false,
+                    vector: [0.0, -1.0],
+                    ..clip("0f", "e/other.heic", 0.0)
+                },
+            ],
+        )
+        .await;
+        let (old, best, repeat, target, other) = (ids[0], ids[1], ids[2], ids[3], ids[4]);
+        let project = || {
+            let mut p = cut(vec![
+                photo_of(other),
+                turned_video(old, 4.0),
+                photo_of(repeat),
+            ]);
+            p.effects = vec![title("Goa", 2, 2)];
+            p
+        };
+        let ops: Vec<EditOp> = serde_json::from_value(serde_json::json!([
+            {"op": "swap", "slot": 1, "query": "the beach"},
+            {"op": "swap", "slot": 2, "asset": "a1b2c3d4", "start": 2.5},
+            {"op": "rotate", "slot": 2, "degrees": 180},
+        ]))
+        .unwrap();
+        let mut p = project();
+        let notes = apply_ops(&mut p, &ops, &config, &fixed_embedder([1.0, 0.0]))
+            .await
+            .unwrap();
+        assert_eq!(assets(&p), vec![best, target, repeat]);
+        assert_eq!((p.slots[1].start, p.slots[1].rotate), (2.5, 180));
+        assert_eq!(p.effects.len(), 1);
+        assert_eq!((p.effects[0].first, p.effects[0].last), (2, 2));
+        assert_eq!(
+            p.effects[0].effect.params_json(),
+            title("Goa", 2, 2).effect.params_json()
+        );
+        assert_eq!(reel::similar_to(&p.slots, 1), Some(vec![3]));
+        assert_eq!(
+            notes,
+            vec![
+                "swap 2: IMG_2201.MOV at 2.5 s repeats a moment already in the reel (slot 3)"
+                    .to_string()
+            ]
+        );
+
+        // Dropping the slot it repeats in the same edit: nothing to report.
+        let mut p = project();
+        let notes = edit(
+            &mut p,
+            &config,
+            serde_json::json!([
+                {"op": "swap", "slot": 2, "asset": "a1b2c3d4", "start": 2.5},
+                {"op": "drop", "slot": 3},
+            ]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(assets(&p), vec![other, target]);
+        assert!(notes.is_empty(), "{notes:?}");
     }
 }

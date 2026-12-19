@@ -178,6 +178,28 @@ pub struct SearchResult {
     pub longitude: Option<f64>,
 }
 
+/// An asset as a hit nothing scored: score 0, no matched frame, no speech.
+impl From<AssetDetail> for SearchResult {
+    fn from(d: AssetDetail) -> Self {
+        SearchResult {
+            id: d.id,
+            storage_path: d.storage_path,
+            score: 0.0,
+            frame_ts: None,
+            duration_secs: d.duration_secs,
+            speech: None,
+            mime_type: d.mime_type,
+            file_size: d.file_size,
+            thumbnails_generated: d.thumbnails_generated,
+            date_taken: d.date_taken,
+            camera_make: d.camera_make,
+            camera_model: d.camera_model,
+            latitude: d.latitude,
+            longitude: d.longitude,
+        }
+    }
+}
+
 /// Filesystem residue of one asset, for `eidetic rm`.
 #[derive(Debug)]
 pub struct RemovalManifest {
@@ -1441,22 +1463,7 @@ impl AssetsRepo {
     /// Metadata for a single asset in SearchResult shape (transcript hits
     /// that the semantic pass didn't already surface).
     async fn hydrate_one(&self, id: AssetId) -> crate::Result<Option<SearchResult>> {
-        Ok(self.fetch_by_id(id).await?.map(|d| SearchResult {
-            id: d.id,
-            storage_path: d.storage_path,
-            score: 0.0,
-            frame_ts: None,
-            duration_secs: d.duration_secs,
-            speech: None,
-            mime_type: d.mime_type,
-            file_size: d.file_size,
-            thumbnails_generated: d.thumbnails_generated,
-            date_taken: d.date_taken,
-            camera_make: d.camera_make,
-            camera_model: d.camera_model,
-            latitude: d.latitude,
-            longitude: d.longitude,
-        }))
+        Ok(self.fetch_by_id(id).await?.map(SearchResult::from))
     }
 
     /// Every image embedding `model_id` produced, with its path — input to
@@ -1577,6 +1584,67 @@ impl AssetsRepo {
                 ),
             }),
         }
+    }
+
+    /// Every asset `needle` may name, oldest first: its id (a hyphenated
+    /// UUID), a content-hash prefix of 8 to 64 hex digits, its storage path,
+    /// or its original filename ignoring ASCII case, with or without its
+    /// last extension (`img_2201` names `IMG_2201.MOV`, not
+    /// `IMG_2201.edited.jpg`). Several can match; the caller picks.
+    pub async fn find_assets(&self, needle: &str) -> crate::Result<Vec<AssetDetail>> {
+        let id = uuid::Uuid::parse_str(needle).ok().map(|u| u.to_string());
+        let prefix = ((8..=64).contains(&needle.len())
+            && needle.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| needle.to_ascii_lowercase());
+        let name = needle.to_ascii_lowercase();
+        let rows: Vec<DetailRow> = sqlx::query_as(FIND_SELECT)
+            .bind(&id)
+            .bind(&prefix)
+            .bind(needle)
+            .bind(&name)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(crate::Error::Query)?;
+        Ok(rows
+            .into_iter()
+            .filter(|r| {
+                // The SQL lets a name through with any extension after it;
+                // only the last one may be left out.
+                let file = r.original_filename.to_ascii_lowercase();
+                id.as_deref() == Some(r.id.as_str())
+                    || prefix.as_deref().is_some_and(|p| r.hash.starts_with(p))
+                    || r.storage_path == needle
+                    || file == name
+                    || file.rsplit_once('.').is_some_and(|(stem, _)| stem == name)
+            })
+            .map(DetailRow::into_detail)
+            .collect())
+    }
+
+    /// The listed assets' original filenames; ids not in the library are
+    /// absent from the map.
+    pub async fn fetch_original_filenames(
+        &self,
+        ids: &[AssetId],
+    ) -> crate::Result<std::collections::HashMap<AssetId, String>> {
+        if ids.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        let placeholders = std::iter::repeat_n("?", ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("SELECT id, original_filename FROM assets WHERE id IN ({placeholders})");
+        // Safe: constant text plus `?` placeholders; every value goes through `.bind`.
+        let mut q = sqlx::query_as::<_, (String, String)>(sqlx::AssertSqlSafe(sql));
+        for id in ids {
+            q = q.bind(id_text(*id));
+        }
+        Ok(q.fetch_all(&self.pool)
+            .await
+            .map_err(crate::Error::Query)?
+            .into_iter()
+            .map(|(id, name)| (parse_id(&id), name))
+            .collect())
     }
 
     /// Everything `eidetic rm` must clean off the filesystem for one asset,
@@ -2008,14 +2076,34 @@ impl AssetsRepo {
     }
 }
 
-const DETAIL_SELECT: &str = "SELECT id, hash, original_filename, storage_path, file_size, mime_type, \
+/// The columns a [`DetailRow`] reads, for every query that returns one.
+macro_rules! detail_columns {
+    () => {
+        "SELECT id, hash, original_filename, storage_path, file_size, mime_type, \
             imported_at, date_taken, latitude, longitude, camera_make, camera_model, \
             lens_make, lens_model, focal_length, focal_length_35mm, aperture, \
             shutter, iso, orientation, altitude, gps_direction, exif_raw, \
             country_code, country_name, admin1, place, place_distance_m, \
             thumbnails_generated, duration_secs, video_codec, \
             pixel_width, pixel_height, playback_path \
-     FROM assets WHERE id = ?";
+     FROM assets"
+    };
+}
+
+const DETAIL_SELECT: &str = concat!(detail_columns!(), " WHERE id = ?");
+
+/// The assets a clip name may mean (see [`AssetsRepo::find_assets`]): the
+/// id, a hash prefix, the storage path, or an original filename ignoring
+/// ASCII case, exactly or followed by any extension (narrowed in Rust).
+const FIND_SELECT: &str = concat!(
+    detail_columns!(),
+    " WHERE id = ?1 \
+       OR (?2 IS NOT NULL AND substr(hash, 1, length(?2)) = ?2) \
+       OR storage_path = ?3 \
+       OR lower(original_filename) = ?4 \
+       OR substr(lower(original_filename), 1, length(?4) + 1) = ?4 || '.' \
+     ORDER BY COALESCE(date_taken, imported_at), id"
+);
 
 #[derive(sqlx::FromRow)]
 struct DetailRow {
