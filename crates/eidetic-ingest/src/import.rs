@@ -101,135 +101,30 @@ async fn try_import_file(
         })?
         .len();
 
-    let exif = if mime_type.starts_with("image/") {
-        crate::meta::extract_exif(stage.path())
-    } else {
-        crate::meta::ExifData::default()
-    };
-
-    // Videos get their metadata from ffprobe instead of EXIF (ADR-0011). A
-    // probe failure downgrades to "imported without video metadata": the
-    // bytes still land, and the thumbnail/embed backfills re-probe later.
-    let video = if mime_type.starts_with("video/") {
-        match crate::video::probe(stage.path()) {
-            Ok(Some(p)) => Some(p),
-            Ok(None) => {
-                warn_ffmpeg_missing_once();
-                None
-            }
-            Err(e) => {
-                tracing::warn!(
-                    path = %path.display(),
-                    error = %e,
-                    "ffprobe failed; importing video without metadata"
-                );
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let meta = read_metadata(stage.path(), &mime_type, path);
 
     let (storage_path, created) = commit_staged(stage, &hash, ext.as_deref(), &config.library_dir)?;
 
-    let thumbnails_generated = if mime_type.starts_with("image/") {
-        let src = storage_path.clone();
-        let hash_clone = hash.clone();
-        let lib = config.library_dir.clone();
-        let result = tokio::task::spawn_blocking(move || {
-            crate::thumbnail::generate_thumbnails(&src, &hash_clone, &lib)
-        })
-        .await
-        .expect("thumbnail thread panicked");
-        match result {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::info!(
-                    path = %path.display(),
-                    error = %e,
-                    "thumbnail generation failed; asset stored without thumbnails (eidetic thumbnail will retry)"
-                );
-                false
-            }
-        }
-    } else if mime_type.starts_with("video/") && crate::video::ffmpeg().is_some() {
-        let src = storage_path.clone();
-        let hash_clone = hash.clone();
-        let lib = config.library_dir.clone();
-        let duration = video.as_ref().and_then(|v| v.duration_secs);
-        let result = tokio::task::spawn_blocking(move || {
-            crate::thumbnail::generate_video_thumbnails(&src, &hash_clone, &lib, duration)
-        })
-        .await
-        .expect("thumbnail thread panicked");
-        match result {
-            Ok(()) => true,
-            Err(e) => {
-                tracing::info!(
-                    path = %path.display(),
-                    error = %e,
-                    "video thumbnail failed; asset stored without thumbnails (eidetic thumbnail will retry)"
-                );
-                false
-            }
-        }
-    } else {
-        if mime_type.starts_with("video/") {
-            warn_ffmpeg_missing_once();
-        }
-        false
-    };
+    let thumbnails_generated = make_thumbnails(
+        &storage_path,
+        &hash,
+        &mime_type,
+        &meta,
+        &config.library_dir,
+        path,
+    )
+    .await;
 
-    // Photos carry GPS in EXIF, iPhone videos in the QuickTime location tag;
-    // either way the coordinates geocode identically.
-    let date_taken = exif
-        .date_taken
-        .or_else(|| video.as_ref().and_then(|v| v.date_taken));
-    let latitude = exif
-        .latitude
-        .or_else(|| video.as_ref().and_then(|v| v.latitude));
-    let longitude = exif
-        .longitude
-        .or_else(|| video.as_ref().and_then(|v| v.longitude));
-
-    let place = match (geocoder, latitude, longitude) {
-        (Some(g), Some(lat), Some(lon)) => g.lookup(lat, lon),
-        _ => None,
-    };
-
-    let new_asset = NewAsset {
+    let new_asset = new_asset(NewAssetParts {
         hash: hash_hex.clone(),
         original_filename,
         storage_path: storage_path.clone(),
         file_size,
-        mime_type: Some(mime_type),
-        date_taken,
-        latitude,
-        longitude,
-        camera_make: exif.camera_make,
-        camera_model: exif.camera_model,
-        lens_make: exif.lens_make,
-        lens_model: exif.lens_model,
-        focal_length: exif.focal_length,
-        focal_length_35mm: exif.focal_length_35mm,
-        aperture: exif.aperture,
-        shutter: exif.shutter,
-        iso: exif.iso,
-        orientation: exif.orientation,
-        altitude: exif.altitude,
-        gps_direction: exif.gps_direction,
-        exif_raw: exif.raw,
-        country_code: place.as_ref().map(|p| p.country_code.clone()),
-        country_name: place.as_ref().map(|p| p.country_name.clone()),
-        admin1: place.as_ref().map(|p| p.admin1.clone()),
-        place: place.as_ref().map(|p| p.place.clone()),
-        place_distance_m: place.as_ref().map(|p| p.distance_m),
+        mime_type,
+        meta,
         thumbnails_generated,
-        duration_secs: video.as_ref().and_then(|v| v.duration_secs),
-        video_codec: video.as_ref().and_then(|v| v.video_codec.clone()),
-        pixel_width: video.as_ref().and_then(|v| v.width),
-        pixel_height: video.as_ref().and_then(|v| v.height),
-    };
+        geocoder,
+    });
 
     // An insert error leaves a file we created in place on purpose: a
     // concurrent import of the same bytes and extension may have found it
@@ -258,6 +153,262 @@ async fn try_import_file(
             debug!(path = %path.display(), hash = %hash_hex, "duplicate");
             Ok(ImportOutcome::Duplicate(id))
         }
+    }
+}
+
+/// What a file says about itself: EXIF for a photo, ffprobe for a video.
+pub(crate) struct Metadata {
+    exif: crate::meta::ExifData,
+    video: Option<crate::video::VideoProbe>,
+}
+
+/// Read `path`'s metadata as `mime`. `shown` names the file in logs.
+///
+/// Videos get their metadata from ffprobe instead of EXIF (ADR-0011). A
+/// probe failure downgrades to "imported without video metadata": the
+/// bytes still land, and the thumbnail/embed backfills re-probe later.
+pub(crate) fn read_metadata(path: &Path, mime: &str, shown: &Path) -> Metadata {
+    let exif = if mime.starts_with("image/") {
+        crate::meta::extract_exif(path)
+    } else {
+        crate::meta::ExifData::default()
+    };
+    let video = if mime.starts_with("video/") {
+        match crate::video::probe(path) {
+            Ok(Some(p)) => Some(p),
+            Ok(None) => {
+                warn_ffmpeg_missing_once();
+                None
+            }
+            Err(e) => {
+                tracing::warn!(
+                    path = %shown.display(),
+                    error = %e,
+                    "ffprobe failed; importing video without metadata"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+    Metadata { exif, video }
+}
+
+/// Write both thumbnail sizes of `src` (named by `hash`) into
+/// `library_dir`, and say whether they were made. A failure is logged and
+/// left for `eidetic thumbnail` to retry. `shown` names the file in logs.
+pub(crate) async fn make_thumbnails(
+    src: &Path,
+    hash: &eidetic_core::Sha256,
+    mime: &str,
+    meta: &Metadata,
+    library_dir: &Path,
+    shown: &Path,
+) -> bool {
+    let is_video = mime.starts_with("video/");
+    let thumbnailable =
+        mime.starts_with("image/") || (is_video && crate::video::ffmpeg().is_some());
+    if !thumbnailable {
+        if is_video {
+            warn_ffmpeg_missing_once();
+        }
+        return false;
+    }
+    let (src, hash, lib) = (src.to_path_buf(), hash.clone(), library_dir.to_path_buf());
+    let duration = meta.video.as_ref().and_then(|v| v.duration_secs);
+    let result = tokio::task::spawn_blocking(move || {
+        if is_video {
+            crate::thumbnail::generate_video_thumbnails(&src, &hash, &lib, duration)
+        } else {
+            crate::thumbnail::generate_thumbnails(&src, &hash, &lib)
+        }
+    })
+    .await
+    .expect("thumbnail thread panicked");
+    match result {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::info!(
+                path = %shown.display(),
+                error = %e,
+                "thumbnail generation failed; asset stored without thumbnails (eidetic thumbnail will retry)"
+            );
+            false
+        }
+    }
+}
+
+/// Everything [`new_asset`] combines into one row.
+pub(crate) struct NewAssetParts<'a> {
+    pub hash: String,
+    pub original_filename: String,
+    pub storage_path: PathBuf,
+    pub file_size: u64,
+    pub mime_type: String,
+    pub meta: Metadata,
+    pub thumbnails_generated: bool,
+    pub geocoder: Option<&'a Geocoder>,
+}
+
+/// The asset row for a file, with its place geocoded. Photos carry GPS in
+/// EXIF, iPhone videos in the QuickTime location tag; either way the
+/// coordinates geocode identically.
+pub(crate) fn new_asset(parts: NewAssetParts<'_>) -> NewAsset {
+    let NewAssetParts {
+        hash,
+        original_filename,
+        storage_path,
+        file_size,
+        mime_type,
+        meta: Metadata { exif, video },
+        thumbnails_generated,
+        geocoder,
+    } = parts;
+    let date_taken = exif
+        .date_taken
+        .or_else(|| video.as_ref().and_then(|v| v.date_taken));
+    let latitude = exif
+        .latitude
+        .or_else(|| video.as_ref().and_then(|v| v.latitude));
+    let longitude = exif
+        .longitude
+        .or_else(|| video.as_ref().and_then(|v| v.longitude));
+
+    let place = match (geocoder, latitude, longitude) {
+        (Some(g), Some(lat), Some(lon)) => g.lookup(lat, lon),
+        _ => None,
+    };
+
+    NewAsset {
+        hash,
+        original_filename,
+        storage_path,
+        file_size,
+        mime_type: Some(mime_type),
+        date_taken,
+        latitude,
+        longitude,
+        camera_make: exif.camera_make,
+        camera_model: exif.camera_model,
+        lens_make: exif.lens_make,
+        lens_model: exif.lens_model,
+        focal_length: exif.focal_length,
+        focal_length_35mm: exif.focal_length_35mm,
+        aperture: exif.aperture,
+        shutter: exif.shutter,
+        iso: exif.iso,
+        orientation: exif.orientation,
+        altitude: exif.altitude,
+        gps_direction: exif.gps_direction,
+        exif_raw: exif.raw,
+        country_code: place.as_ref().map(|p| p.country_code.clone()),
+        country_name: place.as_ref().map(|p| p.country_name.clone()),
+        admin1: place.as_ref().map(|p| p.admin1.clone()),
+        place: place.as_ref().map(|p| p.place.clone()),
+        place_distance_m: place.as_ref().map(|p| p.distance_m),
+        thumbnails_generated,
+        duration_secs: video.as_ref().and_then(|v| v.duration_secs),
+        video_codec: video.as_ref().and_then(|v| v.video_codec.clone()),
+        pixel_width: video.as_ref().and_then(|v| v.width),
+        pixel_height: video.as_ref().and_then(|v| v.height),
+    }
+}
+
+/// What [`import_referenced`] did with one file inside a root.
+#[derive(Debug)]
+pub enum RefOutcome {
+    /// A new asset, referenced where it is.
+    Imported(AssetId),
+    /// The bytes were already in the library: the file is now one of that
+    /// asset's locations.
+    Linked(AssetId),
+    /// Not a photo or video.
+    Skipped,
+}
+
+/// Import the file `abs` (`rel` inside `root`) without copying it: hash it
+/// in place, read-only; read its metadata and write its thumbnails into the
+/// library exactly as a copy import does; and record it as a location of
+/// its asset, a new referenced one or the one that already has its hash.
+/// Nothing is written next to the file. A file that changes while it is
+/// read is refused ([`Error::ChangedWhileReading`]) and its thumbnails are
+/// removed.
+pub async fn import_referenced(
+    abs: &Path,
+    root: &eidetic_db::Root,
+    rel: &str,
+    repo: &AssetsRepo,
+    config: &Paths,
+    geocoder: Option<&Geocoder>,
+) -> Result<RefOutcome> {
+    let io = |source| Error::Io {
+        path: abs.to_path_buf(),
+        source,
+    };
+    let before = eidetic_core::roots::stamp(&std::fs::symlink_metadata(abs).map_err(io)?);
+    let mime_type = match crate::meta::detect_mime(abs)? {
+        Some(mime) if is_media(&mime) => mime,
+        _ => return Ok(RefOutcome::Skipped),
+    };
+    let hash = hash_file(abs)?;
+    let location = eidetic_db::NewLocation {
+        root: root.id,
+        rel: rel.to_string(),
+        size: before.0,
+        mtime_ns: before.1,
+    };
+    let roots = repo.roots();
+    let hash_hex = hash.to_string();
+    if let Some(id) = repo.find_by_hash(&hash_hex).await? {
+        let after = eidetic_core::roots::stamp(&std::fs::symlink_metadata(abs).map_err(io)?);
+        if after != before {
+            return Err(Error::ChangedWhileReading(abs.to_path_buf()));
+        }
+        roots.add_location(id, &location).await?;
+        return Ok(RefOutcome::Linked(id));
+    }
+
+    let meta = read_metadata(abs, &mime_type, abs);
+    let thumbnails_generated =
+        make_thumbnails(abs, &hash, &mime_type, &meta, &config.library_dir, abs).await;
+    let after = eidetic_core::roots::stamp(&std::fs::symlink_metadata(abs).map_err(io)?);
+    if after != before {
+        for size in [
+            crate::thumbnail::ThumbSize::Small,
+            crate::thumbnail::ThumbSize::Medium,
+        ] {
+            let _ = std::fs::remove_file(crate::thumbnail::thumbnail_path(
+                &config.library_dir,
+                &hash,
+                size,
+            ));
+        }
+        return Err(Error::ChangedWhileReading(abs.to_path_buf()));
+    }
+
+    let original_filename = abs
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "unknown".to_string());
+    let asset = new_asset(NewAssetParts {
+        hash: hash_hex,
+        original_filename,
+        storage_path: eidetic_db::roots::join_rel(&root.path, rel),
+        file_size: before.0,
+        mime_type,
+        meta,
+        thumbnails_generated,
+        geocoder,
+    });
+    match repo.insert_referenced(asset, &location).await? {
+        InsertOutcome::Inserted(id) => {
+            debug!(path = %abs.display(), "referenced");
+            Ok(RefOutcome::Imported(id))
+        }
+        // Another import recorded the same bytes first; this file is one of
+        // its locations now.
+        InsertOutcome::Existing(id) => Ok(RefOutcome::Linked(id)),
     }
 }
 

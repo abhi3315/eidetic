@@ -253,10 +253,8 @@ pub(crate) async fn dav(
                 .as_deref()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(mime::APPLICATION_OCTET_STREAM);
-            let response = match ServeFile::new_with_mime(&asset.storage_path, &mime)
-                .oneshot(req)
-                .await
-            {
+            let path = crate::handlers::original(&state, asset.id).await?;
+            let response = match ServeFile::new_with_mime(&path, &mime).oneshot(req).await {
                 Ok(response) => response,
                 Err(infallible) => match infallible {},
             };

@@ -59,6 +59,12 @@ uuid_newtype! {
     PersonId
 }
 
+uuid_newtype! {
+    /// A library root: a directory whose files are referenced in place
+    /// (ADR-0016).
+    RootId
+}
+
 /// A verified SHA-256 digest.
 ///
 /// Only constructable via [`Sha256::from_bytes`] (from real SHA-256 output)

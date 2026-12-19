@@ -62,6 +62,11 @@ pub(crate) enum ServerError {
     Io(#[source] std::io::Error),
     #[error("face crop failed: {0}")]
     CropFailed(String),
+    /// The asset's original is referenced in place and cannot be read now
+    /// (its root is not mounted, or the file moved or changed). The message
+    /// starts with `offline:` and says what to do.
+    #[error("{0}")]
+    Offline(String),
 }
 
 impl IntoResponse for ServerError {
@@ -105,6 +110,7 @@ impl IntoResponse for ServerError {
                     "Failed to render face crop.".to_string(),
                 )
             }
+            ServerError::Offline(why) => (StatusCode::SERVICE_UNAVAILABLE, why.clone()),
         };
         // Plain text, never HTML. These bodies quote request-derived strings
         // — a thumbnail size, a hash, a dav path — and rendering them as a

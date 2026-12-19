@@ -352,7 +352,7 @@ impl EideticMcp {
     }
 
     #[tool(
-        description = "Semantic search over the whole library: photo content, video moments (with the matching timestamp), and spoken words. Returns scored hits with asset ids and file paths."
+        description = "Semantic search over the whole library: photo content, video moments (with the matching timestamp), and spoken words. Returns scored hits with asset ids and file paths. Hits whose original is on an unmounted library root are marked offline ({root, why}; null when the original can be read); reels never use them."
     )]
     async fn search_library(
         &self,
@@ -502,12 +502,22 @@ impl EideticMcp {
                 // From EIDETIC_MODEL alone: stats must not pay the model load.
                 let (model_id, _dim) = eidetic_ml::active_model()?;
                 let s = self.repo.fetch_stats(model_id).await?;
+                let roots = self.repo.roots();
+                let storage = roots.storage_stats(&roots.snapshot().await?).await?;
                 Ok(json!({
                     "assets": s.total, "images": s.images, "videos": s.videos,
                     "embedded": s.embedded,
                     "model": model_id, "ready": s.ready(),
                     "pending": {"images": s.pending_images, "videos": s.pending_videos},
                     "bytes": s.total_bytes,
+                    "storage": {
+                        "roots": storage.roots,
+                        "roots_unavailable": storage.roots_unavailable,
+                        "copied": s.total - storage.referenced,
+                        "referenced": storage.referenced,
+                        "offline": storage.offline,
+                        "no_location": storage.no_location,
+                    },
                     "earliest": s.earliest.map(|d| d.format("%Y-%m-%d").to_string()),
                     "latest": s.latest.map(|d| d.format("%Y-%m-%d").to_string()),
                 }))
@@ -584,7 +594,7 @@ impl EideticMcp {
     }
 
     #[tool(
-        description = "Plan a reel from a prompt (or a recipe: see validate_recipe): search, quality-gate, beat-sync (with audio), assign shots (high-energy spans prefer measured motion; near-duplicate scenes and shots that would not fill the frame are held back). Writes a project file per plan and returns the cut list(s) — nothing is rendered yet; each slot carries motion, similar_to, fills_frame and geometry fields explained in the cut list's signals note. Iterate with edit_reel, then call render. \
+        description = "Plan a reel from a prompt (or a recipe: see validate_recipe): search, quality-gate, beat-sync (with audio), assign shots (high-energy spans prefer measured motion; near-duplicate scenes and shots that would not fill the frame are held back). Writes a project file per plan and returns the cut list(s) — nothing is rendered yet; each slot carries motion, similar_to, fills_frame and geometry fields explained in the cut list's signals note. Iterate with edit_reel, then call render. Assets on unmounted library roots are skipped and counted in the notes. \
             after and before (YYYY-MM-DD, before exclusive) and place (a place/state/country substring) scope the reel: every search the plan makes uses them, the prompt's, each recipe section's (together with the section's kind and person) and the narration's. The scope is saved in the project and returned as scope in the cut list, and edit_reel's query swaps search within it (an exact swap may name a clip outside it); a scope nothing in the library falls inside is refused naming it. Photo times are camera-local and video times UTC, so a day boundary can be a few hours off. \
             The output, its preview, its .otio and the project file must not exist yet, must not be reached through a symbolic link, and must lie outside the library directory; each project gets an id that its renders and exports carry, so later calls can replace those files and nothing else. \
             A recipe's effects are placed only when the effects engine is installed (`eidetic engine install`): a shape-split on the first run of 3-10 short, distinct slots of its section (the joints inside it become cuts), a punch-in on each stretch of its section's slots (up to 16 slots and 30 s each, skipping stretches no beat hits; only with music, since it zooms on the beat grid), a text-behind-subject on the first of its section's slots that passes the frame check, a subject-pop on the first cover-framed slot of 1-8 s in its section whose every frame holds a person who does not fill it (at most 3 shots are checked per text or subject-pop; the person-matte model, ~176 MB, is downloaded once for the first check). That check mattes every visible frame of a shot, as the full-size render of the project as planned does, so that render accepts a placed text or subject-pop; on a CPU it costs about a third of a second per frame, so a plan with either can take minutes per variation. A section listing alternatives places the first that fits, effects placed in the order shape-splits, punch-ins, then texts and subject-pops. Each project's notes say, one line per section asking for effects, where its effect went or why it was not placed (with alternatives, each tried one in turn), after an orientation: line when portrait overrode the recipe's orientation (leave portrait out to follow it) and a line counting the slots that still do not fill the frame (fills_frame false; prompt reels other than voiceover get that line too): tell the human, and add one by hand with edit_reel's add_effect where it did not fit."
@@ -598,7 +608,7 @@ impl EideticMcp {
 
     #[tool(
         description = "Mutate a reel project: swap a slot for a fresh search or an exact clip, move a slot's in-point, drop, pin/unpin, retime, set transitions (cut/crossfade/dip/slide/whip, e.g. \"crossfade:0.8\"), rotate, reorder, and add, re-param or remove effects such as titles. \
-            A query swap ({\"op\":\"swap\",\"slot\":4,\"query\":\"the waterfall\"}) searches within the project's saved scope (scope in the cut list: the date window and place create_reel was given) and prefers shots that repeat nothing already in the reel, falling back to a repeat (similar_to shows it). An exact swap ({\"op\":\"swap\",\"slot\":4,\"asset\":\"IMG_2201\",\"start\":12.5}: asset is an asset id, a hash prefix of 8+ hex digits, a storage path or an original filename, any case, extension optional; start is the in-point in seconds, 0 when left out, none for photos) places that clip as asked: it keeps the slot's length, is refused when the in-point plus that length does not fit in the clip (naming the latest in-point) or the name is ambiguous (candidates listed with id, date, place and length; a name with exactly one match in the scope takes it), and may name a clip outside the scope (the notes say so, and say when the clip repeats a slot). start alone ({\"op\":\"swap\",\"slot\":4,\"start\":3.5}) moves the slot's own in-point and keeps everything else. Each slot's filename, asset and start in the cut list name what to give. A slot placed by hand has score 0: that is not a weak match, so pin it to keep it; no op changes the scope. \
+            A query swap ({\"op\":\"swap\",\"slot\":4,\"query\":\"the waterfall\"}) searches within the project's saved scope (scope in the cut list: the date window and place create_reel was given) and prefers shots that repeat nothing already in the reel, falling back to a repeat (similar_to shows it). An exact swap ({\"op\":\"swap\",\"slot\":4,\"asset\":\"IMG_2201\",\"start\":12.5}: asset is an asset id, a hash prefix of 8+ hex digits, a storage path or an original filename, any case, extension optional; start is the in-point in seconds, 0 when left out, none for photos) places that clip as asked: it keeps the slot's length, is refused when the in-point plus that length does not fit in the clip (naming the latest in-point) or the name is ambiguous (candidates listed with id, date, place and length; a name with exactly one match in the scope takes it), and may name a clip outside the scope (the notes say so, and say when the clip repeats a slot). start alone ({\"op\":\"swap\",\"slot\":4,\"start\":3.5}) moves the slot's own in-point and keeps everything else. Each slot's filename, asset and start in the cut list name what to give. A slot placed by hand has score 0: that is not a weak match, so pin it to keep it; no op changes the scope. Assets on unmounted library roots are skipped and counted in the notes; a slot whose original is offline is noted, and an op that must read its footage (a video retime, a cutout check) is refused until the root is back or the slot is swapped. \
             Index basis: every slot number in one call — reorder included — is the 1-based \"n\" from the cut list BEFORE the call; a drop does not renumber later ops. \
             Ops apply in a fixed order regardless of how they are listed: pin/unpin, retime, transition, swap, rotate, drop, reorder. \
             look grades the whole reel (natural, vivid, warm, cool, film, mono; {\"op\":\"look\",\"look\":\"warm\"}, no slot). \
@@ -699,18 +709,19 @@ impl EideticMcp {
                 target.before_publish = Some(std::sync::Arc::new(check));
                 let engine = p.engine.unwrap_or_default();
                 let rendered_with = engine.resolve(&proj.effects)?;
-                let notes = project::render_project(&proj, &target, &self.config.paths, engine)
-                    .await
-                    .map_err(|e| {
-                        if proj.effects.is_empty() {
-                            return e;
-                        }
-                        e.context(
-                            "the render failed and the project is unchanged; if an effect was \
+                let notes =
+                    project::render_project(&proj, &target, &self.config.paths, &self.repo, engine)
+                        .await
+                        .map_err(|e| {
+                            if proj.effects.is_empty() {
+                                return e;
+                            }
+                            e.context(
+                                "the render failed and the project is unchanged; if an effect was \
                          refused, remove it with edit_reel {\"op\": \"remove_effect\", \
                          \"effect\": N} (N as the error numbers it) and render again",
-                        )
-                    })?;
+                            )
+                        })?;
                 let mut out = json!({
                     "output": target.path,
                     "size": format!("{}x{}", target.width, target.height),
@@ -740,8 +751,15 @@ impl EideticMcp {
         reply(
             async {
                 let path = PathBuf::from(&p.project);
-                let proj = ReelProject::load_untrusted(&path).await?;
+                let mut proj = ReelProject::load_untrusted(&path).await?;
                 let id = proj.require_id(&path, "export_otio")?;
+                // Referenced originals are exported where they are now; an
+                // offline one keeps its last path, with a note.
+                let resolved = project::resolve_originals(&mut proj.slots, &self.repo).await?;
+                let mut notes = resolved.notes;
+                notes.extend(resolved.offline.iter().map(|(i, o)| {
+                    format!("slot {}: {o}; exported with its last known path", i + 1)
+                }));
                 let otio_path = otio::path_for(&proj.output);
                 let target = otio_path.clone();
                 let lib = self.config.paths.library_dir.clone();
@@ -761,7 +779,7 @@ impl EideticMcp {
                     otio::write(&target, &timeline)
                 })
                 .await?;
-                Ok(json!({ "otio": otio_path }))
+                Ok(json!({ "otio": otio_path, "notes": notes }))
             }
             .await,
         )
@@ -789,13 +807,33 @@ impl EideticMcp {
             let path = PathBuf::from(&p.project);
             let proj = ReelProject::load_untrusted(&path).await?;
             let first = p.first.unwrap_or(1) as usize;
-            let sheet = preview::contact_sheet(
+            let sheet = match preview::contact_sheet(
                 &proj,
                 first,
                 &self.config.paths.library_dir,
                 &self.config.paths.cache_dir,
             )
-            .await?;
+            .await
+            {
+                Ok(sheet) => sheet,
+                Err(e) => {
+                    // Files referenced in place are outside the library, so
+                    // the privacy check refuses them; say that is why.
+                    let roots = self.repo.roots().list_roots().await.unwrap_or_default();
+                    let in_root = proj.slots.iter().enumerate().find_map(|(i, s)| {
+                        let root = roots.iter().find(|r| s.source.starts_with(&r.path))?;
+                        Some((i + 1, root.path.clone()))
+                    });
+                    if let Some((n, root)) = in_root {
+                        anyhow::bail!(
+                            "slot {n}: preview_sheet cannot show files inside library roots yet \
+                             ({})",
+                            root.display()
+                        );
+                    }
+                    return Err(e);
+                }
+            };
             let last = sheet.tiles.last().map_or(first, |t| t.n);
             let total = proj.slots.len();
             let meta = json!({
@@ -841,6 +879,11 @@ impl EideticMcp {
             .search(&p.query, &emb, model_id, limit, &filters)
             .await
             .context("search failed")?;
+        let ids: Vec<_> = results.iter().map(|r| r.id).collect();
+        let roots = self.repo.roots();
+        let offline = roots
+            .offline(&ids, &roots.snapshot_for(&ids).await?)
+            .await?;
         Ok(json!({
             "hits": results.iter().map(|r| {
                 let mut hit = json!({
@@ -848,6 +891,10 @@ impl EideticMcp {
                     "path": r.storage_path,
                     "kind": if r.frame_ts.is_some() { "video" } else { "image" },
                     "score": round2(r.score as f64),
+                    "offline": offline.get(&r.id).map(|o| json!({
+                        "root": o.root,
+                        "why": o.why.slug(),
+                    })),
                 });
                 let o = hit.as_object_mut().expect("hit is an object literal");
                 if let Some(ts) = r.frame_ts {

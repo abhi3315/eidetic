@@ -132,6 +132,9 @@ pub(crate) async fn run(
         .fetch_videos_unembedded(model_id)
         .await
         .context("failed to fetch unembedded videos")?;
+    let unembedded = crate::readable_originals(&repo, unembedded, |(id, path)| (*id, path)).await?;
+    let videos_unembedded =
+        crate::readable_originals(&repo, videos_unembedded, |(id, path, _)| (*id, path)).await?;
 
     // Videos need ffmpeg for frame extraction AND ffprobe for
     // durations (ADR-0011) — sampling without a duration would store

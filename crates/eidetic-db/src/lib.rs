@@ -19,6 +19,12 @@ pub use assets::{
     SearchResult,
 };
 
+pub mod roots;
+pub use roots::{
+    ExcludeChange, FinishCounts, FinishRescan, Location, NewLocation, Offline, Original, RefAsset,
+    RefLocation, Root, RootChange, RootState, RootsRepo, Snapshot, StorageStats, Why,
+};
+
 pub mod cluster;
 pub use cluster::{ClusterParams, Constraints, Face, PersonExemplars, ProposedPerson};
 

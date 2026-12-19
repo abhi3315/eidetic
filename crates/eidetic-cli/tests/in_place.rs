@@ -1,0 +1,512 @@
+//! Libraries that reference originals in place (ADR-0016), through the real
+//! binary: `import --in-place`, `rescan`, the background passes, `rm` and
+//! `verify` never create, change or remove anything inside a root, and
+//! roots that overlap the library or each other are refused.
+//!
+//! Hermetic: every Eidetic path and HOME point into a per-test temp dir.
+//! Video steps need ffmpeg and are skipped without it. Face detection runs
+//! when the face models are already in the models cache (else only
+//! clustering runs; `EIDETIC_REQUIRE_PLAN=1` makes a missing model a
+//! failure).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::{Duration, SystemTime};
+
+fn scratch() -> tempfile::TempDir {
+    let root = std::fs::canonicalize(std::env::temp_dir()).expect("the temp dir resolves");
+    tempfile::tempdir_in(root).expect("create a test home")
+}
+
+/// Every path the binary could touch points into `home`.
+fn hermetic(cmd: &mut Command, home: &Path) {
+    let tmp = home.join("tmp");
+    std::fs::create_dir_all(&tmp).expect("create the child's TMPDIR");
+    cmd.env("HOME", home)
+        .env("TMPDIR", tmp)
+        .env("EIDETIC_CACHE_DIR", home.join("eidetic-cache"))
+        .env("XDG_CACHE_HOME", home.join("cache"))
+        .env("EIDETIC_DATABASE_PATH", home.join("eidetic.db"))
+        .env("EIDETIC_LIBRARY_DIR", home.join("library"))
+        .env("EIDETIC_MODELS_CACHE", home.join("models"))
+        .env("EIDETIC_MODEL", "base")
+        .env("EIDETIC_LOG", "error");
+}
+
+fn eidetic(home: &Path, args: &[&str]) -> Output {
+    eidetic_env(home, args, &[])
+}
+
+fn eidetic_env(home: &Path, args: &[&str], envs: &[(&str, &Path)]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_eidetic"));
+    cmd.args(args);
+    hermetic(&mut cmd, home);
+    cmd.envs(envs.iter().copied());
+    cmd.output().expect("run eidetic")
+}
+
+fn text(out: &[u8]) -> String {
+    String::from_utf8_lossy(out).into_owned()
+}
+
+/// Run and require success, returning stdout and stderr.
+fn ok(home: &Path, args: &[&str]) -> (String, String) {
+    let out = eidetic(home, args);
+    assert!(
+        out.status.success(),
+        "eidetic {args:?} failed:\n{}\n{}",
+        text(&out.stdout),
+        text(&out.stderr)
+    );
+    (text(&out.stdout), text(&out.stderr))
+}
+
+fn jpeg(path: &Path, seed: u8) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    image::RgbImage::from_fn(64, 48, |x, y| {
+        image::Rgb([
+            (x as u8).wrapping_mul(seed),
+            (y as u8).wrapping_add(seed),
+            seed,
+        ])
+    })
+    .save_with_format(path, image::ImageFormat::Jpeg)
+    .unwrap();
+}
+
+fn ffmpeg_present() -> bool {
+    Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// A one-second MPEG-4 Part 2 clip: not browser-playable, so `transcode`
+/// has work to do.
+fn clip(path: &Path, source: &str) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let out = Command::new("ffmpeg")
+        .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+        .arg(format!("{source}=duration=1:size=160x120:rate=10"))
+        .args(["-c:v", "mpeg4"])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out.stderr));
+}
+
+/// Every entry under `dir`, relative: its kind, length, mtime and bytes.
+type Tree = BTreeMap<PathBuf, (bool, u64, SystemTime, Vec<u8>)>;
+
+fn tree(dir: &Path) -> Tree {
+    fn walk(base: &Path, dir: &Path, out: &mut Tree) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let md = std::fs::symlink_metadata(&path).unwrap();
+            let bytes = if md.is_file() {
+                std::fs::read(&path).unwrap()
+            } else {
+                Vec::new()
+            };
+            out.insert(
+                path.strip_prefix(base).unwrap().to_path_buf(),
+                (md.is_dir(), md.len(), md.modified().unwrap(), bytes),
+            );
+            if md.is_dir() {
+                walk(base, &path, out);
+            }
+        }
+    }
+    let mut out = Tree::new();
+    walk(dir, dir, &mut out);
+    out
+}
+
+/// Run `f` against the test's database, on a runtime of its own.
+fn with_db<T, F: std::future::Future<Output = T>>(
+    home: &Path,
+    f: impl FnOnce(eidetic_db::AssetsRepo, eidetic_db::FacesRepo) -> F,
+) -> T {
+    let config = eidetic_core::Config {
+        paths: eidetic_core::config::Paths {
+            library_dir: home.join("library"),
+            models_cache: home.join("models"),
+            cache_dir: home.join("eidetic-cache"),
+        },
+        database_path: home.join("eidetic.db"),
+    };
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let pool = eidetic_db::connect(&config).await.unwrap();
+        let out = f(
+            eidetic_db::AssetsRepo::new(pool.clone()),
+            eidetic_db::FacesRepo::new(pool.clone()),
+        )
+        .await;
+        pool.close().await;
+        out
+    })
+}
+
+/// The asset holding `file`'s bytes.
+fn asset_of(home: &Path, file: &Path) -> eidetic_db::AssetDetail {
+    let hash = eidetic_ingest::hash_file(file).unwrap().to_string();
+    with_db(home, |repo, _| async move {
+        let id = repo.find_by_hash(&hash).await.unwrap().expect("imported");
+        repo.fetch_by_id(id).await.unwrap().unwrap()
+    })
+}
+
+fn fetch(home: &Path, id: eidetic_core::AssetId) -> Option<eidetic_db::AssetDetail> {
+    with_db(home, |repo, _| async move {
+        repo.fetch_by_id(id).await.unwrap()
+    })
+}
+
+fn stored_roots(home: &Path) -> Vec<eidetic_db::Root> {
+    with_db(home, |repo, _| async move {
+        repo.roots().list_roots().await.unwrap()
+    })
+}
+
+/// A summary line of `import --in-place`, as it pads them.
+fn line(label: &str, n: usize, what: &str) -> String {
+    format!("{label:<10} {n:>6} {what}")
+}
+
+/// The models cache with the default face models (YuNet + AuraFace), or
+/// None after saying why.
+fn face_models() -> Option<PathBuf> {
+    let required = std::env::var("EIDETIC_REQUIRE_PLAN").is_ok_and(|v| v == "1");
+    let models = eidetic_core::Config::from_env()
+        .ok()
+        .map(|c| c.paths.models_cache);
+    let cached = |repo: &str, file: &str, models: &Path| {
+        std::fs::read_dir(models.join(repo).join("snapshots"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|snap| snap.path().join(file).is_file())
+    };
+    match models {
+        Some(m)
+            if cached(
+                "models--opencv--face_detection_yunet",
+                "face_detection_yunet_2023mar.onnx",
+                &m,
+            ) && cached("models--fal--AuraFace-v1", "glintr100.onnx", &m) =>
+        {
+            Some(m)
+        }
+        _ => {
+            assert!(
+                !required,
+                "EIDETIC_REQUIRE_PLAN=1, but the face models are not cached"
+            );
+            eprintln!("face models not cached; faces runs clustering only");
+            None
+        }
+    }
+}
+
+/// Every command an in-place library runs leaves the root exactly as it
+/// was: nothing is created, changed or removed in it, and the library holds
+/// only derived files. `rm --force` removes the rows, thumbnails and face
+/// crops of a referenced asset and says the original stayed.
+#[test]
+fn no_command_writes_inside_a_root() {
+    let home = scratch();
+    let h = home.path();
+    let root = h.join("photos");
+    jpeg(&root.join("a.jpg"), 3);
+    jpeg(&root.join("trip/b.jpg"), 7);
+    std::fs::copy(root.join("a.jpg"), root.join("trip/a-again.jpg")).unwrap();
+    std::fs::write(root.join("notes.txt"), b"not media").unwrap();
+    let video = ffmpeg_present();
+    if video {
+        clip(&root.join("clip.mp4"), "testsrc");
+    }
+    let before = tree(&root);
+    let arg = root.to_str().unwrap();
+
+    let (out, _) = ok(h, &["import", "--in-place", arg]);
+    assert!(out.contains(&format!("Root       {arg} (new)")), "{out}");
+    let imported = if video { 3 } else { 2 };
+    assert!(out.contains(&line("Imported", imported, "files")), "{out}");
+    assert!(out.contains(&line("Linked", 1, "files already")), "{out}");
+
+    let (out, _) = ok(h, &["rescan"]);
+    assert!(
+        out.contains(&format!(
+            "{arg}: {} trusted, 0 re-hashed, 0 imported",
+            imported + 1
+        )),
+        "{out}"
+    );
+    ok(h, &["thumbnail"]);
+    if video {
+        let (out, _) = ok(h, &["transcode"]);
+        assert!(out.contains("Transcoding 1 video(s)"), "{out}");
+    }
+    match face_models() {
+        Some(models) => {
+            let out = eidetic_env(h, &["faces"], &[("EIDETIC_MODELS_CACHE", &models)]);
+            assert!(out.status.success(), "{}", text(&out.stderr));
+        }
+        None => {
+            ok(h, &["faces", "--cluster-only"]);
+        }
+    }
+    let (out, _) = ok(h, &["verify"]);
+    assert!(out.contains("0 changed, 0 offline"), "{out}");
+
+    // No copy: the library holds only derived trees.
+    for entry in std::fs::read_dir(h.join("library")).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(name.starts_with('.'), "the library holds {name}");
+    }
+
+    // rm on a referenced asset with a face crop on disk.
+    let b = asset_of(h, &root.join("trip/b.jpg"));
+    assert!(b.referenced);
+    assert_eq!(b.storage_path, root.join("trip/b.jpg"));
+    let face = with_db(h, |_, faces| async move {
+        let face = eidetic_db::NewFace {
+            asset_id: b.id,
+            bbox: (1.0, 1.0, 10.0, 10.0),
+            landmarks: [(2.0, 2.0); 5],
+            score: 0.9,
+            embedding: vec![0.0; 512],
+            ts_secs: None,
+        };
+        faces
+            .record_detection(b.id, &[face], "test-detector", "test-embedder")
+            .await
+            .unwrap()[0]
+    });
+    let crop = h
+        .join("library/.faces")
+        .join(format!("{}.jpg", face.as_uuid()));
+    std::fs::create_dir_all(crop.parent().unwrap()).unwrap();
+    std::fs::write(&crop, b"crop").unwrap();
+    let thumbs: Vec<PathBuf> = [
+        eidetic_ingest::thumbnail::ThumbSize::Small,
+        eidetic_ingest::thumbnail::ThumbSize::Medium,
+    ]
+    .into_iter()
+    .map(|s| eidetic_ingest::thumbnail::thumbnail_path(&h.join("library"), &b.hash, s))
+    .collect();
+    assert!(thumbs.iter().all(|t| t.is_file()));
+
+    let (out, _) = ok(h, &["rm", &b.id.to_string()]);
+    assert!(
+        out.contains("referenced in place, the original stays"),
+        "{out}"
+    );
+    let (out, _) = ok(h, &["rm", "--force", &b.id.to_string()]);
+    assert!(
+        out.contains(&format!(
+            "the original was left in place: {}",
+            root.join("trip/b.jpg").display()
+        )),
+        "{out}"
+    );
+    assert!(out.contains(&format!("eidetic rescan {arg}")), "{out}");
+    assert!(!crop.exists(), "the face crop is removed");
+    assert!(
+        thumbs.iter().all(|t| !t.exists()),
+        "the thumbnails are removed"
+    );
+    assert!(fetch(h, b.id).is_none());
+
+    ok(h, &["verify"]);
+    assert_eq!(tree(&root), before, "the root changed");
+}
+
+/// A clip edited in place is a new asset; the asset of its old bytes has no
+/// known original any more, so `transcode` holds it back (not a failure)
+/// and transcodes the new one.
+#[test]
+fn transcode_holds_back_an_asset_whose_original_was_edited_away() {
+    if !ffmpeg_present() {
+        eprintln!("skipping: ffmpeg is not installed");
+        return;
+    }
+    let home = scratch();
+    let h = home.path();
+    let root = h.join("videos");
+    clip(&root.join("one.mp4"), "testsrc");
+    clip(&root.join("two.mp4"), "smptebars");
+    let arg = root.to_str().unwrap();
+    ok(h, &["import", "--in-place", arg]);
+    let old = asset_of(h, &root.join("one.mp4"));
+
+    clip(&root.join("one.mp4"), "rgbtestsrc");
+    let later = SystemTime::now() + Duration::from_secs(5);
+    std::fs::File::options()
+        .write(true)
+        .open(root.join("one.mp4"))
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+    let (out, _) = ok(h, &["rescan", arg]);
+    assert!(out.contains("1 edited"), "{out}");
+    let new = asset_of(h, &root.join("one.mp4"));
+    assert_ne!(new.id, old.id);
+
+    let before = tree(&root);
+    let (out, err) = ok(h, &["transcode"]);
+    assert!(
+        err.contains("Skipping 1 asset(s) with no known original"),
+        "{out}\n{err}"
+    );
+    assert!(out.contains("Transcoding 2 video(s)"), "{out}");
+    assert!(fetch(h, old.id).unwrap().playback_path.is_none());
+    let played = fetch(h, new.id).unwrap().playback_path;
+    assert!(played.is_some_and(|p| p.starts_with(h.join("library"))));
+    assert_eq!(tree(&root), before, "the root changed");
+}
+
+/// `verify` re-hashes referenced files: rewritten bytes are CHANGED (exit
+/// 1, and that location is dropped), a deleted file is OFFLINE, and a root
+/// that is not there is UNAVAILABLE once, which alone is not a failure.
+#[test]
+fn verify_reports_changed_offline_and_unavailable_files() {
+    let home = scratch();
+    let h = home.path();
+    let root = h.join("photos");
+    for (name, seed) in [("a.jpg", 1), ("b.jpg", 2), ("c.jpg", 3)] {
+        jpeg(&root.join(name), seed);
+    }
+    let arg = root.to_str().unwrap();
+    ok(h, &["import", "--in-place", arg]);
+    let a = asset_of(h, &root.join("a.jpg"));
+    let b = asset_of(h, &root.join("b.jpg"));
+
+    jpeg(&root.join("a.jpg"), 9);
+    std::fs::remove_file(root.join("b.jpg")).unwrap();
+    let before = tree(&root);
+    let out = eidetic(h, &["verify"]);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains(&format!(
+            "CHANGED  {}  {}",
+            a.id,
+            root.join("a.jpg").display()
+        )),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!(
+            "OFFLINE  {}  {}",
+            b.id,
+            root.join("b.jpg").display()
+        )),
+        "{err}"
+    );
+    assert!(text(&out.stdout).contains("1 ok, 0 corrupt, 0 missing, 1 changed, 1 offline"));
+    assert_eq!(tree(&root), before, "verify wrote inside the root");
+    let manifest = with_db(h, |repo, _| async move {
+        repo.fetch_removal_manifest(a.id).await.unwrap().unwrap()
+    });
+    assert!(
+        manifest.locations.is_empty(),
+        "the changed location is dropped"
+    );
+
+    std::fs::rename(&root, h.join("unplugged")).unwrap();
+    let out = eidetic(h, &["verify"]);
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains(&format!("UNAVAILABLE  {arg} (2 file(s) not checked)")),
+        "{err}"
+    );
+    assert!(
+        err.contains(&format!("OFFLINE  {}  (no known location", a.id)),
+        "{err}"
+    );
+}
+
+/// `--exclude` adds to a root's stored patterns; `--replace-excludes`
+/// replaces them, and with no pattern clears them.
+#[test]
+fn excludes_add_up_and_can_be_replaced() {
+    let home = scratch();
+    let h = home.path();
+    let root = h.join("photos");
+    jpeg(&root.join("a.jpg"), 1);
+    jpeg(&root.join("Hidden/b.jpg"), 2);
+    let arg = root.to_str().unwrap();
+    let stored = || -> Vec<String> {
+        let roots = stored_roots(h);
+        roots[0]
+            .excludes
+            .0
+            .iter()
+            .map(|p| p.as_str().to_string())
+            .collect()
+    };
+
+    let (out, _) = ok(h, &["import", "--in-place", arg, "--exclude", "*.aae"]);
+    assert!(out.contains(&line("Imported", 2, "files")), "{out}");
+    let (out, _) = ok(h, &["import", "--in-place", arg, "--exclude", "Hidden/*"]);
+    assert!(out.contains("(1 exclude(s) added)"), "{out}");
+    assert!(
+        out.contains(&line("Dropped", 1, "paths (excluded)")),
+        "{out}"
+    );
+    assert_eq!(stored(), ["*.aae", "Hidden/*"]);
+
+    let (out, _) = ok(h, &["import", "--in-place", arg, "--replace-excludes"]);
+    assert!(out.contains("(excludes replaced)"), "{out}");
+    assert!(out.contains(&line("Linked", 1, "files already")), "{out}");
+    assert!(stored().is_empty());
+
+    let out = eidetic(h, &["import", "--in-place", arg, "--exclude", "/abs"]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("\"/abs\""),
+        "{}",
+        text(&out.stderr)
+    );
+}
+
+/// A root inside the library, a root holding the library, and roots nested
+/// either way are refused, naming both paths, and nothing is registered.
+#[test]
+fn overlapping_roots_are_refused_naming_both_paths() {
+    let home = scratch();
+    let h = home.path();
+    let library = h.join("library");
+    jpeg(&library.join("inside/a.jpg"), 1);
+    jpeg(&h.join("outer/inner/a.jpg"), 2);
+    jpeg(&h.join("solo/sub/a.jpg"), 3);
+    let refused = |dir: &Path, other: &Path| {
+        let out = eidetic(h, &["import", "--in-place", dir.to_str().unwrap()]);
+        let err = text(&out.stderr);
+        assert!(!out.status.success(), "{} was accepted", dir.display());
+        assert!(err.contains(&dir.display().to_string()), "{err}");
+        assert!(err.contains(&other.display().to_string()), "{err}");
+    };
+
+    refused(&library.join("inside"), &library);
+    refused(h, &library);
+    ok(
+        h,
+        &[
+            "import",
+            "--in-place",
+            h.join("outer/inner").to_str().unwrap(),
+        ],
+    );
+    refused(&h.join("outer"), &h.join("outer/inner"));
+    ok(
+        h,
+        &["import", "--in-place", h.join("solo").to_str().unwrap()],
+    );
+    refused(&h.join("solo/sub"), &h.join("solo"));
+    let roots = stored_roots(h);
+    assert_eq!(roots.len(), 2, "{roots:?}");
+}

@@ -25,6 +25,24 @@ pub enum Error {
     },
     #[error("database error: {0}")]
     Db(#[from] eidetic_db::Error),
+    /// A directory cannot be a library root where it is (ADR-0016): roots
+    /// and Eidetic's own directories never contain one another, and roots
+    /// do not nest.
+    #[error("cannot use {} as a library root: {why} {}", .root.display(), .other.display())]
+    RootRefused {
+        root: PathBuf,
+        other: PathBuf,
+        why: &'static str,
+    },
+    #[error("{} is not a directory", .0.display())]
+    NotADirectory(PathBuf),
+    /// The file's size or mtime changed while it was hashed and read, so
+    /// what was read may not be what is there; the next rescan tries again.
+    #[error("{} changed while it was being read; rescan it later", .0.display())]
+    ChangedWhileReading(PathBuf),
+    /// Locations are stored as UTF-8 text.
+    #[error("{} has a name that is not valid UTF-8; rename it to import it", .0.display())]
+    NonUtf8Path(PathBuf),
     #[error("dng preview extraction failed: {0}")]
     Dng(#[source] eidetic_core::dng::Error),
     #[error("ffprobe failed for {path}: {detail}")]

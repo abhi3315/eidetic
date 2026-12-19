@@ -44,6 +44,28 @@ enum Command {
     Import {
         /// File or directory to import.
         path: PathBuf,
+        /// Reference the files where they are instead of copying them into
+        /// the library. <path> becomes a library root; nothing inside it is
+        /// written.
+        #[arg(long)]
+        in_place: bool,
+        /// Skip files or directories matching this glob (`*`, `?`,
+        /// case-insensitive; no `/` matches a name anywhere, a pattern with
+        /// `/` is anchored at the root). Added to the root's stored
+        /// excludes. Repeatable.
+        #[arg(long, value_name = "GLOB", requires = "in_place")]
+        exclude: Vec<String>,
+        /// Replace the root's stored excludes with the given --exclude list
+        /// (none clears them).
+        #[arg(long, requires = "in_place")]
+        replace_excludes: bool,
+    },
+    /// Re-read library roots: trust files whose size and mtime are
+    /// unchanged, re-hash changed ones, import new ones, follow moves, mark
+    /// vanished files offline. All roots when none is given.
+    Rescan {
+        /// A root added with `eidetic import --in-place`.
+        root: Option<PathBuf>,
     },
     /// Show library statistics.
     Stats,
@@ -293,7 +315,8 @@ enum Command {
         threshold: Option<f32>,
     },
     /// Remove assets from the library: the database rows, the stored
-    /// original, thumbnails, playback copies and face crops. Without
+    /// original, thumbnails, playback copies and face crops. An original
+    /// referenced in place inside a library root is never deleted. Without
     /// --force this only prints what would be removed.
     Rm {
         /// Asset references: id, content hash, storage path, or an
@@ -305,7 +328,10 @@ enum Command {
         force: bool,
     },
     /// Verify library integrity: re-hash every stored original against the
-    /// database and report corruption, missing files and orphans.
+    /// database and report corruption, missing files and orphans. Files
+    /// referenced in place are reported CHANGED (and that location is
+    /// dropped from the database) or OFFLINE; nothing inside a root is
+    /// written.
     Verify,
     /// Serve the library to an AI agent over MCP on stdio (goals-v0.8.md).
     /// By default tools return metadata only — paths, timecodes, scores,
@@ -555,10 +581,23 @@ fn open_geocoder() -> Option<eidetic_core::geocoder::Geocoder> {
 }
 
 const VALID_FIELDS: &[&str] = &[
-    "path", "score", "date", "make", "model", "lat", "lon", "mime", "ts", "speech",
+    "path", "score", "date", "make", "model", "lat", "lon", "mime", "ts", "speech", "offline",
 ];
 
-fn format_result(r: &eidetic_db::SearchResult, fields: &[String]) -> String {
+/// Where an offline hit's original was, for search output: its root, or
+/// `no-location`.
+fn offline_where(o: &eidetic_db::Offline) -> String {
+    match &o.root {
+        Some(root) => root.display().to_string(),
+        None => "no-location".into(),
+    }
+}
+
+fn format_result(
+    r: &eidetic_db::SearchResult,
+    fields: &[String],
+    offline: Option<&eidetic_db::Offline>,
+) -> String {
     let mut parts = Vec::new();
     for field in fields {
         let value = match field.as_str() {
@@ -576,6 +615,7 @@ fn format_result(r: &eidetic_db::SearchResult, fields: &[String]) -> String {
             // For videos: the second offset of the best-matching moment.
             "ts" => r.frame_ts.map(|ts| format!("{ts:.1}")).unwrap_or_default(),
             "speech" => r.speech.clone().unwrap_or_default(),
+            "offline" => offline.map(offline_where).unwrap_or_default(),
             other => unreachable!(
                 "unknown field {other:?} should have been rejected by VALID_FIELDS check"
             ),
@@ -615,7 +655,15 @@ async fn main() -> anyhow::Result<()> {
             println!("{hash}  {}", path.display());
         }
 
-        Command::Import { path } => {
+        Command::Import {
+            path,
+            in_place,
+            exclude,
+            replace_excludes,
+        } => {
+            if in_place {
+                return import_in_place(&path, &exclude, replace_excludes).await;
+            }
             if !path.is_file() && !path.is_dir() {
                 anyhow::bail!("{} is not a file or directory", path.display());
             }
@@ -670,6 +718,10 @@ async fn main() -> anyhow::Result<()> {
             }
         }
 
+        Command::Rescan { root } => {
+            rescan(root.as_deref()).await?;
+        }
+
         Command::Stats => {
             let config = Config::from_env()?;
             let pool = eidetic_db::connect(&config)
@@ -704,6 +756,29 @@ async fn main() -> anyhow::Result<()> {
                 );
             }
             println!("Thumbs pending {:>4}", s.thumbnails_pending);
+            let roots = repo.roots();
+            let storage = roots.storage_stats(&roots.snapshot().await?).await?;
+            println!(
+                "Roots      {:>8}   ({} unavailable)",
+                storage.roots, storage.roots_unavailable
+            );
+            println!("  copied   {:>8}", s.total - storage.referenced);
+            println!("  referenced {:>6}", storage.referenced);
+            println!(
+                "  offline  {:>8}{}",
+                storage.offline,
+                if storage.offline > 0 {
+                    "   mount the root and run `eidetic rescan`"
+                } else {
+                    ""
+                }
+            );
+            if storage.no_location > 0 {
+                println!(
+                    "  no location {:>5}   `eidetic rm` removes them (a rescan cannot bring them back)",
+                    storage.no_location
+                );
+            }
             println!("Size       {:>8}", format_bytes(s.total_bytes as u64));
             if let Some(earliest) = s.earliest {
                 println!("Earliest   {}", earliest.format("%Y-%m-%d"));
@@ -757,6 +832,8 @@ async fn main() -> anyhow::Result<()> {
                 .fetch_unthumbnailed()
                 .await
                 .context("failed to fetch unthumbnailed assets")?;
+            let pending =
+                readable_originals(&repo, pending, |a| (a.id, &mut a.storage_path)).await?;
 
             if pending.is_empty() {
                 println!("Nothing to do.");
@@ -905,6 +982,10 @@ async fn main() -> anyhow::Result<()> {
                     .fetch_videos_undetected(detector_id)
                     .await
                     .context("failed to fetch undetected videos")?;
+                let pending =
+                    readable_originals(&assets_repo, pending, |(id, path)| (*id, path)).await?;
+                let videos =
+                    readable_originals(&assets_repo, videos, |(id, path, _)| (*id, path)).await?;
                 let ffmpeg_ok = eidetic_ingest::video::ffmpeg().is_some()
                     && eidetic_ingest::video::ffprobe().is_some();
                 if !videos.is_empty() && !ffmpeg_ok {
@@ -1464,7 +1545,7 @@ async fn main() -> anyhow::Result<()> {
                 let target = proj.render_target(preview);
                 println!("Rendering {}x{} @ 30fps…", target.width, target.height);
                 let written = target.path.clone();
-                let interrupted = render_stoppable(proj, target, &config.paths, engine)
+                let interrupted = render_stoppable(proj, target, &config, engine)
                     .await
                     .map_err(|e| with_effect_hint(e, proj))?;
                 println!("Wrote {}", written.display());
@@ -1593,6 +1674,8 @@ async fn main() -> anyhow::Result<()> {
                     )
                 })
                 .collect();
+            let pending =
+                readable_originals(&repo, pending, |c| (c.id, &mut c.storage_path)).await?;
 
             if pending.is_empty() {
                 println!("Nothing to do: every video already plays in a browser.");
@@ -1707,6 +1790,7 @@ async fn main() -> anyhow::Result<()> {
                     .fetch_videos_untranscribed(speech_model)
                     .await
                     .context("failed to fetch videos")?;
+                let pending = readable_originals(&repo, pending, |(id, path)| (*id, path)).await?;
                 if pending.is_empty() {
                     println!("Nothing to do.");
                     return Ok(());
@@ -1901,12 +1985,17 @@ async fn main() -> anyhow::Result<()> {
 
             for m in &manifests {
                 println!(
-                    "{}  {}  ({} face(s){})",
+                    "{}  {}  ({} face(s){}{})",
                     m.id,
                     m.original_filename,
                     m.face_ids.len(),
                     if m.playback_path.is_some() {
                         ", playback copy"
+                    } else {
+                        ""
+                    },
+                    if m.referenced {
+                        "; referenced in place, the original stays"
                     } else {
                         ""
                     }
@@ -1932,8 +2021,20 @@ async fn main() -> anyhow::Result<()> {
                     eprintln!("  {} was already gone from the database", m.id);
                     continue;
                 }
-                let mut paths = vec![
-                    m.storage_path.clone(),
+                // Only Eidetic's own copy is deleted: a file inside a library
+                // root is the user's, whatever the asset's mode.
+                let mut paths = Vec::new();
+                if !m.referenced {
+                    match own_copy(&m.storage_path, lib) {
+                        Some(true) => paths.push(m.storage_path.clone()),
+                        Some(false) => eprintln!(
+                            "  warning: {} is outside the library directory; left in place",
+                            m.storage_path.display()
+                        ),
+                        None => {}
+                    }
+                }
+                paths.extend([
                     eidetic_ingest::thumbnail::thumbnail_path(
                         lib,
                         &m.hash,
@@ -1944,7 +2045,7 @@ async fn main() -> anyhow::Result<()> {
                         &m.hash,
                         eidetic_ingest::thumbnail::ThumbSize::Medium,
                     ),
-                ];
+                ]);
                 if let Some(p) = &m.playback_path {
                     paths.push(p.clone());
                 }
@@ -1958,7 +2059,12 @@ async fn main() -> anyhow::Result<()> {
                         Err(e) => eprintln!("  warning: could not remove {}: {e}", p.display()),
                     }
                 }
-                println!("Removed {} ({})", m.id, m.original_filename);
+                println!(
+                    "Removed {} ({}){}",
+                    m.id,
+                    m.original_filename,
+                    left_in_place(&m)
+                );
                 removed += 1;
             }
             println!("Done. Removed {removed} asset(s).");
@@ -1980,7 +2086,14 @@ async fn main() -> anyhow::Result<()> {
 
             let mut known = std::collections::HashSet::new();
             let (mut ok, mut corrupt, mut missing) = (0u32, 0u32, 0u32);
-            for (id, expected, path) in assets {
+            let roots = repo.roots();
+            let referenced = roots.reference_ids().await?;
+            let (copies, _): (Vec<_>, Vec<_>) = assets
+                .into_iter()
+                .partition(|(id, _, _)| !referenced.contains(id));
+            let checked = verify_referenced(&roots).await?;
+            ok += checked.ok;
+            for (id, expected, path) in copies {
                 known.insert(expected.clone());
                 let p = path.clone();
                 let hashed = tokio::task::spawn_blocking(move || eidetic_ingest::hash_file(&p))
@@ -2039,9 +2152,11 @@ async fn main() -> anyhow::Result<()> {
             }
 
             println!(
-                "Done. {ok} ok, {corrupt} corrupt, {missing} missing, {orphans} orphan file(s)."
+                "Done. {ok} ok, {corrupt} corrupt, {missing} missing, {} changed, {} offline, \
+                 {} not checked (root unavailable), {orphans} orphan file(s).",
+                checked.changed, checked.offline, checked.unchecked
             );
-            if corrupt > 0 || missing > 0 {
+            if corrupt > 0 || missing > 0 || checked.changed > 0 {
                 std::process::exit(1);
             }
         }
@@ -2094,12 +2209,22 @@ async fn main() -> anyhow::Result<()> {
                 println!("No results.");
                 return Ok(());
             }
+            // Hits whose original is on a root that is not there, marked.
+            let ids: Vec<_> = results.iter().map(|r| r.id).collect();
+            let roots = repo.roots();
+            let offline = roots
+                .offline(&ids, &roots.snapshot_for(&ids).await?)
+                .await?;
 
             if json {
                 let arr: Vec<serde_json::Value> = results
                     .iter()
                     .map(|r| {
                         serde_json::json!({
+                            "offline": offline.get(&r.id).map(|o| serde_json::json!({
+                                "root": o.root.as_ref().map(|p| p.to_string_lossy()),
+                                "why": o.why.slug(),
+                            })),
                             "path": r.storage_path.to_string_lossy(),
                             "score": r.score,
                             "date": r.date_taken.map(|d| d.to_rfc3339()),
@@ -2116,16 +2241,24 @@ async fn main() -> anyhow::Result<()> {
                 println!("{}", serde_json::to_string_pretty(&arr)?);
             } else if let Some(ref field_list) = fields {
                 for r in &results {
-                    println!("{}", format_result(r, field_list));
+                    println!("{}", format_result(r, field_list, offline.get(&r.id)));
                 }
             } else {
                 for r in &results {
+                    let mark = match offline.get(&r.id) {
+                        Some(o) if o.root.is_some() => format!("\toffline: {}", offline_where(o)),
+                        Some(_) => "\toffline: no known location".into(),
+                        None => String::new(),
+                    };
                     match (&r.speech, r.frame_ts) {
-                        (Some(said), Some(ts)) => {
-                            println!("{}\t@{ts:.1}s\tsaid: {said:?}", r.storage_path.display())
+                        (Some(said), Some(ts)) => println!(
+                            "{}\t@{ts:.1}s\tsaid: {said:?}{mark}",
+                            r.storage_path.display()
+                        ),
+                        (_, Some(ts)) => {
+                            println!("{}\t@{ts:.1}s{mark}", r.storage_path.display())
                         }
-                        (_, Some(ts)) => println!("{}\t@{ts:.1}s", r.storage_path.display()),
-                        _ => println!("{}", r.storage_path.display()),
+                        _ => println!("{}{mark}", r.storage_path.display()),
                     }
                 }
             }
@@ -2376,7 +2509,7 @@ async fn reel_edit(
 
     println!("Rendering {}x{} @ 30fps…", proj.width, proj.height);
     let target = proj.render_target(false);
-    let interrupted = render_stoppable(&proj, target, &config.paths, engine).await?;
+    let interrupted = render_stoppable(&proj, target, &config, engine).await?;
     println!("Wrote {}", proj.output.display());
     if interrupted {
         anyhow::bail!("interrupted (Ctrl-C) after the render had finished");
@@ -2400,6 +2533,346 @@ fn with_effect_hint(e: anyhow::Error, proj: &project::ReelProject) -> anyhow::Er
     ))
 }
 
+/// `eidetic import --in-place`: register `dir` as a library root (or change
+/// its stored excludes: `exclude` is added to them, or replaces them with
+/// `replace`), then scan it as `eidetic rescan` does. Exits 1 when a file
+/// failed.
+async fn import_in_place(
+    dir: &std::path::Path,
+    exclude: &[String],
+    replace: bool,
+) -> anyhow::Result<()> {
+    let patterns = exclude
+        .iter()
+        .map(|p| eidetic_core::roots::Pattern::parse(p))
+        .collect::<Result<Vec<_>, _>>()?;
+    let change = match (replace, patterns.is_empty()) {
+        (true, _) => eidetic_db::ExcludeChange::Replace(patterns),
+        (false, true) => eidetic_db::ExcludeChange::Keep,
+        (false, false) => eidetic_db::ExcludeChange::Add(patterns),
+    };
+    let config = Config::from_env()?;
+    let repo = eidetic_db::AssetsRepo::new(
+        eidetic_db::connect(&config)
+            .await
+            .context("failed to connect to database")?,
+    );
+    let (root, changed) =
+        eidetic_ingest::register_root(dir, change, &config, &repo.roots()).await?;
+    let changed = match changed {
+        eidetic_db::RootChange::New => "new".to_string(),
+        eidetic_db::RootChange::Added(n) => format!("{n} exclude(s) added"),
+        eidetic_db::RootChange::Replaced => "excludes replaced".to_string(),
+        eidetic_db::RootChange::Unchanged => "unchanged".to_string(),
+    };
+    println!("Root       {} ({changed})", root.path.display());
+    let geocoder = open_geocoder();
+    let s = eidetic_ingest::rescan_root(&root, &repo, &config.paths, geocoder.as_ref()).await?;
+    if let Some(why) = s.unavailable {
+        if why == eidetic_core::roots::Availability::Empty {
+            println!("Nothing to import: the directory is empty.");
+        } else {
+            println!(
+                "{} is unavailable ({}); nothing changed.",
+                root.path.display(),
+                why.describe()
+            );
+        }
+        return Ok(());
+    }
+    println!("Imported   {:>6} files", s.imported);
+    println!(
+        "Linked     {:>6} files already in the library (recorded as another location)",
+        s.linked
+    );
+    for (label, n, what) in [
+        ("Trusted", s.trusted, "files unchanged since the last scan"),
+        ("Re-hashed", s.rehashed, "files"),
+        ("Moved", s.moved, "files"),
+        ("Edited", s.edited, "files (the new bytes are a new asset)"),
+        (
+            "Gone",
+            s.gone,
+            "paths (the asset is still elsewhere in the root)",
+        ),
+        ("Dropped", s.dropped, "paths (excluded)"),
+        ("Missing", s.missing, "files"),
+        ("Offline", s.offline, "assets"),
+        ("Skipped", s.skipped, "files (not media)"),
+    ] {
+        println!("{label:<10} {n:>6} {what}");
+    }
+    println!("Failed     {:>6} files", s.failed.len());
+    for (rel, e) in &s.failed {
+        eprintln!("  {rel}: {e}");
+    }
+    if !s.failed.is_empty() {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// `eidetic rescan [<root>]`: rescan one registered root, or every one,
+/// with a summary line per root. Exits 1 when a file failed.
+async fn rescan(only: Option<&std::path::Path>) -> anyhow::Result<()> {
+    let config = Config::from_env()?;
+    let repo = eidetic_db::AssetsRepo::new(
+        eidetic_db::connect(&config)
+            .await
+            .context("failed to connect to database")?,
+    );
+    let roots = repo.roots().list_roots().await?;
+    if roots.is_empty() {
+        println!("No library roots yet; add one with `eidetic import --in-place <dir>`.");
+        return Ok(());
+    }
+    let chosen = match only {
+        None => roots,
+        Some(arg) => {
+            // The root as typed (it may be unmounted), else where it resolves.
+            let typed = std::path::absolute(arg).unwrap_or_else(|_| arg.to_path_buf());
+            let typed: PathBuf = typed.components().collect();
+            let resolved = std::fs::canonicalize(arg).ok();
+            let found = roots
+                .iter()
+                .find(|r| r.path == typed)
+                .or_else(|| roots.iter().find(|r| Some(&r.path) == resolved.as_ref()));
+            match found {
+                Some(r) => vec![r.clone()],
+                None => anyhow::bail!(
+                    "{} is not a library root; the roots are:\n  {}",
+                    arg.display(),
+                    roots
+                        .iter()
+                        .map(|r| r.path.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n  ")
+                ),
+            }
+        }
+    };
+    let geocoder = open_geocoder();
+    let mut failed = false;
+    for root in &chosen {
+        let s = eidetic_ingest::rescan_root(root, &repo, &config.paths, geocoder.as_ref()).await?;
+        if let Some(why) = s.unavailable {
+            println!(
+                "{}: unavailable ({}) — nothing changed",
+                root.path.display(),
+                why.describe()
+            );
+            continue;
+        }
+        println!(
+            "{}: {} trusted, {} re-hashed, {} imported, {} linked, {} moved, {} edited, {} gone, \
+             {} dropped, {} missing, {} offline, {} skipped, {} failed",
+            root.path.display(),
+            s.trusted,
+            s.rehashed,
+            s.imported,
+            s.linked,
+            s.moved,
+            s.edited,
+            s.gone,
+            s.dropped,
+            s.missing,
+            s.offline,
+            s.skipped,
+            s.failed.len()
+        );
+        for (rel, e) in &s.failed {
+            eprintln!("  {rel}: {e}");
+        }
+        failed |= !s.failed.is_empty();
+    }
+    if failed {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// What `verify` found among the files referenced in place.
+#[derive(Default)]
+struct RefChecks {
+    ok: u32,
+    changed: u32,
+    offline: u32,
+    /// Locations on roots that are not available.
+    unchecked: u32,
+}
+
+/// `verify` for referenced assets (ADR-0016): every location on an
+/// available root is re-hashed. A missing file, or one that is no longer a
+/// regular file, is OFFLINE; one whose bytes differ is CHANGED and its
+/// location is dropped from the database (the next rescan imports the new
+/// bytes as a new asset); an unavailable root is reported once with how
+/// many files it holds. A referenced asset with no location is OFFLINE and
+/// no file is opened. Nothing inside a root is written.
+async fn verify_referenced(roots: &eidetic_db::RootsRepo) -> anyhow::Result<RefChecks> {
+    let snapshot = roots.snapshot().await?;
+    let mut checks = RefChecks::default();
+    let mut away: std::collections::BTreeMap<PathBuf, u32> = Default::default();
+    for asset in roots.reference_assets().await? {
+        if asset.locations.is_empty() {
+            eprintln!(
+                "OFFLINE  {}  (no known location; last at {}) — `eidetic rm {}` removes it",
+                asset.id,
+                asset.storage_path.display(),
+                asset.id
+            );
+            checks.offline += 1;
+            continue;
+        }
+        let expected = asset.hash.to_string();
+        for loc in &asset.locations {
+            let available = snapshot
+                .get(loc.root)
+                .is_some_and(|r| r.availability.is_available());
+            if !available {
+                *away.entry(loc.root_path.clone()).or_default() += 1;
+                continue;
+            }
+            let path = eidetic_db::roots::join_rel(&loc.root_path, &loc.rel);
+            let p = path.clone();
+            let hashed = tokio::task::spawn_blocking(move || {
+                let regular = std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file());
+                regular.then(|| eidetic_ingest::hash_file(&p))
+            })
+            .await
+            .context("hash thread panicked")?;
+            match hashed {
+                Some(Ok(actual)) if actual.to_string() == expected => checks.ok += 1,
+                Some(Ok(actual)) => {
+                    eprintln!(
+                        "CHANGED  {}  {}\n  expected {expected}\n  got      {actual}\n  location \
+                         dropped; `eidetic rescan {}` imports the new bytes as a new asset",
+                        asset.id,
+                        path.display(),
+                        loc.root_path.display()
+                    );
+                    roots.drop_location(loc.root, &loc.rel, &snapshot).await?;
+                    checks.changed += 1;
+                }
+                Some(Err(e)) => {
+                    eprintln!("OFFLINE  {}  {} ({e})", asset.id, path.display());
+                    checks.offline += 1;
+                }
+                None => {
+                    eprintln!(
+                        "OFFLINE  {}  {} (not there, or not a regular file)",
+                        asset.id,
+                        path.display()
+                    );
+                    checks.offline += 1;
+                }
+            }
+        }
+    }
+    for (root, n) in away {
+        eprintln!("UNAVAILABLE  {} ({n} file(s) not checked)", root.display());
+        checks.unchecked += n;
+    }
+    Ok(checks)
+}
+
+/// Whether `path` is a file inside the library directory, compared
+/// canonically: the only original `rm` may delete. None when it is not
+/// there at all.
+fn own_copy(path: &std::path::Path, library_dir: &std::path::Path) -> Option<bool> {
+    let file = std::fs::canonicalize(path).ok()?;
+    let lib = std::fs::canonicalize(library_dir).unwrap_or_else(|_| library_dir.to_path_buf());
+    Some(file.starts_with(lib))
+}
+
+/// What `rm` says about the files inside library roots it left alone: where
+/// they are and how to keep a rescan from importing them again.
+fn left_in_place(m: &eidetic_db::RemovalManifest) -> String {
+    if m.locations.is_empty() {
+        return if m.referenced {
+            "; it had no known original, so nothing was left in a root".into()
+        } else {
+            String::new()
+        };
+    }
+    let (here, away): (Vec<_>, Vec<_>) = m
+        .locations
+        .iter()
+        .partition(|(root, _)| eidetic_core::roots::availability(root).is_available());
+    let mut said = String::new();
+    if let Some((root, _)) = here.first() {
+        let files: Vec<String> = here.iter().map(|(_, f)| f.display().to_string()).collect();
+        let root = root.display();
+        said.push_str(&format!(
+            "; the original was left in place: {}. The next `eidetic rescan {root}` imports it \
+             again; to keep it out, move it out of the root or run `eidetic import --in-place \
+             {root} --exclude <pattern>` (added to the root's excludes)",
+            files.join(", ")
+        ));
+    }
+    if !away.is_empty() {
+        let mut roots: Vec<String> = away.iter().map(|(r, _)| r.display().to_string()).collect();
+        roots.dedup();
+        said.push_str(&format!(
+            "; the original was left in place on {} (not mounted), and a rescan with it mounted \
+             imports it again unless excluded",
+            roots.join(", ")
+        ));
+    }
+    said
+}
+
+/// The items of a background pass's backlog whose originals can be read
+/// now (ADR-0016), each pointed at its file; `original` gives an item's
+/// asset and its path. A referenced asset whose original is offline, or
+/// changed since the last rescan, or has no known file is held back, not
+/// failed, with one line per kind on stderr. Only the roots of referenced
+/// assets are probed.
+pub(crate) async fn readable_originals<T>(
+    repo: &eidetic_db::AssetsRepo,
+    items: Vec<T>,
+    original: impl Fn(&mut T) -> (eidetic_core::AssetId, &mut PathBuf),
+) -> anyhow::Result<Vec<T>> {
+    let mut items = items;
+    let ids: Vec<_> = items.iter_mut().map(|t| original(t).0).collect();
+    if ids.is_empty() {
+        return Ok(items);
+    }
+    let roots = repo.roots();
+    let snapshot = roots.snapshot_for(&ids).await?;
+    let found = roots.originals(&ids, &snapshot).await?;
+    let (mut offline, mut no_location) = (0usize, 0usize);
+    items.retain_mut(|t| {
+        let (id, path) = original(t);
+        match found.get(&id) {
+            Some(eidetic_db::Original::Path(p)) => {
+                p.clone_into(path);
+                true
+            }
+            Some(eidetic_db::Original::Offline(o)) => {
+                if o.why == eidetic_db::Why::NoLocation {
+                    no_location += 1;
+                } else {
+                    offline += 1;
+                }
+                false
+            }
+            None => true,
+        }
+    });
+    if offline > 0 {
+        eprintln!(
+            "Skipping {offline} asset(s) whose original is offline or changed since the last \
+             rescan (mount the root and run `eidetic rescan`)"
+        );
+    }
+    if no_location > 0 {
+        eprintln!(
+            "Skipping {no_location} asset(s) with no known original (`eidetic rm` removes them)"
+        );
+    }
+    Ok(items)
+}
+
 /// Render `proj` to `target` with `engine`, resolved against the project's
 /// effects (`auto` picks the effects engine for them). An effects-engine
 /// render stops on Ctrl-C: its processes lead their own groups, which the
@@ -2412,7 +2885,7 @@ fn with_effect_hint(e: anyhow::Error, proj: &project::ReelProject) -> anyhow::Er
 async fn render_stoppable(
     proj: &project::ReelProject,
     mut target: project::RenderTarget,
-    paths: &eidetic_core::Paths,
+    config: &Config,
     engine: reel::Engine,
 ) -> anyhow::Result<bool> {
     anyhow::ensure!(
@@ -2421,8 +2894,14 @@ async fn render_stoppable(
         target.path.display()
     );
     let engine = engine.resolve(&proj.effects)?;
+    let paths = &config.paths;
+    let repo = eidetic_db::AssetsRepo::new(
+        eidetic_db::connect(config)
+            .await
+            .context("failed to connect to database")?,
+    );
     if engine != reel::Engine::Hyperframes {
-        for note in project::render_project(proj, &target, paths, engine).await? {
+        for note in project::render_project(proj, &target, paths, &repo, engine).await? {
             eprintln!("note: {note}");
         }
         return Ok(false);
@@ -2432,7 +2911,7 @@ async fn render_stoppable(
         anyhow::ensure!(!CTRL_C.load(Ordering::SeqCst), "interrupted (Ctrl-C)");
         earlier.as_ref().map_or(Ok(()), |check| check())
     }));
-    let render = project::render_project(proj, &target, paths, engine);
+    let render = project::render_project(proj, &target, paths, &repo, engine);
     match kill_groups_on_ctrl_c(render).await {
         (Err(e), true) => {
             // A failed engine run keeps its composition to debug; one the
@@ -2530,6 +3009,8 @@ async fn backfill_sideways_scores(
     } else {
         Vec::new()
     };
+    let backlog = readable_originals(repo, backlog, |b| (b.id, &mut b.storage_path)).await?;
+    let photos = readable_originals(repo, photos, |(id, path)| (*id, path)).await?;
     let checks_photos = eidetic_ml::orientation::photo_calibration(model_id).is_some();
     if backlog.is_empty() && photos.is_empty() {
         println!(
@@ -2651,6 +3132,7 @@ async fn backfill_motion_scores(repo: &eidetic_db::AssetsRepo) -> anyhow::Result
         .fetch_motion_backlog()
         .await
         .context("failed to list unmeasured video moments")?;
+    let backlog = readable_originals(repo, backlog, |b| (b.id, &mut b.storage_path)).await?;
     if backlog.is_empty() {
         println!("Every embedded video moment already has a motion score.");
         return Ok(());

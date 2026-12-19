@@ -146,7 +146,9 @@ async fn render(path: &Path, config: &Config, bytes: &[u8]) -> anyhow::Result<Re
         .resolve(&proj.effects)?
         .check_installed(&config.paths.cache_dir)?;
     let target = proj.render_target(true);
-    let notes = project::render_project(&proj, &target, &config.paths, reel::Engine::Auto).await?;
+    let repo = eidetic_db::AssetsRepo::new(eidetic_db::connect(config).await?);
+    let notes =
+        project::render_project(&proj, &target, &config.paths, &repo, reel::Engine::Auto).await?;
     Ok(RenderDone {
         path: target.path,
         notes,

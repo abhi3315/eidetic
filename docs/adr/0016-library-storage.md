@@ -1,9 +1,9 @@
 # ADR-0016: Library storage: copy into the library, or reference originals in place
 
 Date: 2026-12-19
-Status: accepted in direction (owner, 2026-12-19: "Eidetic should have some option when we want to use
-originals only instead of the copy… yes write the ADR and queue the ticket"). The details below are settled
-by the implementation PR, which updates this record where it chose differently.
+Status: accepted (in direction 2026-12-19, owner: "Eidetic should have some option when we want to use
+originals only instead of the copy… yes write the ADR and queue the ticket"; details settled by the v1-20
+implementation, which updated decisions 1 and 3-7 below in place).
 
 ## Context
 
@@ -28,19 +28,36 @@ goals.md). The owner wants an option to keep only the originals.
 1. **Two storage modes, chosen per import: `copy` (today's, and still the default) and `reference`.**
    `eidetic import --in-place <dir>` registers `<dir>` as a *root* and records its files where they are.
    Nothing is copied or moved, and nothing is ever written inside a root. A root is a directory, not a file.
-   It is stored with its absolute path and its exclude globs (`--exclude <glob>`, repeatable). Re-running
-   import on a root (or `eidetic rescan`) brings it up to date.
+   It is stored canonical and absolute (table `roots`), with its exclude globs (`--exclude <glob>`,
+   repeatable). Excludes are additive: each import adds its patterns to the stored ones, and
+   `--replace-excludes` replaces them (with none, clears them). A pattern matches whole path components with
+   `*` and `?`, ASCII case-insensitively; without a `/` it matches a file or directory name anywhere, with a
+   `/` it is anchored at the root; there is no `**`, and a path is excluded when it or any ancestor matches.
+   Re-running import on a root (or `eidetic rescan`) brings it up to date: import is "register, then
+   rescan". Symbolic links and special files inside a root are never followed or recorded, and a file name
+   that is not UTF-8 is reported as failed.
 
 2. **Identity stays the content hash.** A referenced file is hashed in place, read-only. The `assets.hash`
    UNIQUE rule is kept: the same bytes at two paths (inside one root, across roots, or a copy plus a
    reference) are one asset with several *locations*. Each location records its root, its path relative to
    the root, its size and mtime when it was hashed, and when it was last seen.
 
-3. **`assets.storage_path` keeps its meaning: the file to read now.** It is a CAS copy for copy-mode assets,
-   and a present location for referenced ones. Rescans keep it pointing at a present location. Readers keep
-   opening `storage_path` and do not need to learn about locations, so the change stays in ingest, the
-   database and the commands that manage files. Which mode an asset is in is stored, not inferred from the
-   path.
+3. **`assets.storage_path` is the file to read, but the edges that open a file resolve it from the
+   database.** It is a CAS copy for copy-mode assets, and the last known location for referenced ones;
+   rescans (and verify) keep it pointing at a present location when there is one. Which mode an asset is in
+   is stored (`assets.storage_mode`, `copy` | `reference`), not inferred from the path. Locations live in
+   `asset_locations` (asset, root, '/'-separated path relative to the root, size and mtime as hashed, last
+   seen, missing since; keyed by root and path; deleted with their asset).
+
+   A location is *present* when it is not marked missing, its root is available now (probed live: the
+   directory exists and holds at least one entry; a probe that does not answer within 5 s counts as
+   missing), and its asset is in reference mode. A copy asset reads its CAS copy and is never offline, even
+   when it also has a location on an unplugged disk: that is the shape a later relink builds on. Where a
+   file is opened (the server's raw, WebDAV and face-crop routes, renders, edits, OTIO exports, the planner
+   and the background passes), `RootsRepo::originals` also checks the file itself: a regular file, reached
+   without a symbolic link, with the size and mtime it was hashed at. So an edited file is never read under
+   the old asset's id, even before a rescan (except a same-size edit that kept its mtime, which only verify
+   catches). Search hits carry the asset's hash, so thumbnails are found whatever the original is named.
 
 4. **Rescan, not a watcher.** `eidetic rescan [root]` walks the roots:
    - A path whose size and mtime match its location is trusted without re-hashing. A changed one is
@@ -51,23 +68,48 @@ goals.md). The owner wants an option to keep only the originals.
    - A file edited in place (same path, new hash) becomes the new content's asset. The old asset loses that
      location.
    - An asset with no present location is *offline*. It is reported, kept, and never deleted by a rescan.
-   - A root whose directory is missing (an unplugged disk) is *unavailable*. Rescan changes nothing about it
-     and says so.
+   - A root whose directory is missing (an unplugged disk), or empty (an unmounted mount point), is
+     *unavailable*. Rescan changes nothing about it and says so once.
+
+   What the pass did not see is decided only against this pass, never by reading other roots. Of the
+   root's paths not seen (outside directories it could not read, whose locations are left alone): an
+   excluded one is deleted (*dropped*); one whose asset gained a new path in this pass *moved* (one move per
+   new path; more vanished paths of that asset are *gone*); one whose asset still has another path the pass
+   kept is *gone*; any other is marked missing, so a file or disk that comes back brings it back (a seen
+   path clears the mark). Each file is committed as it is handled. The summary per root counts trusted,
+   re-hashed, imported, linked, moved, edited, gone, dropped, missing, offline, skipped and failed. An
+   unchanged root of 3,000 files rescans in 0.015 s (release build) with nothing hashed.
 
 5. **Offline is visible, never fatal.** Search and the viewer still list offline assets, from their
-   thumbnails, which stay in `library_dir`, and mark them offline. Reels never pick an offline asset, and say
-   how many they skipped. Opening an offline original (raw route, WebDAV, render) fails with a clear "offline:
-   <root> is not mounted" error.
+   thumbnails, which stay in `library_dir`, and mark them offline. Reels never pick an offline asset (the
+   planner and edit swaps leave them out of the search, and drop a hit whose file changed since the last
+   rescan), and say how many they left out. Opening an offline original (raw route, WebDAV, a face crop not
+   cached yet, a render) fails with a clear `offline: <root> is not available` error (503 from the server);
+   an edit keeps an offline slot with a note and refuses only an op that must read its footage (a video
+   retime, a cutout check); OTIO exports keep its last path with a note. `/play` keeps serving the browser
+   transcode, which lives in `library_dir` and never reads the original. Background passes (thumbnail,
+   faces, transcode, transcribe, embed and its backfills) hold offline and no-location assets back with a
+   count, not as failures. MCP `preview_sheet` cannot show files inside a root yet (its privacy guard admits
+   only `library_dir`) and says so naming the root.
 
 6. **Eidetic never deletes or rewrites a referenced original.** `rm` on a referenced asset removes its rows
-   and its derived files and says the original was left in place. `verify` reports a referenced file whose
-   bytes changed as CHANGED, not CORRUPT. It reports a missing one as OFFLINE, or under its unavailable root.
-   Its orphan scan stays inside `library_dir`'s shards and never walks a root.
+   and its derived files and says the original was left in place, naming the files and how to keep the
+   next rescan from importing them again (move them out, or add an exclude). It never deletes a file inside
+   a root whatever the asset's mode, and deletes a copy asset's original only when it resolves inside
+   `library_dir`. `verify` reports a referenced file whose bytes changed as CHANGED, not CORRUPT, and drops
+   that location from the database, so the next rescan imports the new bytes as a new asset: this is how
+   "marks the asset" is done, and it is the one remedy for a same-size edit that kept its mtime. It writes
+   only the database, never a root. It reports a missing (or no longer regular) file as OFFLINE, a
+   referenced asset with no location as OFFLINE without opening anything, and each unavailable root once
+   with how many files it holds. It exits 1 on CORRUPT, MISSING or CHANGED; OFFLINE and UNAVAILABLE alone
+   exit 0, since an unplugged disk is a normal state. Its orphan scan stays inside `library_dir`'s shards
+   and never walks a root.
 
 7. **`library_dir` stays Eidetic's own directory.** It holds copy-mode originals and the derived trees for
-   every asset. It must not be inside a root, and a root must not be inside it. Both are refused with a
-   message naming the paths. With only referenced assets, `library_dir` holds just derived files: a few GB,
-   and it can live on a faster disk than the originals.
+   every asset. It must not be inside a root, and a root must not be inside it; nor may a root contain the
+   cache directory (render work dirs), the models directory or the database, and roots do not nest. All are
+   refused with a message naming both paths. With only referenced assets, `library_dir` holds just derived
+   files: a few GB, and it can live on a faster disk than the originals.
 
 8. **An existing copy library can switch without re-embedding.** A follow-up command (`eidetic relink
    <dir>`) adds a reference location for every file under `<dir>` whose hash matches a copied asset. With an

@@ -560,6 +560,7 @@ mod tests {
         }
         SearchResult {
             id: AssetId::new(),
+            hash,
             storage_path,
             score: 0.9,
             frame_ts: video.then_some(1.0),

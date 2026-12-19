@@ -313,6 +313,26 @@ async fn v08_database_opens_and_migrates() {
     assert!(d.thumbnails_generated);
     assert_eq!(d.duration_secs, None);
     assert_eq!(d.playback_path, None);
+    // Migration 016: every existing asset is a copy with no locations.
+    assert!(!d.referenced);
+    let roots = assets.roots();
+    assert!(roots.reference_ids().await.unwrap().is_empty());
+    assert!(roots.list_roots().await.unwrap().is_empty());
+    let (locations,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM asset_locations")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(locations, 0);
+    let snapshot = roots.snapshot().await.unwrap();
+    match roots
+        .originals(&[image], &snapshot)
+        .await
+        .unwrap()
+        .remove(&image)
+    {
+        Some(eidetic_db::Original::Path(p)) => assert_eq!(p, d.storage_path),
+        _ => panic!("a copy asset reads its storage path"),
+    }
 
     let v = assets.fetch_by_id(video).await.unwrap().expect("video row");
     assert_eq!(

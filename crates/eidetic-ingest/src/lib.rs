@@ -4,6 +4,7 @@ mod hasher;
 mod import;
 mod meta;
 pub mod motion;
+mod roots;
 pub mod sharpness;
 mod store;
 pub mod subprocess;
@@ -12,8 +13,11 @@ pub mod video;
 
 pub use error::{Error, Result};
 pub use hasher::hash_file;
-pub use import::{ImportOutcome, ImportSummary, import_dir, import_file};
+pub use import::{
+    ImportOutcome, ImportSummary, RefOutcome, import_dir, import_file, import_referenced,
+};
 pub use meta::{ExifData, extract_exif};
+pub use roots::{RescanSummary, register_root, rescan_root};
 pub use store::{commit_staged, stage_file};
 
 /// Register libheif as a decoder hook on the `image` crate.
