@@ -62,7 +62,7 @@ enum Command {
     },
     /// Re-read library roots: trust files whose size and mtime are
     /// unchanged, re-hash changed ones, import new ones, follow moves, mark
-    /// vanished files offline. All roots when none is given.
+    /// vanished files missing. All roots when none is given.
     Rescan {
         /// A root added with `eidetic import --in-place`.
         root: Option<PathBuf>,
@@ -2011,6 +2011,13 @@ async fn main() -> anyhow::Result<()> {
             }
 
             let lib = &config.paths.library_dir;
+            // Which roots are mounted, probed once and within the deadline,
+            // to say where the originals left in place are.
+            let snapshot = if manifests.iter().any(|m| !m.locations.is_empty()) {
+                repo.roots().snapshot().await?
+            } else {
+                eidetic_db::Snapshot::default()
+            };
             let mut removed = 0u32;
             for m in manifests {
                 // DB first: if this fails nothing on disk is touched; if a
@@ -2063,7 +2070,7 @@ async fn main() -> anyhow::Result<()> {
                     "Removed {} ({}){}",
                     m.id,
                     m.original_filename,
-                    left_in_place(&m)
+                    left_in_place(&m, &snapshot)
                 );
                 removed += 1;
             }
@@ -2703,11 +2710,13 @@ struct RefChecks {
 
 /// `verify` for referenced assets (ADR-0016): every location on an
 /// available root is re-hashed. A missing file, or one that is no longer a
-/// regular file, is OFFLINE; one whose bytes differ is CHANGED and its
-/// location is dropped from the database (the next rescan imports the new
-/// bytes as a new asset); an unavailable root is reported once with how
-/// many files it holds. A referenced asset with no location is OFFLINE and
-/// no file is opened. Nothing inside a root is written.
+/// regular file or is reached through a symbolic link
+/// ([`eidetic_db::roots::file_matches`]), is OFFLINE; one whose bytes
+/// differ is CHANGED and its location is dropped from the database (the
+/// next rescan imports the new bytes as a new asset); an unavailable root
+/// is reported once with how many files it holds. A referenced asset with
+/// no location is OFFLINE and no file is opened. Nothing inside a root is
+/// written.
 async fn verify_referenced(roots: &eidetic_db::RootsRepo) -> anyhow::Result<RefChecks> {
     let snapshot = roots.snapshot().await?;
     let mut checks = RefChecks::default();
@@ -2725,18 +2734,18 @@ async fn verify_referenced(roots: &eidetic_db::RootsRepo) -> anyhow::Result<RefC
         }
         let expected = asset.hash.to_string();
         for loc in &asset.locations {
-            let available = snapshot
+            let Some(state) = snapshot
                 .get(loc.root)
-                .is_some_and(|r| r.availability.is_available());
-            if !available {
+                .filter(|r| r.availability.is_available())
+            else {
                 *away.entry(loc.root_path.clone()).or_default() += 1;
                 continue;
-            }
+            };
             let path = eidetic_db::roots::join_rel(&loc.root_path, &loc.rel);
-            let p = path.clone();
+            let (p, canonical) = (path.clone(), state.canonical_file(&loc.rel));
             let hashed = tokio::task::spawn_blocking(move || {
-                let regular = std::fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file());
-                regular.then(|| eidetic_ingest::hash_file(&p))
+                eidetic_db::roots::file_matches(&p, &canonical, None)
+                    .then(|| eidetic_ingest::hash_file(&p))
             })
             .await
             .context("hash thread panicked")?;
@@ -2759,7 +2768,8 @@ async fn verify_referenced(roots: &eidetic_db::RootsRepo) -> anyhow::Result<RefC
                 }
                 None => {
                     eprintln!(
-                        "OFFLINE  {}  {} (not there, or not a regular file)",
+                        "OFFLINE  {}  {} (not there, not a regular file, or reached through a \
+                         symbolic link)",
                         asset.id,
                         path.display()
                     );
@@ -2785,8 +2795,9 @@ fn own_copy(path: &std::path::Path, library_dir: &std::path::Path) -> Option<boo
 }
 
 /// What `rm` says about the files inside library roots it left alone: where
-/// they are and how to keep a rescan from importing them again.
-fn left_in_place(m: &eidetic_db::RemovalManifest) -> String {
+/// they are and how to keep a rescan from importing them again, by whether
+/// `snapshot` found their roots mounted.
+fn left_in_place(m: &eidetic_db::RemovalManifest, snapshot: &eidetic_db::Snapshot) -> String {
     if m.locations.is_empty() {
         return if m.referenced {
             "; it had no known original, so nothing was left in a root".into()
@@ -2794,10 +2805,12 @@ fn left_in_place(m: &eidetic_db::RemovalManifest) -> String {
             String::new()
         };
     }
-    let (here, away): (Vec<_>, Vec<_>) = m
-        .locations
-        .iter()
-        .partition(|(root, _)| eidetic_core::roots::availability(root).is_available());
+    let (here, away): (Vec<_>, Vec<_>) = m.locations.iter().partition(|(root, _)| {
+        snapshot
+            .roots()
+            .iter()
+            .any(|r| r.path == *root && r.availability.is_available())
+    });
     let mut said = String::new();
     if let Some((root, _)) = here.first() {
         let files: Vec<String> = here.iter().map(|(_, f)| f.display().to_string()).collect();

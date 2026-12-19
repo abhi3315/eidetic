@@ -167,7 +167,9 @@ asset, even before a rescan. Otherwise the asset is offline:
 
 - `search` and the viewer still list it, from its thumbnail, marked offline
   (`--json` and MCP `search_library` carry an `offline` key; `--fields offline`
-  gives its root).
+  gives its root). That mark is what the last rescan and the roots mounted now
+  say: a file changed or deleted since the last rescan is not marked until the
+  next one, and is caught only when something below opens it.
 - Reels never plan it, and edit swaps never pick it; the plan notes how many
   assets were left out, and so does the error when that leaves no footage.
 - `/raw`, WebDAV and the face crops not made yet answer 503 `offline: <root> is

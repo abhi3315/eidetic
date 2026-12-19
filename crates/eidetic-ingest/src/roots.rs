@@ -37,7 +37,8 @@ fn canonical_prefix(path: &Path) -> PathBuf {
 /// Register `dir` as a library root, or change the excludes of the root it
 /// already is. Refused, naming both paths, when `dir` is inside the library
 /// directory, contains the library, cache or models directory or the
-/// database, or nests with another root either way.
+/// database, or nests with another root either way; and when its path is
+/// not valid UTF-8.
 pub async fn register_root(
     dir: &Path,
     change: ExcludeChange,
@@ -51,6 +52,10 @@ pub async fn register_root(
         path: dir.to_path_buf(),
         source,
     })?;
+    // Roots are stored as UTF-8 text, as locations are.
+    if root.to_str().is_none() {
+        return Err(Error::NonUtf8Path(root));
+    }
     let refuse = |other: PathBuf, why| Error::RootRefused {
         root: root.clone(),
         other,

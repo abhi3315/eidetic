@@ -13,6 +13,8 @@ use eidetic_core::{AssetId, RootId, Sha256};
 use sqlx::SqlitePool;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 /// The `WHERE` terms that make location `l` of asset `a` present. One
@@ -108,6 +110,14 @@ pub struct RootState {
     canonical: Option<PathBuf>,
 }
 
+impl RootState {
+    /// What the canonical path of `rel` under this root must be for the
+    /// file to have been reached without a symbolic link.
+    pub fn canonical_file(&self, rel: &str) -> PathBuf {
+        join_rel(self.canonical.as_deref().unwrap_or(&self.path), rel)
+    }
+}
+
 /// Which roots are available, probed once for a command, a page or a plan.
 #[derive(Debug, Clone, Default)]
 pub struct Snapshot {
@@ -142,7 +152,8 @@ impl Snapshot {
 pub enum Why {
     /// Its root's directory is missing or empty (an unplugged disk).
     RootUnavailable,
-    /// The last rescan of its root did not find it.
+    /// The last rescan of its root did not find it, or found it but could
+    /// not read it.
     NotInRoot,
     /// The file differs from what was hashed (size, mtime, or it is now a
     /// symbolic link or not a regular file): a rescan decides what it is.
@@ -181,7 +192,8 @@ impl std::fmt::Display for Offline {
             Why::RootUnavailable => write!(f, "offline: {root} is not available (not mounted?)"),
             Why::NotInRoot => write!(
                 f,
-                "offline: {} is no longer in {root}; run eidetic rescan",
+                "offline: {} was not found, or could not be read, by the last rescan of {root}; \
+                 run eidetic rescan",
                 self.path.display()
             ),
             Why::Changed => write!(
@@ -265,23 +277,22 @@ pub struct StorageStats {
     pub no_location: i64,
 }
 
-/// One location row of an asset being resolved.
-struct LocRow {
-    root: RootId,
-    root_path: PathBuf,
-    rel: String,
+/// A present location of a referenced asset, checked before it is read.
+struct Candidate {
+    path: PathBuf,
+    /// What `path` resolves to when no symbolic link is on the way.
+    canonical: PathBuf,
     size: u64,
     mtime_ns: i64,
-    missing: bool,
+    root: PathBuf,
 }
 
 /// An asset as [`RootsRepo::originals`] and [`RootsRepo::offline`] see it.
 enum Plan {
     Copy(PathBuf),
     Reference {
-        /// Present locations, the one `storage_path` names first: (file,
-        /// its expected canonical path, size, mtime, root).
-        candidates: Vec<(PathBuf, PathBuf, u64, i64, PathBuf)>,
+        /// Present locations, the one `storage_path` names first.
+        candidates: Vec<Candidate>,
         /// Why it is offline when no candidate passes the file checks.
         fallback: Offline,
     },
@@ -488,29 +499,22 @@ impl RootsRepo {
                     let original = match plan {
                         Plan::Copy(path) => Original::Path(path),
                         Plan::Reference {
-                            candidates,
+                            mut candidates,
                             fallback,
-                        } => {
-                            let tried = !candidates.is_empty();
-                            let first = candidates.first().map(|c| (c.0.clone(), c.4.clone()));
-                            match candidates.into_iter().find(
-                                |(path, canonical, size, mtime, _)| {
-                                    file_matches(path, canonical, *size, *mtime)
-                                },
-                            ) {
-                                Some((path, ..)) => Original::Path(path),
-                                None if tried => {
-                                    let (path, root) = first.expect("tried means a candidate");
-                                    Original::Offline(Offline {
-                                        asset: id,
-                                        root: Some(root),
-                                        path,
-                                        why: Why::Changed,
-                                    })
-                                }
+                        } => match candidates.iter().position(|c| {
+                            file_matches(&c.path, &c.canonical, Some((c.size, c.mtime_ns)))
+                        }) {
+                            Some(i) => Original::Path(candidates.swap_remove(i).path),
+                            None => match candidates.into_iter().next() {
+                                Some(first) => Original::Offline(Offline {
+                                    asset: id,
+                                    root: Some(first.root),
+                                    path: first.path,
+                                    why: Why::Changed,
+                                }),
                                 None => Original::Offline(fallback),
-                            }
-                        }
+                            },
+                        },
                     };
                     (id, original)
                 })
@@ -688,54 +692,12 @@ impl RootsRepo {
 
     /// Every referenced asset with its locations, for `verify`.
     pub async fn reference_assets(&self) -> crate::Result<Vec<RefAsset>> {
-        type Row = (
-            String,
-            String,
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<i64>,
-            Option<i64>,
-            Option<bool>,
-        );
-        let rows: Vec<Row> = sqlx::query_as(
-            "SELECT a.id, a.hash, a.storage_path, l.root_id, r.path, l.rel_path, l.size, \
-                    l.mtime_ns, l.missing_since IS NOT NULL \
-             FROM assets a \
-             LEFT JOIN asset_locations l ON l.asset_id = a.id \
-             LEFT JOIN roots r ON r.id = l.root_id \
-             WHERE a.storage_mode = 'reference' ORDER BY a.id, r.path, l.rel_path",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(crate::Error::Query)?;
-        let mut out: Vec<RefAsset> = Vec::new();
-        for (id, hash, storage_path, root, root_path, rel, size, mtime, missing) in rows {
-            let id = parse_id(&id);
-            if out.last().is_none_or(|a| a.id != id) {
-                out.push(RefAsset {
-                    id,
-                    hash: parse_hash(&hash),
-                    storage_path: PathBuf::from(storage_path),
-                    locations: Vec::new(),
-                });
-            }
-            if let (Some(root), Some(root_path), Some(rel)) = (root, root_path, rel) {
-                out.last_mut()
-                    .expect("pushed above")
-                    .locations
-                    .push(RefLocation {
-                        root: parse_root_id(&root),
-                        root_path: PathBuf::from(root_path),
-                        rel,
-                        size: size.unwrap_or(0) as u64,
-                        mtime_ns: mtime.unwrap_or(0),
-                        missing: missing.unwrap_or(false),
-                    });
-            }
-        }
-        Ok(out)
+        Ok(self
+            .with_locations(None)
+            .await?
+            .into_iter()
+            .map(|(_, asset)| asset)
+            .collect())
     }
 
     pub async fn storage_stats(&self, snapshot: &Snapshot) -> crate::Result<StorageStats> {
@@ -770,7 +732,31 @@ impl RootsRepo {
         ids: &[AssetId],
         snapshot: &Snapshot,
     ) -> crate::Result<Vec<(AssetId, Plan)>> {
+        Ok(self
+            .with_locations(Some(ids))
+            .await?
+            .into_iter()
+            .map(|(referenced, asset)| {
+                if !referenced {
+                    return (asset.id, Plan::Copy(asset.storage_path));
+                }
+                let id = asset.id;
+                (
+                    id,
+                    plan_reference(id, asset.storage_path, asset.locations, snapshot),
+                )
+            })
+            .collect())
+    }
+
+    /// Each of `ids` (every referenced asset when None), whether it is in
+    /// reference mode, with its locations (none for a copy asset).
+    async fn with_locations(
+        &self,
+        ids: Option<&[AssetId]>,
+    ) -> crate::Result<Vec<(bool, RefAsset)>> {
         type Row = (
+            String,
             String,
             String,
             String,
@@ -781,51 +767,57 @@ impl RootsRepo {
             Option<i64>,
             Option<bool>,
         );
-        let rows: Vec<Row> = sqlx::query_as(
-            "SELECT a.id, a.storage_mode, a.storage_path, l.root_id, r.path, l.rel_path, \
-                    l.size, l.mtime_ns, l.missing_since IS NOT NULL \
+        let filter = match ids {
+            Some(_) => "a.id IN (SELECT value FROM json_each(?))",
+            None => "a.storage_mode = 'reference'",
+        };
+        let sql = format!(
+            "SELECT a.id, a.hash, a.storage_mode, a.storage_path, l.root_id, r.path, \
+                    l.rel_path, l.size, l.mtime_ns, l.missing_since IS NOT NULL \
              FROM assets a \
              LEFT JOIN asset_locations l ON l.asset_id = a.id AND a.storage_mode = 'reference' \
              LEFT JOIN roots r ON r.id = l.root_id \
-             WHERE a.id IN (SELECT value FROM json_each(?)) \
-             ORDER BY a.id, r.path, l.rel_path",
-        )
-        .bind(json_ids(ids.iter().map(|id| id_text(*id))))
-        .fetch_all(&self.pool)
-        .await
-        .map_err(crate::Error::Query)?;
+             WHERE {filter} ORDER BY a.id, r.path, l.rel_path"
+        );
+        let mut query = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(sql));
+        if let Some(ids) = ids {
+            query = query.bind(json_ids(ids.iter().map(|id| id_text(*id))));
+        }
+        let rows = query
+            .fetch_all(&self.pool)
+            .await
+            .map_err(crate::Error::Query)?;
 
-        let mut grouped: Vec<(AssetId, bool, PathBuf, Vec<LocRow>)> = Vec::new();
-        for (id, mode, storage_path, root, root_path, rel, size, mtime, missing) in rows {
+        let mut out: Vec<(bool, RefAsset)> = Vec::new();
+        for (id, hash, mode, storage_path, root, root_path, rel, size, mtime, missing) in rows {
             let id = parse_id(&id);
-            if grouped.last().is_none_or(|g| g.0 != id) {
-                grouped.push((
-                    id,
+            if out.last().is_none_or(|(_, a)| a.id != id) {
+                out.push((
                     mode == "reference",
-                    PathBuf::from(storage_path),
-                    Vec::new(),
+                    RefAsset {
+                        id,
+                        hash: parse_hash(&hash),
+                        storage_path: PathBuf::from(storage_path),
+                        locations: Vec::new(),
+                    },
                 ));
             }
             if let (Some(root), Some(root_path), Some(rel)) = (root, root_path, rel) {
-                grouped.last_mut().expect("pushed above").3.push(LocRow {
-                    root: parse_root_id(&root),
-                    root_path: PathBuf::from(root_path),
-                    rel,
-                    size: size.unwrap_or(0) as u64,
-                    mtime_ns: mtime.unwrap_or(0),
-                    missing: missing.unwrap_or(false),
-                });
+                out.last_mut()
+                    .expect("pushed above")
+                    .1
+                    .locations
+                    .push(RefLocation {
+                        root: parse_root_id(&root),
+                        root_path: PathBuf::from(root_path),
+                        rel,
+                        size: size.unwrap_or(0) as u64,
+                        mtime_ns: mtime.unwrap_or(0),
+                        missing: missing.unwrap_or(false),
+                    });
             }
         }
-        Ok(grouped
-            .into_iter()
-            .map(|(id, referenced, storage_path, locs)| {
-                if !referenced {
-                    return (id, Plan::Copy(storage_path));
-                }
-                (id, plan_reference(id, storage_path, locs, snapshot))
-            })
-            .collect())
+        Ok(out)
     }
 }
 
@@ -833,7 +825,7 @@ impl RootsRepo {
 fn plan_reference(
     id: AssetId,
     storage_path: PathBuf,
-    locs: Vec<LocRow>,
+    locs: Vec<RefLocation>,
     snapshot: &Snapshot,
 ) -> Plan {
     let mut candidates = Vec::new();
@@ -848,15 +840,20 @@ fn plan_reference(
         }
         match state {
             Some(s) if s.availability.is_available() => {
-                let canonical = join_rel(s.canonical.as_deref().unwrap_or(&s.path), &loc.rel);
-                candidates.push((path, canonical, loc.size, loc.mtime_ns, loc.root_path));
+                candidates.push(Candidate {
+                    path,
+                    canonical: s.canonical_file(&loc.rel),
+                    size: loc.size,
+                    mtime_ns: loc.mtime_ns,
+                    root: loc.root_path,
+                });
             }
             _ => {
                 unavailable.get_or_insert(loc.root_path);
             }
         }
     }
-    candidates.sort_by_key(|c| c.0 != storage_path);
+    candidates.sort_by_key(|c| c.path != storage_path);
     let fallback = match (unavailable, not_in_root) {
         (Some(root), _) => Offline {
             asset: id,
@@ -883,40 +880,75 @@ fn plan_reference(
     }
 }
 
-/// Whether the file at `path` is still what its location recorded: a
-/// regular file with that size and mtime, whose canonical path is
-/// `canonical` (so no symbolic link was followed to reach it).
-fn file_matches(path: &Path, canonical: &Path, size: u64, mtime_ns: i64) -> bool {
+/// Whether the file at `path` is a regular file whose canonical path is
+/// `canonical` (so no symbolic link was followed to reach it) and, when
+/// `recorded` is given, still has that size and mtime. Blocking.
+pub fn file_matches(path: &Path, canonical: &Path, recorded: Option<(u64, i64)>) -> bool {
     let Ok(md) = std::fs::symlink_metadata(path) else {
         return false;
     };
     md.file_type().is_file()
-        && stamp(&md) == (size, mtime_ns)
+        && recorded.is_none_or(|r| stamp(&md) == r)
         && std::fs::canonicalize(path).is_ok_and(|c| c == canonical)
+}
+
+/// Roots whose probe outlived [`PROBE_DEADLINE`] and has not returned yet
+/// (a hung mount). They count as missing without being probed again, so a
+/// hung root holds one blocking thread rather than one per request.
+static HUNG: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn hung() -> MutexGuard<'static, Vec<PathBuf>> {
+    HUNG.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+type Probed = (Availability, Option<PathBuf>);
+
+/// A probe of `path` started off the async workers, with the flag it sets
+/// (under [`HUNG`]'s lock) once it has returned; None while an earlier
+/// probe of `path` is still hung.
+fn start_probe(path: &Path) -> Option<(tokio::task::JoinHandle<Probed>, Arc<AtomicBool>)> {
+    if hung().iter().any(|p| p == path) {
+        return None;
+    }
+    let done = Arc::new(AtomicBool::new(false));
+    let (path, flag) = (path.to_path_buf(), done.clone());
+    let task = tokio::task::spawn_blocking(move || {
+        let found = (availability(&path), std::fs::canonicalize(&path).ok());
+        let mut stuck = hung();
+        stuck.retain(|p| p != &path);
+        flag.store(true, Ordering::SeqCst);
+        found
+    });
+    Some((task, done))
 }
 
 /// Probe each root (id, path) off the async workers, concurrently, each
 /// within [`PROBE_DEADLINE`]; a probe that does not answer in time counts
-/// as a missing root.
+/// as a missing root, and so does a root whose last probe is still hung.
 async fn probe(rows: Vec<(String, String)>) -> Snapshot {
     let tasks: Vec<_> = rows
         .into_iter()
         .map(|(id, path)| {
             let path = PathBuf::from(path);
-            let probe_path = path.clone();
-            let task = tokio::task::spawn_blocking(move || {
-                let a = availability(&probe_path);
-                let canonical = std::fs::canonicalize(&probe_path).ok();
-                (a, canonical)
-            });
+            let task = start_probe(&path);
             (parse_root_id(&id), path, task)
         })
         .collect();
     let mut roots = Vec::with_capacity(tasks.len());
     for (id, path, task) in tasks {
-        let (availability, canonical) = match tokio::time::timeout(PROBE_DEADLINE, task).await {
-            Ok(Ok(found)) => found,
-            _ => (Availability::Missing, None),
+        let (availability, canonical) = match task {
+            None => (Availability::Missing, None),
+            Some((task, done)) => match tokio::time::timeout(PROBE_DEADLINE, task).await {
+                Ok(Ok(found)) => found,
+                Ok(Err(_)) => (Availability::Missing, None),
+                Err(_) => {
+                    let mut stuck = hung();
+                    if !done.load(Ordering::SeqCst) && !stuck.contains(&path) {
+                        stuck.push(path.clone());
+                    }
+                    (Availability::Missing, None)
+                }
+            },
         };
         roots.push(RootState {
             id,

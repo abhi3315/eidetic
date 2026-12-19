@@ -367,6 +367,84 @@ fn transcode_holds_back_an_asset_whose_original_was_edited_away() {
     assert_eq!(tree(&root), before, "the root changed");
 }
 
+/// A background pass reads an original from another location of its asset
+/// when the path it last knew is gone, and holds back, without failing, an
+/// asset whose root is unplugged.
+#[test]
+fn transcode_follows_a_present_location_and_holds_back_an_unplugged_root() {
+    if !ffmpeg_present() {
+        eprintln!("skipping: ffmpeg is not installed");
+        return;
+    }
+    let home = scratch();
+    let h = home.path();
+    let root = h.join("videos");
+    let disk = h.join("disk");
+    clip(&root.join("one.mp4"), "testsrc");
+    std::fs::create_dir_all(root.join("backup")).unwrap();
+    std::fs::copy(root.join("one.mp4"), root.join("backup/one.mp4")).unwrap();
+    clip(&disk.join("two.mp4"), "smptebars");
+    ok(h, &["import", "--in-place", root.to_str().unwrap()]);
+    ok(h, &["import", "--in-place", disk.to_str().unwrap()]);
+    let one = asset_of(h, &root.join("one.mp4"));
+    let two = asset_of(h, &disk.join("two.mp4"));
+
+    // The path the database names is deleted, without a rescan; the other
+    // copy is still there.
+    std::fs::remove_file(&one.storage_path).unwrap();
+    std::fs::rename(&disk, h.join("unplugged")).unwrap();
+    let before = tree(&root);
+    let (out, err) = ok(h, &["transcode"]);
+    assert!(
+        err.contains("Skipping 1 asset(s) whose original is offline"),
+        "{out}\n{err}"
+    );
+    assert!(out.contains("Transcoding 1 video(s)"), "{out}");
+    assert!(fetch(h, one.id).unwrap().playback_path.is_some());
+    assert!(fetch(h, two.id).unwrap().playback_path.is_none());
+    assert_eq!(tree(&root), before, "the root changed");
+}
+
+/// `rm --force` deletes a copy asset's original from the library directory,
+/// and leaves alone a stored original outside it.
+#[test]
+fn rm_deletes_only_copies_inside_the_library_directory() {
+    let home = scratch();
+    let h = home.path();
+    let incoming = h.join("incoming");
+    jpeg(&incoming.join("a.jpg"), 4);
+    jpeg(&incoming.join("b.jpg"), 5);
+    ok(h, &["import", incoming.to_str().unwrap()]);
+    let a = asset_of(h, &incoming.join("a.jpg"));
+    let b = asset_of(h, &incoming.join("b.jpg"));
+    assert!(!a.referenced);
+    assert!(a.storage_path.starts_with(h.join("library")) && a.storage_path.is_file());
+
+    ok(h, &["rm", "--force", &a.id.to_string()]);
+    assert!(!a.storage_path.exists(), "the copy is deleted");
+    assert!(fetch(h, a.id).is_none());
+
+    // With the library directory configured elsewhere, the stored copy is
+    // outside it.
+    let elsewhere = h.join("elsewhere");
+    let out = eidetic_env(
+        h,
+        &["rm", "--force", &b.id.to_string()],
+        &[("EIDETIC_LIBRARY_DIR", &elsewhere)],
+    );
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains(&format!(
+            "{} is outside the library directory; left in place",
+            b.storage_path.display()
+        )),
+        "{err}"
+    );
+    assert!(b.storage_path.is_file(), "the file outside is kept");
+    assert!(fetch(h, b.id).is_none());
+}
+
 /// `verify` re-hashes referenced files: rewritten bytes are CHANGED (exit
 /// 1, and that location is dropped), a deleted file is OFFLINE, and a root
 /// that is not there is UNAVAILABLE once, which alone is not a failure.

@@ -346,7 +346,12 @@ pub async fn import_referenced(
         path: abs.to_path_buf(),
         source,
     };
-    let before = eidetic_core::roots::stamp(&std::fs::symlink_metadata(abs).map_err(io)?);
+    let md = std::fs::symlink_metadata(abs).map_err(io)?;
+    // The walk saw a regular file; a link swapped in since is not read.
+    if !md.file_type().is_file() {
+        return Err(Error::ChangedWhileReading(abs.to_path_buf()));
+    }
+    let before = eidetic_core::roots::stamp(&md);
     let mime_type = match crate::meta::detect_mime(abs)? {
         Some(mime) if is_media(&mime) => mime,
         _ => return Ok(RefOutcome::Skipped),

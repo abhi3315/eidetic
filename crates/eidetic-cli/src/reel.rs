@@ -4133,8 +4133,19 @@ mod tests {
             judged,
             PathBuf::from(format!("/lib/.thumbs/m/ab/ab/{hash}.jpg"))
         );
-        assert_eq!(legacy_thumbnail(&judged).map(|h| h.to_string()), Some(hash));
+        assert_eq!(
+            legacy_thumbnail(&judged).map(|h| h.to_string()),
+            Some(hash.clone())
+        );
         assert_eq!(legacy_thumbnail(&thumbed.storage_path), None);
+
+        // A photo referenced in place is not named by its hash: its asset's
+        // hash names the thumbnail.
+        let mut in_place = hit(0.5, None, None);
+        in_place.storage_path = PathBuf::from("/photos/2024/IMG_0001.jpg");
+        in_place.hash = eidetic_core::Sha256::from_hex(&hash).unwrap();
+        in_place.thumbnails_generated = true;
+        assert_eq!(photo_thumbnail(&in_place, &lib()), judged);
 
         // No thumbnail -> the original is judged too.
         let raw = hit(0.5, None, None);
@@ -6360,6 +6371,25 @@ mod tests {
                 },
                 None
             )
+        );
+        // A photo referenced in place is not named by its hash: a preview
+        // finds its thumbnail by its asset's hash.
+        let in_place = photo_slot(tmp.path().join("photos/IMG_0001.jpg"));
+        let hashes = HashMap::from([(
+            in_place.asset,
+            eidetic_core::Sha256::from_hex(&"77".repeat(32)).unwrap(),
+        )]);
+        let by_hash = Photos {
+            library_dir: &lib,
+            originals: false,
+            hashes: &hashes,
+        };
+        assert_eq!(
+            slot_input(&in_place, 0, (64, 36), by_hash, work.path())
+                .unwrap()
+                .0
+                .path,
+            thumbnail
         );
         // A project naming the thumbnail reads it as it is, and a full
         // render says how to move it to its original.

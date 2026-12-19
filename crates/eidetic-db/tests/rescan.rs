@@ -164,6 +164,93 @@ async fn one_copy_of_a_duplicate_deleted_is_gone_and_the_asset_stays_present() {
 }
 
 #[tokio::test]
+async fn one_new_path_moves_one_vanished_path_and_the_others_are_gone() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("photos");
+    jpeg(&dir.join("a.jpg"), 3);
+    std::fs::copy(dir.join("a.jpg"), dir.join("b.jpg")).unwrap();
+    let (config, repo, pool) = library(tmp.path()).await;
+    let (root, _) = import_in_place(&config, &repo, &dir, ExcludeChange::Keep).await;
+    let a = asset_of(&repo, &dir.join("a.jpg")).await;
+
+    std::fs::rename(dir.join("a.jpg"), dir.join("c.jpg")).unwrap();
+    std::fs::remove_file(dir.join("b.jpg")).unwrap();
+    let s = rescan(&config, &repo, &root).await;
+    assert_eq!(
+        (s.moved, s.gone, s.linked, s.missing, s.offline),
+        (1, 1, 0, 0, 0),
+        "{s:?}"
+    );
+    assert_eq!(
+        locations(&pool).await,
+        vec![("c.jpg".to_string(), a.to_string(), false)]
+    );
+}
+
+#[tokio::test]
+async fn a_file_deleted_from_one_root_is_missing_there_while_another_root_holds_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("photos");
+    let other = tmp.path().join("backup");
+    jpeg(&dir.join("x.jpg"), 3);
+    jpeg(&dir.join("keep.jpg"), 4);
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::copy(dir.join("x.jpg"), other.join("x.jpg")).unwrap();
+    let (config, repo, pool) = library(tmp.path()).await;
+    let (root, _) = import_in_place(&config, &repo, &dir, ExcludeChange::Keep).await;
+    let (_, s) = import_in_place(&config, &repo, &other, ExcludeChange::Keep).await;
+    assert_eq!(s.linked, 1, "{s:?}");
+    let x = asset_of(&repo, &dir.join("x.jpg")).await;
+
+    std::fs::remove_file(dir.join("x.jpg")).unwrap();
+    let s = rescan(&config, &repo, &root).await;
+    assert_eq!(
+        (s.missing, s.gone, s.moved, s.offline),
+        (1, 0, 0, 0),
+        "{s:?}"
+    );
+    let xs: Vec<bool> = locations(&pool)
+        .await
+        .into_iter()
+        .filter(|l| l.0 == "x.jpg")
+        .map(|l| l.2)
+        .collect();
+    assert_eq!(xs.len(), 2, "both locations are kept");
+    assert_eq!(xs.iter().filter(|missing| **missing).count(), 1);
+    assert!(!is_offline(&repo, x).await);
+    assert!(
+        matches!(original(&repo, x).await, Original::Path(p) if p == std::fs::canonicalize(&other).unwrap().join("x.jpg"))
+    );
+}
+
+/// Linux only: macOS file systems refuse names that are not UTF-8.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_file_name_that_is_not_utf8_is_reported_failed_and_not_recorded() {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("photos");
+    jpeg(&dir.join("a.jpg"), 1);
+    jpeg(&dir.join(std::ffi::OsStr::from_bytes(b"bad\xff.jpg")), 2);
+    let (config, repo, pool) = library(tmp.path()).await;
+    let (_, s) = import_in_place(&config, &repo, &dir, ExcludeChange::Keep).await;
+    assert_eq!(s.imported, 1, "{s:?}");
+    assert_eq!(s.failed.len(), 1, "{s:?}");
+    assert!(
+        matches!(s.failed[0].1, eidetic_ingest::Error::NonUtf8Path(_)),
+        "{s:?}"
+    );
+    assert_eq!(
+        locations(&pool).await,
+        vec![(
+            "a.jpg".to_string(),
+            asset_of(&repo, &dir.join("a.jpg")).await.to_string(),
+            false
+        )]
+    );
+}
+
+#[tokio::test]
 async fn both_copies_of_a_duplicate_deleted_are_missing_and_the_asset_offline() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("photos");
@@ -301,6 +388,15 @@ async fn a_missing_or_empty_root_is_unavailable_and_changes_nothing() {
             Some(Why::RootUnavailable)
         );
     }
+    let roots = repo.roots();
+    let stats = roots
+        .storage_stats(&roots.snapshot().await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        (stats.roots, stats.roots_unavailable, stats.offline),
+        (1, 1, 2)
+    );
 
     // Not mounted: the directory is there and empty.
     std::fs::create_dir(&dir).unwrap();

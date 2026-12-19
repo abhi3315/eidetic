@@ -352,7 +352,7 @@ impl EideticMcp {
     }
 
     #[tool(
-        description = "Semantic search over the whole library: photo content, video moments (with the matching timestamp), and spoken words. Returns scored hits with asset ids and file paths. Hits whose original is on an unmounted library root are marked offline ({root, why}; null when the original can be read); reels never use them."
+        description = "Semantic search over the whole library: photo content, video moments (with the matching timestamp), and spoken words. Returns scored hits with asset ids and file paths. Hits whose original cannot be read are marked offline ({root, why}; null otherwise), why being root-unavailable (its library root is unmounted), not-in-root (the last rescan did not find or could not read the file) or no-location (no known file holds its bytes; root is null). The mark reflects the last rescan, so a file changed since then is caught only when it is opened; reels never use offline hits."
     )]
     async fn search_library(
         &self,

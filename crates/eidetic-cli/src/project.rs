@@ -9139,6 +9139,89 @@ pub(crate) mod tests {
         id
     }
 
+    /// With its root mounted, a hit whose file changed since the last rescan
+    /// is dropped and counted as changed, a kept hit names the file it is
+    /// read from, and a slot whose original is gone from the path it names
+    /// is pointed at another present copy, with a note.
+    #[tokio::test]
+    async fn changed_hits_are_dropped_and_slots_follow_a_present_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let mounted = dir.path().join("photos");
+        std::fs::create_dir_all(&mounted).unwrap();
+        std::fs::write(mounted.join("edited.jpg"), b"edited photo bytes").unwrap();
+        std::fs::write(mounted.join("a.jpg"), b"twin photo bytes").unwrap();
+        std::fs::write(mounted.join("b.jpg"), b"twin photo bytes").unwrap();
+        let repo = AssetsRepo::new(eidetic_db::connect(&config).await.unwrap());
+        let roots = repo.roots();
+        let (root, _) = roots
+            .upsert_root(
+                &std::fs::canonicalize(&mounted).unwrap(),
+                eidetic_db::ExcludeChange::Keep,
+            )
+            .await
+            .unwrap();
+        let edited = referenced(&repo, &root, "edited.jpg", "image/jpeg", "Goa", [1.0, 0.0]).await;
+        let twin = referenced(&repo, &root, "a.jpg", "image/jpeg", "Goa", [0.9, 0.436]).await;
+        let (size, mtime_ns) =
+            eidetic_core::roots::stamp(&std::fs::metadata(mounted.join("b.jpg")).unwrap());
+        roots
+            .add_location(
+                twin,
+                &eidetic_db::NewLocation {
+                    root: root.id,
+                    rel: "b.jpg".into(),
+                    size,
+                    mtime_ns,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Edited to another length, and one copy deleted, with no rescan.
+        std::fs::write(mounted.join("edited.jpg"), b"the photo after an edit").unwrap();
+        std::fs::remove_file(mounted.join("a.jpg")).unwrap();
+
+        let (model_id, _) = eidetic_ml::active_model().unwrap();
+        let mut gate = OfflineGate::new(&repo).await.unwrap();
+        let filters = gate.filters(eidetic_db::SearchFilters::default());
+        let hits = gate
+            .search(&repo, "", &[1.0, 0.0], model_id, 10, &filters)
+            .await
+            .unwrap();
+        let got: Vec<_> = hits
+            .iter()
+            .map(|h| (h.id, h.storage_path.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![(twin, root.path.join("b.jpg"))],
+            "{edited} is dropped"
+        );
+        let note = gate.note().expect("a note");
+        assert!(
+            note.contains("1 offline asset(s) left out")
+                && note.contains("1 changed since the last rescan"),
+            "{note}"
+        );
+
+        let mut slots = four().slots;
+        slots.truncate(1);
+        slots[0].asset = twin;
+        slots[0].source = root.path.join("a.jpg");
+        let resolved = resolve_originals(&mut slots, &repo).await.unwrap();
+        assert_eq!(slots[0].source, root.path.join("b.jpg"));
+        assert!(resolved.offline.is_empty(), "{:?}", resolved.offline);
+        assert!(
+            resolved
+                .notes
+                .iter()
+                .any(|n| n.starts_with("slot 1: its original is now at")),
+            "{:?}",
+            resolved.notes
+        );
+    }
+
     /// A referenced asset that scores best is planned while its root is
     /// mounted. With the root gone it is never planned or swapped in, the
     /// plan notes how many assets were left out (and so does the error of a

@@ -249,6 +249,16 @@ async fn roots_that_overlap_the_library_or_each_other_are_refused_naming_both() 
         "{msg}"
     );
 
+    // A file is not a root.
+    let file = tmp.path().join("photos/a.jpg");
+    jpeg(&file, 1);
+    assert!(matches!(
+        eidetic_ingest::register_root(&file, ExcludeChange::Keep, &config, &roots)
+            .await
+            .unwrap_err(),
+        eidetic_ingest::Error::NotADirectory(_)
+    ));
+
     // And the other way round, in a fresh library.
     let (config2, repo2, _) = library(&tmp.path().join("other")).await;
     let roots2 = repo2.roots();
@@ -264,4 +274,43 @@ async fn roots_that_overlap_the_library_or_each_other_are_refused_naming_both() 
         msg.contains(&o.display().to_string()) && msg.contains(&i.display().to_string()),
         "{msg}"
     );
+}
+
+/// With the library on one disk and the cache, models and database in a
+/// home directory, a root holding the home directory is refused naming
+/// what it would contain.
+#[tokio::test]
+async fn a_root_holding_the_cache_models_or_database_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let config = eidetic_core::Config {
+        database_path: home.join("db/eidetic.db"),
+        paths: eidetic_core::Paths {
+            library_dir: tmp.path().join("disk/library"),
+            models_cache: home.join("models"),
+            cache_dir: home.join("cache"),
+        },
+    };
+    std::fs::create_dir_all(home.join("db")).unwrap();
+    let repo = AssetsRepo::new(eidetic_db::connect(&config).await.unwrap());
+    let roots = repo.roots();
+    let (roots, config) = (&roots, &config);
+    let refused = move |dir: std::path::PathBuf| async move {
+        eidetic_ingest::register_root(&dir, ExcludeChange::Keep, config, roots)
+            .await
+            .unwrap_err()
+            .to_string()
+    };
+
+    let msg = refused(home.clone()).await;
+    assert!(msg.contains("the cache directory"), "{msg}");
+    std::fs::create_dir_all(home.join("cache")).unwrap();
+    let msg = refused(home.join("cache")).await;
+    assert!(msg.contains("the cache directory"), "{msg}");
+    std::fs::create_dir_all(home.join("models")).unwrap();
+    let msg = refused(home.join("models")).await;
+    assert!(msg.contains("the models directory"), "{msg}");
+    let msg = refused(home.join("db")).await;
+    assert!(msg.contains("the database"), "{msg}");
+    assert!(roots.list_roots().await.unwrap().is_empty());
 }
