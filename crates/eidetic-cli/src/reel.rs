@@ -79,10 +79,14 @@ fn passes_floor(r: &SearchResult, q: Option<&FrameQuality>, floor: f64) -> bool 
     }
 }
 
-/// Is this hit's matched visual sharp enough to put in a reel? See
-/// [`quality_pass`]; this checks one hit and only its sharpness.
-pub fn sharp_enough(r: &SearchResult, library_dir: &Path, floor: f64) -> bool {
-    passes_floor(r, measure_hit(r, library_dir).as_ref(), floor)
+/// [`quality_pass`] for one hit: whether its matched visual clears the
+/// sharpness `floor`, and how its frame is clipped, if it is.
+pub fn screen_hit(r: &SearchResult, library_dir: &Path, floor: f64) -> (bool, Option<Clipped>) {
+    let q = measure_hit(r, library_dir);
+    (
+        passes_floor(r, q.as_ref(), floor),
+        q.and_then(|q| q.exposure.clipped()),
+    )
 }
 
 /// The quality floor over a plan's candidates, one decode per hit: the hits
@@ -214,10 +218,10 @@ pub struct Slot {
     /// file). An annotation: the render ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<OriginNote>,
-    /// The planned moment's frame was clipped to black or white when the
-    /// plan measured it. None = not clipped, or not measured (a swapped-in
-    /// or voiceover slot, or a plan run with the quality gate off). An
-    /// annotation: the render ignores it.
+    /// The planned or query-swapped-in moment's frame was clipped to black
+    /// or white when it was measured. None = not clipped, or not measured (a
+    /// voiceover slot, an exact swap or slip, or a plan run with the quality
+    /// gate off). An annotation: the render ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exposure: Option<Clipped>,
 }
@@ -460,7 +464,7 @@ impl MomentRef {
         }
     }
 
-    fn key(self) -> (AssetId, Option<u64>) {
+    pub fn key(self) -> (AssetId, Option<u64>) {
         (self.asset, self.at.map(f64::to_bits))
     }
 }
@@ -533,7 +537,7 @@ impl Signals {
     }
 
     /// Someone else's footage (a messenger forward, a download, an app
-    /// export): choosers take it after every unused shot that is not.
+    /// export), which choosers defer (see [`pick`]).
     pub fn is_received(&self, asset: AssetId) -> bool {
         self.origin(asset)
             .is_some_and(|v| v.origin == Origin::Received)
@@ -544,9 +548,8 @@ impl Signals {
         self.clipped.insert(at.key(), c);
     }
 
-    /// How the frame of candidate moment `at` was clipped, if it was:
-    /// choosers take such a moment after every unused one that is not, even
-    /// a received one.
+    /// How the frame of candidate moment `at` was clipped, if it was;
+    /// choosers defer such a moment (see [`pick`]).
     pub fn clipped(&self, at: MomentRef) -> Option<Clipped> {
         self.clipped.get(&at.key()).copied()
     }
@@ -574,9 +577,8 @@ impl Signals {
     }
 
     /// Flagged as maybe sideways or upside down, not confidently enough to
-    /// turn: it may render on its side, so choosers take it after every sure
-    /// shot (still ahead of received footage, clipped frames and repeats). Deferred,
-    /// not excluded, and not always sideways: on the trip library under
+    /// turn: it may render on its side, so choosers defer it (see [`pick`]).
+    /// Deferred, not excluded, and not always sideways: on the trip library under
     /// so400m, 22 photos are in doubt, about 16 of them sideways and 6
     /// upright pets or shots from above, which a "dog" reel would then pick
     /// after surer candidates; under base, 4 clips, 1 of them upright.
@@ -586,10 +588,8 @@ impl Signals {
 
     /// Would render letterboxed or pillarboxed: its picture's orientation
     /// differs from the frame's and the slot it would become is fitted
-    /// inside (blur or pad), not cover-cropped. Choosers take it after
-    /// every sure shot that fills the frame, ahead of a shot whose
-    /// orientation is in doubt, of received footage, of a clipped frame and
-    /// of a repeat.
+    /// inside (blur or pad), not cover-cropped. Choosers defer it (see
+    /// [`pick`]).
     pub fn is_misfit(&self, asset: AssetId) -> bool {
         self.misfits.contains(&asset)
     }
@@ -1066,11 +1066,9 @@ fn photo_slot(r: &SearchResult, duration: f64, scenic: bool) -> Slot {
 /// `scenes` holds per-video scene boundaries (empty entry or missing key =
 /// single shot / undetected) so cuts snap to shots — see [`clip_bounds`].
 ///
-/// With `signals`, near-duplicates of shots already taken are deferred to
-/// the back of the queue, and so, ahead of them, are clipped frames,
-/// received footage, shots whose orientation is in doubt and shots that
-/// would not fill the frame (see [`diverse_order`]). A slot cut from a
-/// clipped moment says so in [`Slot::exposure`].
+/// With `signals`, flawed shots are deferred in [`pick`]'s order (see
+/// [`diverse_order`]). A slot cut from a clipped moment says so in
+/// [`Slot::exposure`].
 pub fn plan(
     results: &[SearchResult],
     target_secs: f64,
@@ -1133,10 +1131,6 @@ fn pick(
     signals: &Signals,
     value: impl Fn(usize) -> f64,
 ) -> Option<usize> {
-    // A repeat of a placed shot comes last, then a clipped frame, then
-    // received footage, then a shot whose orientation is in doubt (it may
-    // render on its side), then one that would not fill the frame, then by
-    // value.
     (0..pool.len()).filter(|&j| !used[j]).min_by(|&a, &b| {
         let dup = |j: usize| signals.repeats_any(MomentRef::of_hit(&pool[j]), chosen);
         let clipped = |j: usize| signals.clipped(MomentRef::of_hit(&pool[j])).is_some();
@@ -1156,9 +1150,8 @@ fn pick(
 
 /// Indices of `pool` in the order [`plan`] consumes them: `pool` order
 /// (score order from search, or a `--variations` rotation of it), with
-/// repeats of earlier picks, clipped frames, received footage, doubtful
-/// orientations and shots that would not fill the frame deferred (see
-/// [`pick`]).
+/// flawed shots and repeats of earlier picks deferred as [`pick`] orders
+/// them.
 pub fn diverse_order(pool: &[SearchResult], signals: &Signals) -> Vec<usize> {
     let mut used = vec![false; pool.len()];
     let mut chosen = Vec::with_capacity(pool.len());
@@ -3249,11 +3242,8 @@ const SECTION_FADE_SECS: f64 = 0.5;
 /// widening the pool: every pick comes from the same strong prefix, so the
 /// semantic floor (and whatever filters produced `results`) still binds.
 /// High-energy spans value measured motion ([`MOTION_WEIGHT`]) alongside
-/// score, and near-duplicates of shots already placed are deferred until
-/// nothing else is left, as, short of them, are clipped frames, received
-/// footage, doubtful orientations and shots that would not fill the frame
-/// ([`pick`]). With empty `signals` the plan is exactly the score-order
-/// plan.
+/// score, and repeats and flawed shots are deferred as [`pick`] orders
+/// them. With empty `signals` the plan is exactly the score-order plan.
 pub fn plan_synced(
     results: &[SearchResult],
     grid: &BeatGrid,
@@ -3503,11 +3493,9 @@ fn order_by_time(hits: &mut [Option<&SearchResult>], spans: &[Span], keep: &[usi
 /// filled from its section's pool (after [`strong_prefix`]), valued by rank
 /// plus the section's motion and face leanings, with one diversity rule
 /// across the whole reel ([`pick`]: no moment twice, repeats only under
-/// scarcity; a clipped frame, received footage, and a shot that would not
-/// fill the frame only once the section's own pool has no other unused
-/// shot without that flaw). Those tiers apply within a section's own pool:
-/// a section takes a received shot from it before a camera shot of another
-/// section's pool. A section whose pool runs dry takes the best unused shot
+/// scarcity, flawed shots deferred). [`pick`]'s tiers apply within a
+/// section's own pool: a section takes a received shot from it before a
+/// camera shot of another section's pool. A section whose pool runs dry takes the best unused shot
 /// of any pool. The reel stops early only when the pools together hold
 /// fewer distinct moments than there are spans. A slot cut from a clipped
 /// moment says so in [`Slot::exposure`].

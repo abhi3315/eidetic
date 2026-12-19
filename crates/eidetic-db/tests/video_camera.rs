@@ -4,7 +4,7 @@
 
 use eidetic_core::{AssetId, Config, Paths};
 use eidetic_db::{AssetsRepo, InsertOutcome, NewAsset};
-use eidetic_ingest::origin::{self, Evidence, Facts, Origin};
+use eidetic_ingest::origin::{self, Evidence, Origin};
 use eidetic_ingest::{CameraBackfill, ImportOutcome, import_file, subprocess, video};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -87,22 +87,15 @@ async fn an_untagged_720p_clip_with_a_uuid_name_is_received() {
     let row = &facts[&id];
     assert_eq!(row.camera_make, None);
     assert_eq!((row.pixel_width, row.pixel_height), (Some(1280), Some(720)));
-    let short_side = row.pixel_width.min(row.pixel_height).map(|s| s as u32);
-    let software = row.exif_raw.as_ref().and_then(origin::software);
-    let verdict = origin::classify(&Facts {
-        filename: &row.original_filename,
-        make: row.camera_make.as_deref(),
-        software,
-        short_side,
-    });
+    let verdict = origin::judge(row);
     assert_eq!(verdict.origin, Origin::Received);
     assert_eq!(verdict.evidence, Evidence::UuidFilename);
 }
 
-/// A row as an import before container tags were read left it: no make,
-/// no model, and an empty `exif_raw`.
-async fn old_row(repo: &AssetsRepo, n: u8, path: &Path, duration: Option<f64>) -> AssetId {
-    let asset = NewAsset {
+/// A video row as an import before container tags were read left it: no
+/// make, no model, and an empty `exif_raw`.
+fn old_asset(n: u8, path: &Path, duration: Option<f64>) -> NewAsset {
+    NewAsset {
         hash: format!("{n:02x}").repeat(32),
         original_filename: path.file_name().unwrap().to_string_lossy().into_owned(),
         storage_path: path.to_path_buf(),
@@ -134,7 +127,10 @@ async fn old_row(repo: &AssetsRepo, n: u8, path: &Path, duration: Option<f64>) -
         video_codec: None,
         pixel_width: None,
         pixel_height: None,
-    };
+    }
+}
+
+async fn insert(repo: &AssetsRepo, asset: NewAsset) -> AssetId {
     match repo.insert_asset(asset).await.expect("insert") {
         InsertOutcome::Inserted(id) => id,
         InsertOutcome::Existing(_) => panic!("fresh database"),
@@ -153,10 +149,22 @@ async fn the_backfill_fills_make_on_an_existing_database_and_reports_counts() {
     let gone = tmp.path().join("offline").join("VID.mov");
 
     // The stored duration must survive: the backfill fills, never clobbers.
-    let tagged_id = old_row(&repo, 1, &tagged, Some(99.0)).await;
-    let plain_id = old_row(&repo, 2, &plain, None).await;
-    old_row(&repo, 3, &corrupt, None).await;
-    old_row(&repo, 4, &gone, None).await;
+    let tagged_id = insert(&repo, old_asset(1, &tagged, Some(99.0))).await;
+    let plain_id = insert(&repo, old_asset(2, &plain, None)).await;
+    insert(&repo, old_asset(3, &corrupt, None)).await;
+    insert(&repo, old_asset(4, &gone, None)).await;
+    // Neither a photo without EXIF (stored as `{}`) nor a video that
+    // already has a make is in the backlog.
+    let screenshot = NewAsset {
+        mime_type: Some("image/png".into()),
+        ..old_asset(5, &tmp.path().join("shot.png"), None)
+    };
+    insert(&repo, screenshot).await;
+    let made = NewAsset {
+        camera_make: Some("Apple".into()),
+        ..old_asset(6, &tmp.path().join("IMG_0003.MOV"), None)
+    };
+    insert(&repo, made).await;
     assert_eq!(repo.fetch_video_camera_backlog().await.unwrap().len(), 4);
 
     let first = eidetic_ingest::backfill_video_camera(&repo)

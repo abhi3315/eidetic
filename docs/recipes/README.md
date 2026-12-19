@@ -82,13 +82,17 @@ code and checked by a test so the two cannot drift.
    hook), then the last, then the rest in order. A shot's value is its rank in
    its section's pool plus the section's motion and face leanings. One diversity
    rule covers the whole reel: no moment twice, and near-duplicate scenes only
-   when nothing else is left. A section whose pool runs dry borrows the best
+   when nothing else is left. Clipped frames (mostly near black or blown out)
+   and received footage stay in the pools but are taken only after the
+   section's other unused shots, before anything is borrowed from another
+   pool (see [footage-source.md](../footage-source.md#planning-order)). A
+   section whose pool runs dry borrows the best
    unused shot of any pool; the planner reports how many shots were borrowed
    (not with `"order": "time"`, which trades shots across sections on purpose).
    With `"order": "time"`, the chosen shots are then put in capture order
    before any clip is cut, so each moved clip is cut for its new span.
-5. Sideways detection, motion, geometry and repeat annotations are added exactly
-   as for a prompt-planned reel.
+5. Sideways detection, motion, geometry, repeat, footage-source and exposure
+   annotations are added exactly as for a prompt-planned reel.
 
 With `--variations N` (MCP `variations`), variation 1 is the recipe's own cut
 and each later one rotates every section's pool so it opens and peaks on

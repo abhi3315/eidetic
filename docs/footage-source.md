@@ -78,8 +78,8 @@ three shares of cells are counted:
 - `lit`: cells whose brightest pixel reaches 128. The maximum, not the
   mean, so a street lamp or a star a pixel wide still counts.
 
-A frame is **dark** when `black ≥ 0.90` and `lit < 0.0005` (7 lit cells
-of 14400), and **blown** when `white ≥ 0.85`. The thresholds come from a
+A frame is **dark** when `black ≥ 0.90` and `lit < 0.0005` (7 or fewer
+lit cells of 14400), and **blown** when `white ≥ 0.85`. The thresholds come from a
 synthetic set measured at three scales: a 1920x1080 video frame, a
 1080x1920 portrait frame, and a 4032x3024 photo through its 1024-px
 thumbnail (Lanczos3, JPEG q85), as reels measure photos. Values are
@@ -108,10 +108,12 @@ What the check does not do:
   either, so the sharpness floor drops it before exposure is looked at. A
   dark frame with sensor noise or a little texture clears the floor and is
   deferred.
-- Only the planned moment's frame is measured. `--min-sharpness 0` turns
+- Only the planned (or swapped-in) moment's frame is measured. `--min-sharpness 0` turns
   the gate off, and exposure with it.
-- Swapped-in and voiceover slots are not measured, so their `exposure` is
-  always absent.
+- Voiceover slots are not measured, so their `exposure` is always absent.
+  A query swap measures the frame it brings in (the decode its sharpness
+  check already makes) and marks it, but does not defer it. An exact swap
+  or a slip is placed as asked and not measured: its `exposure` is absent.
 
 ## Planning order
 
@@ -140,9 +142,10 @@ only on a clipped slot, `exposure` (`dark` or `blown`). A slot planned
 before the check existed has `origin` null and no mark; an edit that swaps
 or retimes a video slot judges every slot again.
 
-Swaps and voiceover plans check neither source nor exposure: a swap asks
-for a query's best shot, and voiceover picks among the few hits for what
-is being said.
+Swaps and voiceover plans defer neither received footage nor clipped
+frames: a swap asks for a query's best shot, and voiceover picks among the
+few hits for what is being said. A swapped-in slot still shows its source
+mark, and a query swap its exposure mark.
 
 ## Backfill
 

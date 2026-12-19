@@ -518,8 +518,8 @@ edges matter.
   out (`exposure: dark`/`blown`) after every other shot; repeats still
   come last. A plan note counts the slots that got one anyway. If the
   human has a camera alternative, swap the slot with a query for it;
-  swaps do not check source or exposure, so a swap can also bring a
-  forward in on purpose. A night shot with lights in it (a city, stars)
+  swaps defer neither (they only mark what they bring in), so a swap can
+  also bring a forward in on purpose. A night shot with lights in it (a city, stars)
   is not `dark`.
 - **Pin what the human approves.** When the user says "keep that shot",
   `pin` it immediately — later swaps and drops will refuse to touch it.
@@ -542,9 +542,10 @@ edges matter.
   (see "Respect the frame"; only orientation counts, so a 4:3 shot in a
   16:9 reel is `true`); `null` means its size is unknown. `origin` is
   `camera`, `received` or `unknown` (`null` for a slot planned before the
-  check existed), and `exposure` appears only on a slot whose planned frame
-  was clipped: it is absent on swapped-in and voiceover slots and in plans
-  with `min_sharpness` 0, which do not measure it.
+  check existed), and `exposure` appears only on a slot whose planned or
+  query-swapped-in frame was clipped: it is absent on voiceover slots,
+  exact swaps and slips, and in plans with `min_sharpness` 0, which do not
+  measure it.
   Voiceover shots get the same treatment per narration span, but only
   among that span's relevant hits (the usual weak-tail floor): a repeat
   of the right scene beats a fresh but unrelated shot. `--variations`

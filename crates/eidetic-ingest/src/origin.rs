@@ -128,7 +128,7 @@ const EDITOR_SOFTWARE: [&str; 11] = [
 ///    included).
 pub fn classify(f: &Facts) -> Verdict {
     if let Some(make) = f.make.map(str::trim).filter(|m| !m.is_empty()) {
-        return Verdict::new(Origin::Camera, Evidence::CameraMake(make.to_string()));
+        return Verdict::new(Origin::Camera, Evidence::CameraMake(tag_text(make)));
     }
     let stem = stem(f.filename).to_ascii_lowercase();
     if let Some(app) = messenger(&stem) {
@@ -143,7 +143,7 @@ pub fn classify(f: &Facts) -> Verdict {
     }) {
         return Verdict::new(
             Origin::Received,
-            Evidence::EditorSoftware(software.to_string()),
+            Evidence::EditorSoftware(tag_text(software)),
         );
     }
     match f.short_side {
@@ -199,6 +199,19 @@ pub fn software(raw: &serde_json::Value) -> Option<&str> {
         .map(|s| s.trim().trim_matches('"').trim())
         .filter(|s| !s.is_empty());
     photo.or_else(|| crate::video::first_tag(raw, &crate::video::SOFTWARE_KEYS))
+}
+
+/// The longest tag text evidence keeps, in characters.
+const MAX_TAG_CHARS: usize = 64;
+
+/// A file's tag text as evidence shows it in cut lists, project files and
+/// MCP output: whoever made the file wrote it, so control characters
+/// (terminal escapes) are dropped and the length is capped.
+fn tag_text(tag: &str) -> String {
+    tag.chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_TAG_CHARS)
+        .collect()
 }
 
 fn stem(filename: &str) -> &str {
@@ -331,6 +344,29 @@ mod tests {
             Verdict::new(Origin::Camera, Evidence::CameraMake("Apple".into()))
         );
         assert_eq!(v.evidence.to_string(), "make Apple");
+    }
+
+    /// A crafted tag cannot put a terminal escape or a long text into the
+    /// evidence.
+    #[test]
+    fn tag_evidence_drops_control_characters_and_is_capped() {
+        let v = classify(&Facts {
+            filename: "clip.mp4",
+            make: Some("Ap\u{1b}]0;title\u{7}ple"),
+            ..Facts::default()
+        });
+        assert_eq!(v.evidence, Evidence::CameraMake("Ap]0;titleple".into()));
+        let long = format!("WhatsApp\n{}", "x".repeat(200));
+        let v = classify(&Facts {
+            filename: "clip.mp4",
+            software: Some(long.as_str()),
+            ..Facts::default()
+        });
+        let Evidence::EditorSoftware(s) = &v.evidence else {
+            panic!("{v:?}");
+        };
+        assert_eq!(s.chars().count(), MAX_TAG_CHARS);
+        assert!(s.starts_with("WhatsAppxxx"), "{s}");
     }
 
     #[test]

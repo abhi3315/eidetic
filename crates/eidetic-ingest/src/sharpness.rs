@@ -368,8 +368,9 @@ mod tests {
     ///
     /// So the clipped frames sit at 1.0 and every scene that must pass is far
     /// from [`BLOWN_WHITE`] (0.85); the darkest passing scene keeps a lit
-    /// share over 3x [`DARK_LIT`] (0.0005: 7 of a 16:9 frame's 14400 cells,
-    /// 5 of a 4:3 thumbnail's 10800) at every scale.
+    /// share over 3x [`DARK_LIT`] at every scale (0.0005, so 7 lit cells of
+    /// a 16:9 frame's 14400, or 5 of a 4:3 thumbnail's 10800, still read
+    /// as dark).
     #[test]
     fn exposure_on_the_synthetic_set() {
         use Scene::*;

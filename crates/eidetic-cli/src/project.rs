@@ -1298,12 +1298,7 @@ async fn plan_prompt(
     for (at, c) in clipped {
         signals.set_clipped(at, c);
     }
-    load_origins(
-        &repo,
-        &mut signals,
-        &distinct_ids(results.iter().map(|r| r.id)),
-    )
-    .await?;
+    load_origins(&repo, &mut signals, results.iter().map(|r| r.id)).await?;
 
     // With audio: detect beats and sync cuts to them; the reel runs at most
     // as long as the track. A track with no stable tempo falls back to
@@ -1851,11 +1846,8 @@ async fn plan_recipe(
         .context("failed to embed the recipe's queries")?;
 
     // One pool per section: its queries' hits merged (an asset found by
-    // several keeps its best score and moment), best first, sharp ones only
-    // unless that would leave the section nothing. The clipped moments of
-    // every section are collected for the planner to defer.
+    // several keeps its best score and moment), best first.
     let mut pools: Vec<Vec<SearchResult>> = vec![Vec::new(); sections.len()];
-    let mut clipped: Vec<(reel::MomentRef, reel::Clipped)> = Vec::new();
     let mut next = embeddings.iter();
     for &k in &wanted {
         let s = &sections[k];
@@ -1890,23 +1882,6 @@ async fn plan_recipe(
             }
         }
         merged.sort_by(|a, b| b.score.total_cmp(&a.score));
-        if spec.min_sharpness > 0.0 && !merged.is_empty() {
-            let (lib, floor) = (config.paths.library_dir.clone(), spec.min_sharpness);
-            let all = merged.clone();
-            let (sharp, section_clipped) =
-                tokio::task::spawn_blocking(move || reel::quality_pass(&all, &lib, floor))
-                    .await
-                    .context("sharpness thread panicked")?;
-            clipped.extend(section_clipped);
-            if sharp.is_empty() {
-                eprintln!(
-                    "sharpness gate would drop every candidate of section {:?}; keeping them all",
-                    s.role
-                );
-            } else {
-                merged = sharp;
-            }
-        }
         if merged.is_empty() {
             eprintln!(
                 "Recipe section {:?} found nothing for {:?}{within}; other sections' shots fill it.",
@@ -1915,6 +1890,47 @@ async fn plan_recipe(
         }
         pools[k] = merged;
     }
+
+    // The quality floor, one pass over the distinct moments of every pool
+    // (sections share hits): each section keeps its sharp shots unless that
+    // would leave it nothing, and the clipped moments go to the planner to
+    // defer.
+    let clipped = if spec.min_sharpness > 0.0 {
+        let mut seen = std::collections::HashSet::new();
+        let distinct: Vec<SearchResult> = pools
+            .iter()
+            .flatten()
+            .filter(|r| seen.insert(reel::MomentRef::of_hit(r).key()))
+            .cloned()
+            .collect();
+        let (lib, floor) = (config.paths.library_dir.clone(), spec.min_sharpness);
+        let (passed, clipped) =
+            tokio::task::spawn_blocking(move || reel::quality_pass(&distinct, &lib, floor))
+                .await
+                .context("sharpness thread panicked")?;
+        let sharp: std::collections::HashSet<_> = passed
+            .iter()
+            .map(|r| reel::MomentRef::of_hit(r).key())
+            .collect();
+        for &k in &wanted {
+            let kept: Vec<SearchResult> = pools[k]
+                .iter()
+                .filter(|r| sharp.contains(&reel::MomentRef::of_hit(r).key()))
+                .cloned()
+                .collect();
+            if !kept.is_empty() {
+                pools[k] = kept;
+            } else if !pools[k].is_empty() {
+                eprintln!(
+                    "sharpness gate would drop every candidate of section {:?}; keeping them all",
+                    sections[k].role
+                );
+            }
+        }
+        clipped
+    } else {
+        Vec::new()
+    };
 
     let union: Vec<SearchResult> = pools.iter().flatten().cloned().collect();
     if union.is_empty() {
@@ -1939,12 +1955,7 @@ async fn plan_recipe(
     for (at, c) in clipped {
         signals.set_clipped(at, c);
     }
-    load_origins(
-        &repo,
-        &mut signals,
-        &distinct_ids(union.iter().map(|r| r.id)),
-    )
-    .await?;
+    load_origins(&repo, &mut signals, union.iter().map(|r| r.id)).await?;
 
     let focus = framing_focus(config, &repo, &union).await?;
     let sizes = picture_sizes(&repo, &union, &config.paths.library_dir).await?;
@@ -2549,33 +2560,37 @@ async fn extend_signals(
     Ok(())
 }
 
-/// `ids` without repeats, in order.
-fn distinct_ids(
-    ids: impl IntoIterator<Item = eidetic_core::AssetId>,
-) -> Vec<eidetic_core::AssetId> {
-    let mut out: Vec<eidetic_core::AssetId> = Vec::new();
-    for id in ids {
-        if !out.contains(&id) {
-            out.push(id);
-        }
-    }
-    out
-}
-
 /// Footage-source verdicts ([`eidetic_ingest::origin::judge`]) for `ids`
-/// into `signals`, from their stored facts in one batched lookup. Photos
-/// without a camera make have their original's header read, off the async
-/// runtime. Loaded for plan pools and cut lists only: swaps and voiceover
-/// choose without them.
+/// (repeats looked up once) into `signals`, from their stored facts in one
+/// batched lookup. Photos without a camera make have their original's
+/// header read, off the async runtime: a referenced original where it is
+/// now ([`eidetic_db::RootsRepo::originals`]), an offline one not at all.
+/// Loaded for plan pools and cut lists only: swaps and voiceover choose
+/// without them.
 async fn load_origins(
     repo: &AssetsRepo,
     signals: &mut reel::Signals,
-    ids: &[eidetic_core::AssetId],
+    ids: impl IntoIterator<Item = eidetic_core::AssetId>,
 ) -> Result<()> {
-    let rows = repo
-        .fetch_origin_facts(ids)
+    let ids: Vec<eidetic_core::AssetId> = ids
+        .into_iter()
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    let mut rows = repo
+        .fetch_origin_facts(&ids)
         .await
         .context("failed to load footage-source facts")?;
+    let roots = repo.roots();
+    let snapshot = roots.snapshot_for(&ids).await?;
+    for (id, original) in roots.originals(&ids, &snapshot).await? {
+        if let Some(row) = rows.get_mut(&id) {
+            row.storage_path = match original {
+                eidetic_db::Original::Path(p) => Some(p),
+                eidetic_db::Original::Offline(_) => None,
+            };
+        }
+    }
     let verdicts = tokio::task::spawn_blocking(move || {
         rows.into_iter()
             .map(|(id, row)| (id, eidetic_ingest::origin::judge(&row)))
@@ -2601,12 +2616,7 @@ async fn finish_slots(
     within: &str,
 ) -> Result<()> {
     let mut signals = load_signals(repo, model_id, &slot_keys(slots)).await?;
-    load_origins(
-        repo,
-        &mut signals,
-        &distinct_ids(slots.iter().map(|s| s.asset)),
-    )
-    .await?;
+    load_origins(repo, &mut signals, slots.iter().map(|s| s.asset)).await?;
     reel::annotate(slots, &signals);
     stand_upright(slots, &signals);
     probe_geometry(slots).await?;
@@ -3406,8 +3416,10 @@ async fn exact_slot(
 }
 
 /// Move video slot `i`'s in-point to `start`, changing nothing else: the
-/// clip, its turn, sideways note, score and framing stay. Refused, with the
-/// numbers, when the slot's length does not fit in the clip from `start`.
+/// clip, its turn, sideways note, score and framing stay. The exposure mark
+/// goes, since the frame it measured may no longer be on screen. Refused,
+/// with the numbers, when the slot's length does not fit in the clip from
+/// `start`.
 async fn slip(slot: &mut Slot, i: usize, start: f64, repo: &AssetsRepo) -> Result<()> {
     let n = i + 1;
     anyhow::ensure!(
@@ -3428,6 +3440,7 @@ async fn slip(slot: &mut Slot, i: usize, start: f64, repo: &AssetsRepo) -> Resul
         reel::clock(start)
     );
     slot.start = start;
+    slot.exposure = None;
     Ok(())
 }
 
@@ -3952,8 +3965,15 @@ pub async fn apply_ops(
             keys.push(replaced);
             let signals = load_signals(repo, model_id, &keys).await?;
             let lib = config.paths.library_dir.clone();
+            // Each candidate's frame is decoded once; the chosen hit's
+            // exposure marks its slot.
+            let screened = std::cell::RefCell::new(std::collections::HashMap::new());
             let hit = choose_swap(&hits, &used, &other_moments, replaced, &signals, |h| {
-                reel::sharp_enough(h, &lib, reel::MIN_SHARPNESS)
+                screened
+                    .borrow_mut()
+                    .entry(reel::MomentRef::of_hit(h).key())
+                    .or_insert_with(|| reel::screen_hit(h, &lib, reel::MIN_SHARPNESS))
+                    .0
             })
             .ok_or_else(|| {
                 gate.short(format!("nothing in the library matches {query:?}{within}"))
@@ -3963,6 +3983,10 @@ pub async fn apply_ops(
             let focus = framing_focus(config, repo, std::slice::from_ref(hit)).await?;
             let old = &proj.slots[*i];
             let mut slot = reel::fill_span(hit, old.duration, &scenes, &focus);
+            slot.exposure = screened
+                .borrow()
+                .get(&reel::MomentRef::of_hit(hit).key())
+                .and_then(|&(_, clipped)| clipped);
             // A swap replaces the footage, not the edit decision: the
             // slot keeps its joint (and its length, above, unless the clip
             // is shorter).
@@ -4016,8 +4040,7 @@ pub async fn apply_ops(
         let (model_id, _dim) =
             eidetic_ml::active_model().context("failed to resolve the active embedding model")?;
         let mut signals = load_signals(&repo, model_id, &slot_keys(&proj.slots)).await?;
-        let ids = distinct_ids(proj.slots.iter().map(|s| s.asset));
-        load_origins(&repo, &mut signals, &ids).await?;
+        load_origins(&repo, &mut signals, proj.slots.iter().map(|s| s.asset)).await?;
         reel::annotate(&mut proj.slots, &signals);
     }
     // Screening never steers an exact pick or a slip, so say when one
@@ -8128,8 +8151,10 @@ pub(crate) mod tests {
     }
 
     /// Two WhatsApp forwards (848x480, no make) outrank three iPhone clips
-    /// (make Apple, 1080p) for the query. Embeddings sit at least 26° apart
-    /// (cosine ≤ 0.90), so no camera clip repeats another or a forward.
+    /// (make Apple, 1080p) for the query. Each camera clip's embedding sits
+    /// at least 26° (cosine ≤ 0.90) from every other clip's, so no camera
+    /// clip repeats another or a forward; the two forwards, about 4° apart,
+    /// repeat each other.
     async fn camera_and_received(config: &Config) -> (Vec<AssetId>, Vec<AssetId>) {
         let ids = library(
             config,
@@ -8202,6 +8227,62 @@ pub(crate) mod tests {
         );
     }
 
+    /// A recipe with one section, so every span searches its one query.
+    fn one_section_recipe() -> RecipeUse {
+        let recipe = crate::recipe::parse(
+            serde_json::json!({
+                "recipe": 1,
+                "name": "One",
+                "sections": [{"role": "calm", "queries": ["the beach"]}],
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        RecipeUse {
+            recipe,
+            params: Default::default(),
+        }
+    }
+
+    /// A recipe section defers received clips within its pool as a prompt
+    /// reel does: three 3 s spans take the three camera clips, and a
+    /// fourth takes the better forward, which the notes count.
+    #[tokio::test]
+    async fn a_recipe_uses_received_clips_only_after_every_camera_clip() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let (received, camera) = camera_and_received(&config).await;
+        let embed = fixed_embedder([1.0, 0.0]);
+        let plan = |secs| {
+            let s = spec(
+                dir.path(),
+                Scope::default(),
+                Some(one_section_recipe()),
+                secs,
+            );
+            let (config, embed) = (&config, &embed);
+            async move { plan_projects(&s, config, embed).await.unwrap().remove(0) }
+        };
+        let set = |ids: Vec<AssetId>| ids.into_iter().collect::<std::collections::HashSet<_>>();
+        let counted = |notes: &[String]| {
+            notes
+                .iter()
+                .any(|n| n.starts_with("1 slot(s) are received footage"))
+        };
+
+        let (short, notes) = plan(9.0).await;
+        assert_eq!(set(assets(&short)), set(camera.clone()), "{notes:?}");
+        assert!(!counted(notes.as_slice()), "{notes:?}");
+
+        let (long, notes) = plan(12.0).await;
+        let mut want = camera.clone();
+        want.push(received[0]);
+        assert_eq!(long.slots.len(), 4);
+        assert_eq!(set(assets(&long)), set(want), "the better forward");
+        assert!(counted(notes.as_slice()), "{notes:?}");
+    }
+
     /// Source and exposure never block a swap or a narration span's pick:
     /// with the best hit received and clipped, both still take it.
     #[test]
@@ -8257,16 +8338,11 @@ pub(crate) mod tests {
         );
     }
 
-    /// With the quality gate on, a photo that is all near black (but sharp)
-    /// and matches best is kept and placed after the daylight one: a 3 s
-    /// plan takes only the daylight photo, a 6 s plan both, the dark one
-    /// marked in the cut list and counted in the notes.
-    #[tokio::test]
-    async fn the_quality_gate_defers_a_dark_frame_and_marks_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let config = config(dir.path());
+    /// A photo that is all near black (but sharp) and matches the query
+    /// best, and a daylight one that matches less; returns (dark, day).
+    async fn dark_and_day(config: &Config) -> (AssetId, AssetId) {
         let ids = library(
-            &config,
+            config,
             &[
                 photo_at("dark.png", "2025-03-02", "Goa", [1.0, 0.0]),
                 photo_at("day.png", "2025-03-03", "Goa", [0.6, 0.8]),
@@ -8287,20 +8363,41 @@ pub(crate) mod tests {
         })
         .save(lib.join("day.png"))
         .unwrap();
-        let embed = fixed_embedder([1.0, 0.0]);
-        let plan = |secs| {
-            let mut s = spec(dir.path(), Scope::default(), None, secs);
-            s.min_sharpness = reel::MIN_SHARPNESS;
-            let (config, embed) = (&config, &embed);
-            async move { plan_projects(&s, config, embed).await.unwrap().remove(0) }
-        };
+        (ids[0], ids[1])
+    }
 
-        let (one, notes) = plan(3.0).await;
-        assert_eq!(assets(&one), vec![ids[1]]);
+    /// Plans of `secs` over `dark_and_day` with the quality gate on, from
+    /// the prompt or `recipe`.
+    async fn gated_plan(
+        dir: &Path,
+        config: &Config,
+        recipe: Option<RecipeUse>,
+        secs: f64,
+    ) -> (ReelProject, Vec<String>) {
+        let mut s = spec(dir, Scope::default(), recipe, secs);
+        s.min_sharpness = reel::MIN_SHARPNESS;
+        plan_projects(&s, config, &fixed_embedder([1.0, 0.0]))
+            .await
+            .unwrap()
+            .remove(0)
+    }
+
+    /// With the quality gate on, the dark photo is kept and placed after
+    /// the daylight one: a 3 s plan takes only the daylight photo, a 6 s
+    /// plan both, the dark one marked in the cut list and counted in the
+    /// notes.
+    #[tokio::test]
+    async fn the_quality_gate_defers_a_dark_frame_and_marks_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let (dark, day) = dark_and_day(&config).await;
+
+        let (one, notes) = gated_plan(dir.path(), &config, None, 3.0).await;
+        assert_eq!(assets(&one), vec![day]);
         assert!(notes.is_empty(), "{notes:?}");
 
-        let (both, notes) = plan(6.0).await;
-        assert_eq!(assets(&both), vec![ids[1], ids[0]]);
+        let (both, notes) = gated_plan(dir.path(), &config, None, 6.0).await;
+        assert_eq!(assets(&both), vec![day, dark]);
         assert_eq!(both.slots[0].exposure, None);
         assert_eq!(both.slots[1].exposure, Some(reel::Clipped::Dark));
         assert!(
@@ -8318,6 +8415,54 @@ pub(crate) mod tests {
                  their queries matched no other unused shot the reel could use, apart from repeats"
                     .to_string()
             ]
+        );
+    }
+
+    /// A recipe's pools go through the same gate: one 3 s span takes the
+    /// daylight photo, two take both, the dark one last, marked and
+    /// counted.
+    #[tokio::test]
+    async fn a_recipe_defers_a_dark_frame_and_marks_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let (dark, day) = dark_and_day(&config).await;
+        let recipe = || Some(one_section_recipe());
+
+        let (one, _) = gated_plan(dir.path(), &config, recipe(), 3.0).await;
+        assert_eq!(assets(&one), vec![day]);
+
+        let (both, notes) = gated_plan(dir.path(), &config, recipe(), 6.0).await;
+        assert_eq!(assets(&both), vec![day, dark]);
+        assert_eq!(both.slots[1].exposure, Some(reel::Clipped::Dark));
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.starts_with("1 slot(s) show a frame mostly near black")),
+            "{notes:?}"
+        );
+    }
+
+    /// A swap measures the frame it brings in: the dark photo, the query's
+    /// best unused hit, replaces the daylight one and carries the mark.
+    #[tokio::test]
+    async fn a_swap_marks_a_dark_frame_it_brings_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let (dark, day) = dark_and_day(&config).await;
+        let mut p = gated_plan(dir.path(), &config, None, 3.0).await.0;
+        assert_eq!(assets(&p), vec![day]);
+        let ops: Vec<EditOp> =
+            serde_json::from_value(serde_json::json!([{"op": "swap", "slot": 1, "query": "x"}]))
+                .unwrap();
+        apply_ops(&mut p, &ops, &config, &fixed_embedder([1.0, 0.0]))
+            .await
+            .unwrap();
+        assert_eq!(assets(&p), vec![dark]);
+        assert_eq!(p.slots[0].exposure, Some(reel::Clipped::Dark));
+        assert!(
+            p.slots[0].describe().contains("[frame mostly near black]"),
+            "{}",
+            p.slots[0].describe()
         );
     }
 
@@ -8999,7 +9144,8 @@ pub(crate) mod tests {
     }
 
     /// A slip moves only the in-point: the clip, its turn, sideways note,
-    /// score and framing stay. A photo has no in-point to move.
+    /// score and framing stay; the exposure mark of the old moment goes. A
+    /// photo has no in-point to move.
     #[tokio::test]
     async fn a_slip_moves_only_the_in_point() {
         let dir = tempfile::tempdir().unwrap();
@@ -9016,6 +9162,7 @@ pub(crate) mod tests {
         )
         .await;
         let mut p = cut(vec![turned_video(ids[0], 4.0), photo_of(ids[1])]);
+        p.slots[0].exposure = Some(reel::Clipped::Dark);
         let before = p.slots[0].clone();
         edit(
             &mut p,
@@ -9042,6 +9189,7 @@ pub(crate) mod tests {
             )
         );
         assert_eq!(s.transition_in, before.transition_in);
+        assert_eq!(s.exposure, None, "measured at the old moment");
         assert!(
             s.near_duplicates.is_some(),
             "re-annotated at the new midpoint"
@@ -9517,6 +9665,71 @@ pub(crate) mod tests {
                 .any(|n| n.starts_with("slot 1: its original is now at")),
             "{:?}",
             resolved.notes
+        );
+    }
+
+    /// A referenced photo without a make has its size read from where its
+    /// original is now: from a present copy when the path it was stored at
+    /// is gone, and not at all when its file changed since the last rescan.
+    #[tokio::test]
+    async fn footage_source_reads_referenced_photos_where_they_are_now() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let mounted = dir.path().join("photos");
+        std::fs::create_dir_all(&mounted).unwrap();
+        let small = image::RgbImage::new(640, 480);
+        for f in ["a.png", "b.png"] {
+            small.save(mounted.join(f)).unwrap();
+        }
+        image::RgbImage::new(1600, 1200)
+            .save(mounted.join("edited.png"))
+            .unwrap();
+        let repo = AssetsRepo::new(eidetic_db::connect(&config).await.unwrap());
+        let roots = repo.roots();
+        let (root, _) = roots
+            .upsert_root(
+                &std::fs::canonicalize(&mounted).unwrap(),
+                eidetic_db::ExcludeChange::Keep,
+            )
+            .await
+            .unwrap();
+        let moved = referenced(&repo, &root, "a.png", "image/png", "Goa", [1.0, 0.0]).await;
+        let (size, mtime_ns) =
+            eidetic_core::roots::stamp(&std::fs::metadata(mounted.join("b.png")).unwrap());
+        roots
+            .add_location(
+                moved,
+                &eidetic_db::NewLocation {
+                    root: root.id,
+                    rel: "b.png".into(),
+                    size,
+                    mtime_ns,
+                },
+            )
+            .await
+            .unwrap();
+        let edited = referenced(&repo, &root, "edited.png", "image/png", "Goa", [0.0, 1.0]).await;
+        std::fs::remove_file(mounted.join("a.png")).unwrap();
+        small.save(mounted.join("edited.png")).unwrap();
+
+        let mut signals = reel::Signals::default();
+        load_origins(&repo, &mut signals, [moved, edited])
+            .await
+            .unwrap();
+        let origin = |id| signals.origin(id).map(|v| (v.origin, v.evidence.clone()));
+        assert_eq!(
+            origin(moved),
+            Some((
+                reel::Origin::Received,
+                eidetic_ingest::origin::Evidence::SmallPicture(480)
+            ))
+        );
+        assert_eq!(
+            origin(edited),
+            Some((
+                reel::Origin::Unknown,
+                eidetic_ingest::origin::Evidence::Nothing
+            ))
         );
     }
 
