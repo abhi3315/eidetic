@@ -351,7 +351,8 @@ enum Command {
     /// Verify library integrity: re-hash every stored original against the
     /// database and report corruption, missing files and orphans. Files
     /// referenced in place are reported CHANGED (and that location is
-    /// dropped from the database) or OFFLINE; nothing inside a root is
+    /// dropped from the database) or OFFLINE (and that location is marked
+    /// missing until a rescan sees the file again); nothing inside a root is
     /// written.
     Verify,
     /// Serve the library to an AI agent over MCP on stdio (goals-v0.8.md).

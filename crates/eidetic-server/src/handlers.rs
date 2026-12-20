@@ -290,11 +290,13 @@ pub(crate) async fn asset_detail(
         })
         .collect();
 
-    let offline = offline_among(&state, &[asset_id]).await?.remove(&asset_id);
+    // The rule `/raw` follows, file check included, so the notice and the
+    // player agree.
+    let original = originals_of(&state, &[asset_id]).await?.remove(&asset_id);
     let title = detail.original_filename;
     let body = html! {
-        @if let Some(offline) = offline {
-            (offline_notice(&offline))
+        @if let Some(eidetic_db::Original::Offline(offline)) = &original {
+            (offline_notice(offline))
         }
         (detail_page(&view, &people))
     };

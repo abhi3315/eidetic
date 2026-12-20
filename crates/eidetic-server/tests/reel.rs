@@ -787,40 +787,14 @@ async fn a_slot_page_offers_similar_shots_and_a_pinned_one_is_locked() {
 #[tokio::test]
 async fn a_slot_page_never_offers_an_offline_shot() {
     let f = fixture().await;
-    let config = Config {
-        database_path: f.tmp.path().join("eidetic.db"),
-        paths: Paths {
-            library_dir: f.tmp.path().join("library"),
-            models_cache: f.tmp.path().join("models"),
-            cache_dir: f.tmp.path().join("cache"),
-        },
-    };
-    let repo = AssetsRepo::new(eidetic_db::connect(&config).await.expect("connect"));
-    let dir = f.tmp.path().join("photos");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("ghat.jpg"), b"ghat bytes").unwrap();
-    let dir = std::fs::canonicalize(dir).unwrap();
-    let (root, _) = repo
-        .roots()
-        .upsert_root(&dir, eidetic_db::ExcludeChange::Keep)
-        .await
-        .unwrap();
-    let (size, mtime_ns) =
-        eidetic_core::roots::stamp(&std::fs::metadata(dir.join("ghat.jpg")).unwrap());
-    let location = eidetic_db::NewLocation {
-        root: root.id,
-        rel: "ghat.jpg".into(),
-        size,
-        mtime_ns,
-    };
     let ghat = NewAsset {
         place: Some("Goa".into()),
-        ..asset("ghat.jpg", "image/jpeg", dir.join("ghat.jpg"), 0x66)
+        ..asset("ghat.jpg", "image/jpeg", PathBuf::new(), 0x66)
     };
-    let ghat = match repo.insert_referenced(ghat, &location).await.unwrap() {
-        eidetic_db::InsertOutcome::Inserted(id) | eidetic_db::InsertOutcome::Existing(id) => id,
-    };
-    repo.store_embedding(ghat, &[1.0, 0.0], MODEL)
+    let (dir, ghat) = referenced(&f, "photos", "ghat.jpg", b"ghat bytes", ghat).await;
+    repo_of(&f)
+        .await
+        .store_embedding(ghat, &[1.0, 0.0], MODEL)
         .await
         .unwrap();
     let pick = format!("/reel/slots/1/pick/{ghat}");

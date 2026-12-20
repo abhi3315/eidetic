@@ -10132,6 +10132,35 @@ pub(crate) mod tests {
         );
         assert_eq!(cut.slots[0].asset, clip);
 
+        // An offline photo slot that still names its medium thumbnail keeps
+        // it: its stored path cannot be read.
+        let hash =
+            eidetic_ingest::hash_file(&dir.path().join("unplugged").join("best.jpg")).unwrap();
+        let thumb = eidetic_ingest::thumbnail::thumbnail_path(
+            &config.paths.library_dir,
+            &hash,
+            eidetic_ingest::thumbnail::ThumbSize::Medium,
+        );
+        let mut old = four();
+        old.slots.truncate(2);
+        old.slots[0].asset = best;
+        old.slots[0].source = thumb.clone();
+        old.slots[1].asset = ids[1];
+        let notes = apply_ops(&mut old, &ops, &config, &no_model())
+            .await
+            .unwrap();
+        assert_eq!(old.slots[0].source, thumb, "{notes:?}");
+        assert!(
+            notes.iter().any(|n| n.contains("slot 1: offline:")),
+            "{notes:?}"
+        );
+        assert!(
+            notes
+                .iter()
+                .all(|n| !n.contains("renders from its original")),
+            "{notes:?}"
+        );
+
         // An exact swap that names an offline clip is refused, unchanged.
         let ops: Vec<EditOp> = serde_json::from_value(serde_json::json!([
             {"op": "swap", "slot": 2, "asset": best.to_string()}

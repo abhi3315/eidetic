@@ -512,6 +512,24 @@ fn verify_reports_changed_offline_and_unavailable_files() {
         "{err}"
     );
     assert_eq!(offline_count(h), (3, 3));
+
+    // Back, with `b` restored: verify says so but never clears the mark;
+    // a rescan does.
+    std::fs::rename(h.join("unplugged"), &root).unwrap();
+    jpeg(&root.join("b.jpg"), 2);
+    let out = eidetic(h, &["verify"]);
+    let err = text(&out.stderr);
+    assert!(
+        err.contains(&format!(
+            "OFFLINE  {}  {} (marked missing, though the file is back",
+            b.id,
+            root.join("b.jpg").display()
+        )),
+        "{err}"
+    );
+    assert_eq!(offline_count(h), (2, 2), "the old `a` and the marked `b`");
+    ok(h, &["rescan", arg]);
+    assert_eq!(offline_count(h), (1, 1), "only the old `a`");
 }
 
 /// What `stats` and `verify` say means offline.
