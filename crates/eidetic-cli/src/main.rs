@@ -450,10 +450,11 @@ enum ReelAction {
         /// hash prefix (8+ hex digits), a storage path or an original
         /// filename (any case, extension optional); name a file with spaces
         /// in its name by id or hash. TIME is seconds (12.5) or m:ss(.s);
-        /// photos take none. A search stays within the project's scope and
-        /// avoids repeats; an exact clip is placed as asked, even outside
-        /// the scope, and refused (with the latest in-point) if the slot's
-        /// length does not fit in it.
+        /// photos take none. A search stays within the project's scope,
+        /// avoids repeats and takes only a clip long enough for the slot
+        /// (refused when every match is shorter); an exact clip is placed
+        /// as asked, even outside the scope, and refused (with the latest
+        /// in-point) if the slot's length does not fit in it.
         #[arg(long, num_args = 2, value_names = ["SLOT", "QUERY|CLIP@TIME|@TIME"])]
         swap: Vec<String>,
 
@@ -470,10 +471,12 @@ enum ReelAction {
         #[arg(long)]
         unpin: Vec<usize>,
 
-        /// Set slot N's length in seconds: --retime N 2.5. Repeatable.
-        /// Video slots are clamped to the media past their in-point, except
-        /// one an exact --swap in the same edit moves: that swap checks the
-        /// new length against its clip instead.
+        /// Set slot N's length in seconds (0.3 or more): --retime N 2.5.
+        /// Repeatable. A video slot must hold the new length from its
+        /// in-point: a retime past the end of its clip is refused, naming
+        /// the clip's length and the longest retime that fits. A slot a
+        /// --swap in the same edit replaces is checked by that swap against
+        /// its new clip instead.
         #[arg(long, num_args = 2, value_names = ["SLOT", "SECS"])]
         retime: Vec<String>,
 

@@ -1113,20 +1113,26 @@ fn photo_slot(r: &SearchResult, duration: f64, scenic: bool) -> Slot {
 ///
 /// With `signals`, flawed shots are deferred in [`pick`]'s order (see
 /// [`diverse_order`]). A slot cut from a clipped moment says so in
-/// [`Slot::exposure`].
+/// [`Slot::exposure`]. A video shorter than [`MIN_CLIP_SECS`] is left out
+/// and counted in [`Cut::short_clips`] when the plan reaches it.
 pub fn plan(
     results: &[SearchResult],
     target_secs: f64,
     scenes: &HashMap<AssetId, Vec<f64>>,
     signals: &Signals,
-) -> Vec<Slot> {
+) -> Cut {
     let strong = strong_prefix(results);
     let mut slots: Vec<Slot> = Vec::new();
+    let mut short = std::collections::HashSet::new();
     let mut total = 0.0f64;
     for r in diverse_order(strong, signals)
         .into_iter()
         .map(|i| &strong[i])
     {
+        if !long_enough(r, MIN_CLIP_SECS) {
+            short.insert(r.id);
+            continue;
+        }
         let mut slot = plain_slot(r, scenes);
         if total + slot.duration > target_secs && !slots.is_empty() {
             break;
@@ -1135,7 +1141,60 @@ pub fn plan(
         total += slot.duration;
         slots.push(slot);
     }
-    slots
+    Cut {
+        slots,
+        first_span: Vec::new(),
+        short_clips: short.len(),
+        spans_end: target_secs,
+    }
+}
+
+/// A planned cut list, and what the planner left out of it.
+#[derive(Debug)]
+pub struct Cut {
+    pub slots: Vec<Slot>,
+    /// The span each slot starts on, for [`plan_sections`]: slot k covers
+    /// its first span up to slot k+1's. Empty for [`plan`], which has no
+    /// spans.
+    pub first_span: Vec<usize>,
+    /// Videos too short for the slot they would have filled, placed
+    /// nowhere in the reel.
+    pub short_clips: usize,
+    /// Where the planned spans end: the reel's length when every one is
+    /// filled ([`plan`]: its target).
+    pub spans_end: f64,
+}
+
+/// Whether `r` has the footage to fill `secs` from its own in-point: a
+/// photo holds for any length; a video needs `secs` of file (one of
+/// unknown length counts as long enough). [`fill_span`] keeps the cut
+/// inside the file whenever this holds.
+pub fn long_enough(r: &SearchResult, secs: f64) -> bool {
+    r.frame_ts.is_none() || r.duration_secs.is_none_or(|d| d + 1e-6 >= secs)
+}
+
+/// The rule [`short_clip_note`] names for the beat-synced, recipe and
+/// voiceover plans.
+pub const FILLS_ITS_SLOT: &str = "a video fills its slot from its own footage";
+
+/// The rule [`short_clip_note`] names for the unsynced prompt plan.
+pub const UNSYNCED_CUT: &str = "an unsynced cut runs at least 0.5 s";
+
+/// What a plan says about the `n` clips it left out for being too short
+/// under `rule`, or None when there were none.
+pub fn short_clip_note(n: usize, rule: &str) -> Option<String> {
+    (n > 0).then(|| format!("{n} clip(s) shorter than their slot were left out ({rule})"))
+}
+
+/// What a plan says when its slots run `got` seconds, more than a frame
+/// short of the `target` its spans cover: the shots ran out.
+pub fn short_reel_note(got: f64, target: f64, within: &str) -> Option<String> {
+    (got < target - 1.0 / 30.0).then(|| {
+        format!(
+            "the reel runs {got:.1} s of {target:.1} s: the library has too few distinct \
+             shots{within} long enough for the rest"
+        )
+    })
 }
 
 /// The slot [`plan`] makes of `r`: a video cut around its moment with no
@@ -3142,6 +3201,13 @@ fn refuse_nested_joints(slots: &[Slot]) -> Result<()> {
 /// Shortest span a cut may make; absorbs very fast tempi.
 const MIN_SPAN: f64 = 0.6;
 
+/// Shortest slot a plan or an edit may make: anything shorter reads as a
+/// glitch. The beat planner never cuts a span under [`MIN_SPAN`] at any
+/// tempo, so only edge cases (a reel shorter than a span, a narration's
+/// tail, a retime by hand) come near it, and one beat at the fastest
+/// tempo the Ellis tracker reports (180 BPM, 0.33 s) still clears it.
+pub const MIN_SLOT_SECS: f64 = 0.3;
+
 /// One music span the planner fills with one shot.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Span {
@@ -3343,16 +3409,31 @@ pub fn fit_supply(spans: Vec<Span>, grid: &BeatGrid, clips: usize) -> Vec<Span> 
     out
 }
 
-/// How many different assets the `pools`' strong prefixes hold: the most
-/// shots a reel can cut without showing a clip twice.
-pub fn distinct_clips<'a>(pools: impl IntoIterator<Item = &'a [SearchResult]>) -> usize {
+/// How many different assets the `pools`' strong prefixes hold that are
+/// [`long_enough`] for the `shortest` span: about the most shots a reel can
+/// cut without showing a clip twice. [`plan_sections`] applies the same
+/// rule to moments, over the spans left after [`fit_supply`].
+pub fn distinct_clips<'a>(
+    pools: impl IntoIterator<Item = &'a [SearchResult]>,
+    shortest: f64,
+) -> usize {
     let mut seen = std::collections::HashSet::new();
     for pool in pools {
         for r in strong_prefix(pool) {
-            seen.insert(r.id);
+            if long_enough(r, shortest) {
+                seen.insert(r.id);
+            }
         }
     }
     seen.len()
+}
+
+/// The length of the shortest of `spans` (infinite when there are none).
+pub fn shortest_span(spans: &[Span]) -> f64 {
+    spans
+        .iter()
+        .map(|s| s.end - s.start)
+        .fold(f64::INFINITY, f64::min)
 }
 
 /// Seconds a crossfade takes at an energy-section boundary.
@@ -3361,10 +3442,11 @@ const SECTION_FADE_SECS: f64 = 0.5;
 /// Beat-synced plan: each music span gets one shot, taken in score order
 /// with the same weak-tail rules as [`plan`]. A video hit fills its span
 /// exactly (sync beats scene purity: if the shot's scene is shorter than
-/// the span, the clip crosses the boundary rather than breaking the grid);
-/// photos hold for the span. When the pool holds fewer distinct clips than
-/// there are spans, [`fit_supply`] first merges split bars back; the reel
-/// ends early only if strong shots still run out.
+/// the span, the clip crosses the boundary rather than breaking the grid),
+/// and a clip with less footage than the span is passed over
+/// ([`plan_sections`]); photos hold for the span. When the pool holds fewer
+/// distinct clips than there are spans, [`fit_supply`] first merges split
+/// bars back; the reel ends early only if strong shots still run out.
 ///
 /// Joints where the music crosses an energy-section boundary are marked as
 /// crossfades (the cut vocabulary's one softener): the eye reads the
@@ -3392,12 +3474,10 @@ pub fn plan_synced(
     scenes: &HashMap<AssetId, Vec<f64>>,
     focus: &HashMap<AssetId, f64>,
     signals: &Signals,
-) -> Vec<Slot> {
-    let spans = fit_supply(
-        beat_spans(grid, total_secs),
-        grid,
-        distinct_clips([results]),
-    );
+) -> Cut {
+    let spans = beat_spans(grid, total_secs);
+    let clips = distinct_clips([results], shortest_span(&spans));
+    let spans = fit_supply(spans, grid, clips);
     let hot = hot_spans(&spans, grid);
     // One pool, two sections: calm spans and hot ones (motion-weighted).
     let calm = SectionPrefs {
@@ -3586,21 +3666,27 @@ pub struct SectionPlan<'a> {
 /// capture time plus their offset into it. Hits trade only between spans
 /// whose lengths chain within a frame (bars come out 0.92 or 0.94 s), which
 /// keeps each clip's footage close to what it was chosen for; the beat sync
-/// holds regardless, since every span keeps its own length. Shots of one
+/// holds regardless, since every span keeps its own length. A hit moves
+/// only when it is [`long_enough`] for every span of its chain, and a span
+/// next to an empty one (which [`plan_sections`] joins to its neighbour)
+/// keeps its hit. Shots of one
 /// section can land in another's spans. Photo capture times are EXIF local
 /// time stored as UTC while video times are real UTC (#99), so on a trip
 /// away from UTC photos and videos interleave a few hours off. On the trip
 /// library this took a 27-shot montage from 11 steps back in time to 3.
 fn order_by_time(hits: &mut [Option<&SearchResult>], spans: &[Span], keep: &[usize]) {
     const FRAME: f64 = 1.0 / 30.0 + 1e-6;
-    let filled = hits.iter().take_while(|h| h.is_some()).count();
+    let Some(last) = hits.iter().rposition(Option::is_some) else {
+        return;
+    };
     let at = |h: &SearchResult| {
         h.date_taken
             .map(|d| d.timestamp_millis() as f64 / 1000.0 + h.frame_ts.unwrap_or(0.0))
     };
     let len = |i: usize| spans[i].end - spans[i].start;
-    let mut movable: Vec<usize> = (1..filled.saturating_sub(1))
-        .filter(|i| !keep.contains(i) && hits[*i].and_then(at).is_some())
+    let next_to_gap = |i: usize| hits[i - 1].is_none() || hits[i + 1].is_none();
+    let mut movable: Vec<usize> = (1..last)
+        .filter(|&i| !keep.contains(&i) && !next_to_gap(i) && hits[i].and_then(at).is_some())
         .collect();
     movable.sort_by(|&a, &b| len(a).total_cmp(&len(b)));
     // Chains of lengths each within a frame of the previous trade hits.
@@ -3614,6 +3700,8 @@ fn order_by_time(hits: &mut [Option<&SearchResult>], spans: &[Span], keep: &[usi
         }
     }
     for mut positions in groups {
+        let longest = positions.iter().map(|&i| len(i)).fold(0.0, f64::max);
+        positions.retain(|&i| hits[i].is_some_and(|h| long_enough(h, longest)));
         positions.sort_unstable();
         let mut moved: Vec<&SearchResult> = positions
             .iter()
@@ -3637,15 +3725,26 @@ fn order_by_time(hits: &mut [Option<&SearchResult>], spans: &[Span], keep: &[usi
 /// scarcity, flawed shots deferred). [`pick`]'s tiers apply within a
 /// section's own pool: a section takes a received shot from it before a
 /// camera shot of another section's pool. A section whose pool runs dry takes the best unused shot
-/// of any pool. The reel stops early only when the pools together hold
-/// fewer distinct moments than there are spans. A slot cut from a clipped
+/// of any pool. A video is used for a span only when it is
+/// [`long_enough`] to fill it; one passed over for that and placed nowhere
+/// is counted in [`Cut::short_clips`]. A span nothing left can fill joins
+/// the slot before it when that shot is long enough for both (a photo
+/// always is), so every cut stays on a span boundary; otherwise the reel
+/// ends there, dropping the shots chosen for later spans. It also ends
+/// early when the pools together hold fewer distinct moments long enough
+/// for the shortest span than there are spans. A slot cut from a clipped
 /// moment says so in [`Slot::exposure`].
-pub fn plan_sections(p: &SectionPlan<'_>) -> Vec<Slot> {
+pub fn plan_sections(p: &SectionPlan<'_>) -> Cut {
     let strong: Vec<&[SearchResult]> = p.pools.iter().map(|r| strong_prefix(r)).collect();
     let base: Vec<Vec<f64>> = strong.iter().map(|s| rank_values(s)).collect();
     let motion: Vec<Vec<f64>> = strong.iter().map(|s| motion_norm(s, p.signals)).collect();
+    let shortest = shortest_span(p.spans);
     let mut distinct: Vec<MomentRef> = Vec::new();
-    for r in strong.iter().flat_map(|s| s.iter()) {
+    for r in strong
+        .iter()
+        .flat_map(|s| s.iter())
+        .filter(|r| long_enough(r, shortest))
+    {
         let m = MomentRef::of_hit(r);
         if !distinct.contains(&m) {
             distinct.push(m);
@@ -3666,10 +3765,12 @@ pub fn plan_sections(p: &SectionPlan<'_>) -> Vec<Slot> {
         });
 
     let mut chosen: Vec<MomentRef> = Vec::with_capacity(n);
+    let mut passed_over: std::collections::HashSet<AssetId> = Default::default();
     let mut hit_for_span: Vec<Option<&SearchResult>> = vec![None; n];
     for i in fill_order {
         let k = p.section[i];
         let prefs = p.prefs[k];
+        let secs = p.spans[i].end - p.spans[i].start;
         let value = |pool: usize, j: usize| {
             let r = &strong[pool][j];
             let mut v = base[pool][j];
@@ -3687,34 +3788,65 @@ pub fn plan_sections(p: &SectionPlan<'_>) -> Vec<Slot> {
             v
         };
         // The section's own pool first; then every pool, its own included.
-        let from = |pool: usize| {
-            let used: Vec<bool> = strong[pool]
+        // The best unused shot that can fill the span, noting each video
+        // passed over for being too short.
+        let mut from = |pool: usize| {
+            let mut used: Vec<bool> = strong[pool]
                 .iter()
                 .map(|r| chosen.contains(&MomentRef::of_hit(r)))
                 .collect();
-            pick(strong[pool], &used, &chosen, p.signals, |j| value(pool, j))
-                .map(|j| &strong[pool][j])
+            loop {
+                let j = pick(strong[pool], &used, &chosen, p.signals, |j| value(pool, j))?;
+                let r = &strong[pool][j];
+                if long_enough(r, secs) {
+                    return Some(r);
+                }
+                used[j] = true;
+                passed_over.insert(r.id);
+            }
         };
-        let hit = from(k)
-            .or_else(|| (0..strong.len()).find_map(from))
-            .expect("n <= distinct moments, so one is left for every span");
-        chosen.push(MomentRef::of_hit(hit));
-        hit_for_span[i] = Some(hit);
+        let hit = from(k).or_else(|| (0..strong.len()).find_map(&mut from));
+        if let Some(hit) = hit {
+            chosen.push(MomentRef::of_hit(hit));
+            hit_for_span[i] = Some(hit);
+        }
     }
     if p.by_time {
         order_by_time(&mut hit_for_span, p.spans, p.priority);
     }
 
-    let mut slots = Vec::with_capacity(n);
+    let cut = |hit: &SearchResult, secs: f64| Slot {
+        exposure: p.signals.clipped(MomentRef::of_hit(hit)),
+        ..fill_span(hit, secs, p.scenes, p.focus)
+    };
+    let mut slots: Vec<Slot> = Vec::with_capacity(n);
+    let mut hits: Vec<&SearchResult> = Vec::with_capacity(n);
+    let mut first_span = Vec::with_capacity(n);
     let mut total = 0.0;
     for (i, s) in p.spans.iter().enumerate().take(n) {
-        let hit = hit_for_span[i].expect("every span below n was filled");
-        let mut slot = fill_span(hit, s.end - total, p.scenes, p.focus);
-        slot.exposure = p.signals.clipped(MomentRef::of_hit(hit));
-        total += slot.duration;
-        slots.push(slot);
+        match hit_for_span[i] {
+            Some(hit) => {
+                slots.push(cut(hit, s.end - total));
+                hits.push(hit);
+                first_span.push(i);
+            }
+            // An empty span: the slot before it holds on through it.
+            None => {
+                let (Some(last), Some(&hit)) = (slots.last_mut(), hits.last()) else {
+                    break;
+                };
+                let secs = s.end - (total - last.duration);
+                if !long_enough(hit, secs) {
+                    break;
+                }
+                *last = cut(hit, secs);
+            }
+        }
+        total = s.end;
     }
-    for (i, slot) in slots.iter_mut().enumerate().skip(1) {
+    for (k, slot) in slots.iter_mut().enumerate().skip(1) {
+        // The joint lies between the span before slot k's first one and it.
+        let i = first_span[k];
         let (a, b) = (p.section[i - 1], p.section[i]);
         slot.transition_in = if a != b {
             Transition::Crossfade {
@@ -3724,13 +3856,23 @@ pub fn plan_sections(p: &SectionPlan<'_>) -> Vec<Slot> {
             p.prefs[b].transition
         };
     }
-    slots
+    let short_clips = passed_over
+        .iter()
+        .filter(|&&id| !slots.iter().any(|s| s.asset == id))
+        .count();
+    Cut {
+        slots,
+        first_span,
+        short_clips,
+        spans_end: p.spans.last().map_or(0.0, |s| s.end),
+    }
 }
 
 /// One shot filling one span exactly: videos cut around their matched
 /// moment (shot-boundary aligned when possible; sync beats scene purity),
 /// photos hold — Ken Burns when faces are present, scenic blur-fill when
-/// not.
+/// not. Callers hand it only clips [`long_enough`] for the span; a shorter
+/// clip would give a shorter slot.
 pub fn fill_span(
     r: &SearchResult,
     span: f64,
@@ -3819,7 +3961,42 @@ pub fn speech_spans(
     {
         last.1 = total;
     }
+    // A tail too short to hold a shot joins the span before it.
+    if spans.len() > 1
+        && let Some(tail) = spans.pop_if(|s| s.1 - s.0 < MIN_SLOT_SECS)
+        && let Some(prev) = spans.last_mut()
+    {
+        prev.1 = tail.1;
+        if prev.2 != tail.2 {
+            prev.2.push(' ');
+            prev.2.push_str(&tail.2);
+        }
+    }
     spans
+}
+
+/// Give a narration span `need` seconds of picture (its own length plus
+/// whatever the spans before it carried): `hit` when its search found a
+/// shot long enough; else the shot before holds on, when it is long enough
+/// for both; else the seconds carry into the next span, so that span's
+/// shot starts early and every later shot stays on its words. Returns the
+/// seconds carried.
+pub fn place_span(
+    pairs: &mut Vec<(f64, SearchResult)>,
+    need: f64,
+    hit: Option<&SearchResult>,
+) -> f64 {
+    if let Some(hit) = hit {
+        pairs.push((need, hit.clone()));
+        return 0.0;
+    }
+    match pairs.last_mut() {
+        Some((secs, prev)) if long_enough(prev, *secs + need) => {
+            *secs += need;
+            0.0
+        }
+        _ => need,
+    }
 }
 
 /// Where to cut a video segment around the matched moment `ts`.
@@ -3828,7 +4005,10 @@ pub fn speech_spans(
 /// mid-shot looks like an editing accident, and crossing a boundary splices
 /// in unrelated footage. Within the shot the usual window applies — up to
 /// [`VIDEO_LEAD_SECS`] of lead-in, [`VIDEO_CLIP_SECS`] total — and a shot
-/// shorter than the window is used whole.
+/// shorter than the window is used whole. No cut is shorter than
+/// [`MIN_CLIP_SECS`], and every cut ends inside the file: a shorter final
+/// shot starts the cut early, in the shot before it. A file shorter than
+/// [`MIN_CLIP_SECS`] is never cut ([`plan`] leaves it out).
 fn clip_bounds(ts: f64, duration_secs: Option<f64>, scenes: &[f64]) -> (f64, f64) {
     let duration = duration_secs.unwrap_or(f64::MAX);
     let shot_start = scenes
@@ -3843,9 +4023,12 @@ fn clip_bounds(ts: f64, duration_secs: Option<f64>, scenes: &[f64]) -> (f64, f64
         .fold(duration, f64::min);
 
     let start = (ts - VIDEO_LEAD_SECS).max(shot_start);
-    let len = (shot_end - start).clamp(0.5, VIDEO_CLIP_SECS);
-    (start, len)
+    let len = (shot_end - start).clamp(MIN_CLIP_SECS, VIDEO_CLIP_SECS);
+    (start.min((duration - len).max(0.0)), len)
 }
+
+/// The shortest cut [`plan`] makes of a video.
+pub const MIN_CLIP_SECS: f64 = 0.5;
 
 /// What the planner judges a photo hit by (its sharpness and its size):
 /// the upright 1024px medium thumbnail when one was made, else the
@@ -4397,7 +4580,7 @@ mod tests {
     fn plan_respects_target_duration() {
         // Ten strong photo hits at 3s each against a 10s target: 3 fit.
         let results: Vec<_> = (0..10).map(|_| hit(0.5, None, None)).collect();
-        let slots = plan(&results, 10.0, &HashMap::new(), &Signals::default());
+        let slots = plan(&results, 10.0, &HashMap::new(), &Signals::default()).slots;
         assert_eq!(slots.len(), 3);
         assert!((total_secs(&slots) - 9.0).abs() < 1e-9);
     }
@@ -4405,28 +4588,32 @@ mod tests {
     #[test]
     fn plan_drops_weak_tail_even_with_room() {
         let results = vec![hit(0.5, None, None), hit(0.1, None, None)];
-        let slots = plan(&results, 60.0, &HashMap::new(), &Signals::default());
+        let slots = plan(&results, 60.0, &HashMap::new(), &Signals::default()).slots;
         assert_eq!(slots.len(), 1, "0.1 < 35% of 0.5 is padding");
     }
 
     #[test]
     fn plan_drops_non_positive_scores() {
         let results = vec![hit(0.0, None, None), hit(-0.2, None, None)];
-        assert!(plan(&results, 30.0, &HashMap::new(), &Signals::default()).is_empty());
+        assert!(
+            plan(&results, 30.0, &HashMap::new(), &Signals::default())
+                .slots
+                .is_empty()
+        );
     }
 
     #[test]
     fn video_clip_leads_into_the_moment_and_respects_bounds() {
         // Moment at 9s of a 10s video: start = 7.5, len clamped to 2.5.
         let results = vec![hit(0.5, Some(9.0), Some(10.0))];
-        let slots = plan(&results, 30.0, &HashMap::new(), &Signals::default());
+        let slots = plan(&results, 30.0, &HashMap::new(), &Signals::default()).slots;
         assert_eq!(slots[0].kind, SlotKind::Video);
         assert!((slots[0].start - 7.5).abs() < 1e-9);
         assert!((slots[0].duration - 2.5).abs() < 1e-9);
 
         // Moment at 0.5s: lead-in clamps to the file start.
         let results = vec![hit(0.5, Some(0.5), Some(10.0))];
-        let slots = plan(&results, 30.0, &HashMap::new(), &Signals::default());
+        let slots = plan(&results, 30.0, &HashMap::new(), &Signals::default()).slots;
         assert_eq!(slots[0].start, 0.0);
         assert!((slots[0].duration - 4.0).abs() < 1e-9);
     }
@@ -4439,7 +4626,8 @@ mod tests {
             30.0,
             &HashMap::new(),
             &Signals::default(),
-        );
+        )
+        .slots;
         assert_eq!(slots[0].asset, r.id);
         assert!((slots[0].score - 0.7).abs() < 1e-6);
         assert!(!slots[0].pinned);
@@ -4457,7 +4645,8 @@ mod tests {
             30.0,
             &HashMap::new(),
             &Signals::default(),
-        );
+        )
+        .slots;
         assert_eq!(slots[0].kind, SlotKind::Photo);
         assert_eq!(slots[0].source, thumbed.storage_path);
         // The sharpness gate and the fill judgement still read the thumbnail.
@@ -4483,7 +4672,7 @@ mod tests {
         // No thumbnail -> the original is judged too.
         let raw = hit(0.5, None, None);
         assert_eq!(photo_thumbnail(&raw, &lib()), PathBuf::from("/x"));
-        let slots = plan(&[raw], 30.0, &HashMap::new(), &Signals::default());
+        let slots = plan(&[raw], 30.0, &HashMap::new(), &Signals::default()).slots;
         assert_eq!(slots[0].source, PathBuf::from("/x"));
     }
 
@@ -4551,7 +4740,8 @@ mod tests {
             focus: &HashMap::new(),
             signals: &Signals::default(),
             by_time: false,
-        });
+        })
+        .slots;
         let ids: Vec<AssetId> = slots.iter().map(|s| s.asset).collect();
         // Span 1 picked first, so it holds pool A's best hit.
         assert_eq!(ids, vec![a[1].id, a[0].id, b[0].id, b[1].id]);
@@ -4583,7 +4773,8 @@ mod tests {
                 focus: &focus,
                 signals: &Signals::default(),
                 by_time: false,
-            })[0]
+            })
+            .slots[0]
                 .asset
         };
         assert_eq!(pick(Lean::Prefer), pool[1].id);
@@ -4610,7 +4801,8 @@ mod tests {
             focus: &HashMap::new(),
             signals: &Signals::default(),
             by_time: false,
-        });
+        })
+        .slots;
         // Two distinct moments across both pools: two slots.
         let ids: Vec<AssetId> = slots.iter().map(|s| s.asset).collect();
         assert_eq!(ids, vec![a[0].id, a[1].id]);
@@ -4744,6 +4936,188 @@ mod tests {
         assert_eq!(order, vec![0, 4, 2, 3, 1, 5, 6, 7]);
     }
 
+    /// Story order across a gap: the spans on either side of an empty one
+    /// keep their hits (the one before it holds on through it); others
+    /// still sort. A hit too short for its chain's longest span stays put.
+    #[test]
+    fn order_by_time_leaves_spans_next_to_a_gap_and_short_hits_alone() {
+        use chrono::TimeZone;
+        let day = |d: u32| chrono::Utc.with_ymd_and_hms(2023, 6, d, 12, 0, 0).unwrap();
+        let dated = |d: u32| SearchResult {
+            date_taken: Some(day(d)),
+            ..hit(0.5, None, None)
+        };
+        let hits = [dated(5), dated(9), dated(8), dated(1), dated(2), dated(3)];
+        let spans = spans_of(&[1.0; 7]);
+        let mut placed: Vec<Option<&SearchResult>> = vec![
+            Some(&hits[0]),
+            Some(&hits[1]),
+            Some(&hits[2]),
+            None,
+            Some(&hits[3]),
+            Some(&hits[4]),
+            Some(&hits[5]),
+        ];
+        order_by_time(&mut placed, &spans, &[]);
+        let at =
+            |i: usize| placed[i].map(|h| hits.iter().position(|x| std::ptr::eq(x, h)).unwrap());
+        // Spans 2 and 4 border the gap; 1 and 5 trade into date order.
+        let order: Vec<Option<usize>> = (0..7).map(at).collect();
+        assert_eq!(
+            order,
+            vec![Some(0), Some(4), Some(2), None, Some(3), Some(1), Some(5)]
+        );
+
+        // A 1 s clip in a chain whose longest span is 1.02 s keeps its span.
+        let clip = SearchResult {
+            date_taken: Some(day(9)),
+            ..hit(0.5, Some(0.5), Some(1.0))
+        };
+        let photo = dated(1);
+        let (first, last) = (dated(5), dated(6));
+        let spans = spans_of(&[1.0, 1.0, 1.02, 1.0]);
+        let mut placed = vec![Some(&first), Some(&clip), Some(&photo), Some(&last)];
+        order_by_time(&mut placed, &spans, &[]);
+        assert!(std::ptr::eq(placed[1].unwrap(), &clip));
+        assert!(std::ptr::eq(placed[2].unwrap(), &photo));
+    }
+
+    fn section_plan<'a>(
+        spans: &'a [Span],
+        section: &'a [usize],
+        pools: &'a [&'a [SearchResult]],
+        priority: &'a [usize],
+        empty: &'a HashMap<AssetId, Vec<f64>>,
+        focus: &'a HashMap<AssetId, f64>,
+        signals: &'a Signals,
+    ) -> SectionPlan<'a> {
+        SectionPlan {
+            spans,
+            section,
+            pools,
+            prefs: &[SectionPrefs {
+                motion: Lean::Any,
+                faces: Lean::Any,
+                transition: Transition::Cut,
+            }],
+            priority,
+            scenes: empty,
+            focus,
+            signals,
+            by_time: false,
+        }
+    }
+
+    /// A 2 s span no clip left can fill joins the photo before it, which
+    /// holds on through it: every slot still ends on a span's end, the
+    /// priority shot keeps the last span, and the passed-over clip is
+    /// counted.
+    #[test]
+    fn plan_sections_joins_an_unfillable_span_to_its_neighbour() {
+        let pool = vec![
+            hit(0.9, None, None),
+            hit(0.85, Some(0.6), Some(1.2)),
+            hit(0.8, None, None),
+            hit(0.75, Some(0.6), Some(1.2)),
+        ];
+        let spans = spans_of(&[1.0, 1.0, 2.0, 1.0]);
+        let (scenes, focus, sig) = (HashMap::new(), HashMap::new(), Signals::default());
+        let cut = plan_sections(&section_plan(
+            &spans,
+            &[0; 4],
+            &[&pool],
+            &[3],
+            &scenes,
+            &focus,
+            &sig,
+        ));
+        let ids: Vec<AssetId> = cut.slots.iter().map(|s| s.asset).collect();
+        assert_eq!(ids, vec![pool[1].id, pool[2].id, pool[0].id]);
+        let lens: Vec<f64> = cut.slots.iter().map(|s| s.duration).collect();
+        assert_eq!(lens, vec![1.0, 3.0, 1.0]);
+        assert_eq!(cut.first_span, vec![0, 1, 3]);
+        assert_eq!((cut.short_clips, cut.spans_end), (1, 5.0));
+        assert!(cut.slots[0].start + 1.0 <= 1.2 + 1e-9);
+    }
+
+    /// When the shot before an unfillable span is a clip too short to hold
+    /// on through it, the reel ends there, the priority shot chosen for a
+    /// later span included; an unfillable first span leaves no reel. Each
+    /// clip passed over and placed nowhere counts.
+    #[test]
+    fn plan_sections_ends_the_reel_at_a_span_nothing_can_fill() {
+        let pool: Vec<SearchResult> = (0..3)
+            .map(|i| hit(0.9 - i as f32 * 0.05, Some(0.6), Some(1.2)))
+            .collect();
+        let (scenes, focus, sig) = (HashMap::new(), HashMap::new(), Signals::default());
+        let spans = spans_of(&[1.0, 2.0, 1.0]);
+        let cut = plan_sections(&section_plan(
+            &spans,
+            &[0; 3],
+            &[&pool],
+            &[2],
+            &scenes,
+            &focus,
+            &sig,
+        ));
+        let ids: Vec<AssetId> = cut.slots.iter().map(|s| s.asset).collect();
+        assert_eq!(ids, vec![pool[1].id], "the hero for span 2 is dropped");
+        assert_eq!(cut.short_clips, 1);
+        assert!(
+            short_reel_note(total_secs(&cut.slots), cut.spans_end, "")
+                .is_some_and(|n| n.starts_with("the reel runs 1.0 s of 4.0 s"))
+        );
+
+        let spans = spans_of(&[2.0, 1.0, 1.0]);
+        let cut = plan_sections(&section_plan(
+            &spans,
+            &[0; 3],
+            &[&pool[..2]],
+            &[],
+            &scenes,
+            &focus,
+            &sig,
+        ));
+        assert!(cut.slots.is_empty());
+        assert_eq!(cut.short_clips, 2, "both clips were passed over");
+    }
+
+    /// A narration span takes its hit; with none, the shot before holds on
+    /// when it is long enough, and otherwise the seconds carry forward.
+    #[test]
+    fn place_span_takes_a_hit_extends_the_last_shot_or_carries() {
+        let photo = hit(0.5, None, None);
+        let clip = hit(0.5, Some(1.0), Some(4.0));
+        let mut pairs = Vec::new();
+        assert_eq!(place_span(&mut pairs, 2.5, None), 2.5, "nothing to extend");
+        assert_eq!(place_span(&mut pairs, 3.0, Some(&clip)), 0.0);
+        assert_eq!(place_span(&mut pairs, 1.0, None), 0.0, "4 s of clip");
+        assert_eq!(pairs[0].0, 4.0);
+        assert_eq!(place_span(&mut pairs, 2.0, None), 2.0, "past its end");
+        assert_eq!(place_span(&mut pairs, 4.5, Some(&photo)), 0.0);
+        assert_eq!(place_span(&mut pairs, 9.0, None), 0.0, "a photo holds");
+        let secs: Vec<f64> = pairs.iter().map(|p| p.0).collect();
+        assert_eq!(secs, vec![4.0, 13.5]);
+    }
+
+    #[test]
+    fn speech_spans_join_a_tail_too_short_to_hold_a_shot() {
+        // The last segment starts 0.15 s before the narration ends.
+        let segments = vec![
+            (0.0, 3.0, "one".to_string()),
+            (3.0, 9.85, "two".to_string()),
+            (9.85, 10.0, "three".to_string()),
+        ];
+        let spans = speech_spans(&segments, 2.5, 8.0, 10.0);
+        assert_eq!(
+            spans,
+            vec![
+                (0.0, 3.0, "one".to_string()),
+                (3.0, 10.0, "two three".to_string())
+            ]
+        );
+    }
+
     fn spans_of(lens: &[f64]) -> Vec<Span> {
         let mut t = 0.0;
         lens.iter()
@@ -4784,7 +5158,8 @@ mod tests {
             focus: &HashMap::new(),
             signals: &Signals::default(),
             by_time: true,
-        });
+        })
+        .slots;
         // Spans 1 and 2 swap into date order; each clip starts on its cut.
         assert_eq!(slots[1].asset, pool[2].id);
         assert_eq!(slots[2].asset, pool[1].id);
@@ -5087,7 +5462,8 @@ mod tests {
             focus: &HashMap::new(),
             signals: &s,
             by_time: false,
-        });
+        })
+        .slots;
         let ids: Vec<AssetId> = slots.iter().map(|s| s.asset).collect();
         assert_eq!(ids, vec![a[1].id, a[0].id, b[0].id, b[1].id]);
     }
@@ -5144,7 +5520,7 @@ mod tests {
         assert_eq!(diverse_order(&pool, &s), vec![4, 5, 3, 2, 0, 1, 6]);
 
         // plan() cuts in that order and marks the clipped slot.
-        let slots = plan(&pool, 100.0, &HashMap::new(), &s);
+        let slots = plan(&pool, 100.0, &HashMap::new(), &s).slots;
         let ids: Vec<AssetId> = slots.iter().map(|x| x.asset).collect();
         let want: Vec<AssetId> = [4, 5, 3, 2, 0, 1, 6].iter().map(|&j| pool[j].id).collect();
         assert_eq!(ids, want);
@@ -5192,7 +5568,8 @@ mod tests {
             focus: &HashMap::new(),
             signals: &s,
             by_time: false,
-        });
+        })
+        .slots;
         let ids: Vec<AssetId> = slots.iter().map(|x| x.asset).collect();
         assert_eq!(ids, vec![a[2].id, a[0].id, a[1].id, b[0].id]);
         assert_eq!(slots[2].exposure, Some(Clipped::Dark));
@@ -5278,6 +5655,7 @@ mod tests {
                         signals: &Signals::default(),
                         by_time: false,
                     })
+                    .slots
                     .remove(0);
                     slot.geometry = Some(geometry((1920, 1080)));
                     assert_eq!(
@@ -5289,7 +5667,9 @@ mod tests {
 
                     let mut plain = Signals::default();
                     plain.judge_fill(pool, &sizes, fit, PORTRAIT, None);
-                    let mut slot = plan(pool, 30.0, &HashMap::new(), &Signals::default()).remove(0);
+                    let mut slot = plan(pool, 30.0, &HashMap::new(), &Signals::default())
+                        .slots
+                        .remove(0);
                     slot.geometry = Some(geometry((1920, 1080)));
                     assert_eq!(
                         fills_frame(&slot, fit, PORTRAIT),
@@ -5576,7 +5956,8 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &Signals::default(),
-        );
+        )
+        .slots;
         assert_eq!(slots.len(), 2);
         assert!((slots[0].duration - 2.0).abs() < 1e-9, "span-sized clip");
         assert!((total_secs(&slots) - 4.0).abs() < 1e-9);
@@ -5584,6 +5965,63 @@ mod tests {
         // scenic (blur-fill) — the auto-framing default.
         assert_eq!(slots[1].kind, SlotKind::PhotoScenic);
         assert!((slots[1].duration - 2.0).abs() < 1e-9);
+    }
+
+    /// The best match is a 0.15 s clip, far shorter than any 2 s span: it is
+    /// left out (and counted), every slot fills its span from its own
+    /// footage, and every cut stays on the beat grid.
+    #[test]
+    fn plan_synced_leaves_out_a_clip_shorter_than_its_span() {
+        let grid = grid_120bpm(30.0);
+        let short = hit(0.9, Some(0.05), Some(0.15));
+        let mut results = vec![short.clone()];
+        results.extend((0..3).map(|i| hit(0.8 - i as f32 * 0.01, Some(5.0), Some(30.0))));
+        results.extend((0..3).map(|i| hit(0.7 - i as f32 * 0.01, None, None)));
+        let cut = plan_synced(
+            &results,
+            &grid,
+            8.0,
+            &HashMap::new(),
+            &HashMap::new(),
+            &Signals::default(),
+        );
+        let slots = &cut.slots;
+        assert!(slots.iter().all(|s| s.asset != short.id), "{slots:?}");
+        assert!(
+            slots.iter().all(|s| s.duration >= MIN_SLOT_SECS),
+            "{slots:?}"
+        );
+        let spans = beat_spans(&grid, 8.0);
+        assert_eq!(slots.len(), spans.len());
+        let mut end = 0.0;
+        for (slot, span) in slots.iter().zip(&spans) {
+            end += slot.duration;
+            assert!((end - span.end).abs() < 1e-9, "{end} vs {span:?}");
+            if slot.kind == SlotKind::Video {
+                assert!(slot.start + slot.duration <= 30.0 + 1e-9);
+            }
+        }
+        assert_eq!(cut.short_clips, 1);
+    }
+
+    /// The silent plan cuts at least half a second, so a 0.15 s clip is
+    /// left out rather than cut past its end; a long clip near its end is
+    /// cut back to finish inside the file.
+    #[test]
+    fn plan_leaves_out_a_clip_too_short_for_its_cut() {
+        let short = hit(0.9, Some(0.05), Some(0.15));
+        let tail = hit(0.8, Some(9.9), Some(10.0));
+        let results = vec![short.clone(), tail.clone(), hit(0.7, None, None)];
+        let cut = plan(&results, 30.0, &HashMap::new(), &Signals::default());
+        let slots = &cut.slots;
+        assert!(slots.iter().all(|s| s.asset != short.id), "{slots:?}");
+        assert_eq!(slots.len(), 2);
+        assert!(
+            slots[0].start + slots[0].duration <= 10.0 + 1e-9,
+            "{slots:?}"
+        );
+        assert!(slots.iter().all(|s| s.duration >= MIN_SLOT_SECS));
+        assert_eq!(cut.short_clips, 1);
     }
 
     #[test]
@@ -5600,7 +6038,8 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &Signals::default(),
-        );
+        )
+        .slots;
         let spans = beat_spans(&grid, 12.0);
         let fades: Vec<usize> = slots
             .iter()
@@ -5634,7 +6073,8 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &Signals::default(),
-        );
+        )
+        .slots;
         // Spans: [0,2) [2,4) | hot [4,5) [5,6) [6,7) [7,8) | [8,10) [10,12).
         // The first hot span (index 2) is the drop: it gets the best hit.
         assert!((slots[2].score - 0.5).abs() < 1e-6, "hero on the drop");
@@ -5665,6 +6105,7 @@ mod tests {
                 &HashMap::new(),
                 &Signals::default(),
             )
+            .slots
         };
 
         let spans = beat_spans(&grid, 10.0);
@@ -5706,6 +6147,7 @@ mod tests {
                 &HashMap::new(),
                 &Signals::default(),
             )
+            .slots
         };
 
         let spans = beat_spans(&grid, 10.0);
@@ -5735,7 +6177,8 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &Signals::default(),
-        );
+        )
+        .slots;
         let lens: Vec<f64> = slots.iter().map(|s| s.duration).collect();
         assert_eq!(lens, vec![1.5, 1.5, 1.5, 1.5]);
     }
@@ -5745,7 +6188,9 @@ mod tests {
         // Target shorter than the first segment still yields that segment.
         let results = vec![hit(0.5, Some(5.0), Some(60.0))];
         assert_eq!(
-            plan(&results, 1.0, &HashMap::new(), &Signals::default()).len(),
+            plan(&results, 1.0, &HashMap::new(), &Signals::default())
+                .slots
+                .len(),
             1
         );
     }
@@ -6091,7 +6536,8 @@ mod tests {
             30.0,
             &HashMap::new(),
             &Signals::default(),
-        );
+        )
+        .slots;
         slots[0].pinned = true;
         slots[0].transition_in = Transition::Crossfade { secs: 0.5 };
         let json = serde_json::to_string(&slots).unwrap();
@@ -6224,7 +6670,7 @@ mod tests {
             let mut pool = hits.clone();
             pool.rotate_left(k);
             let want: Vec<_> = pool.iter().map(|h| h.id).collect();
-            let unsynced = plan(&pool, 30.0, &HashMap::new(), &Signals::default());
+            let unsynced = plan(&pool, 30.0, &HashMap::new(), &Signals::default()).slots;
             assert_eq!(ids(&unsynced), want, "rotation {k} keeps its order");
             let synced = plan_synced(
                 &pool,
@@ -6233,7 +6679,8 @@ mod tests {
                 &HashMap::new(),
                 &HashMap::new(),
                 &Signals::default(),
-            );
+            )
+            .slots;
             assert_eq!(ids(&synced), want, "rotation {k} opens differently");
             seen.push(ids(&synced)[0]);
         }
@@ -6252,7 +6699,7 @@ mod tests {
                 (Some(BEACH_AGAIN), None),
             ],
         );
-        let slots = plan(&pool, 6.0, &HashMap::new(), &sig);
+        let slots = plan(&pool, 6.0, &HashMap::new(), &sig).slots;
         assert_eq!(ids(&slots), vec![pool[0].id, pool[1].id]);
     }
 
@@ -6473,7 +6920,7 @@ mod tests {
                 (Some(FOREST), None),
             ],
         );
-        let slots = plan(&hits, 6.0, &HashMap::new(), &sig);
+        let slots = plan(&hits, 6.0, &HashMap::new(), &sig).slots;
         let ids: Vec<_> = slots.iter().map(|s| s.asset).collect();
         assert_eq!(
             ids,
@@ -6490,7 +6937,7 @@ mod tests {
                 (Some(FOREST), None),
             ],
         );
-        let slots = plan(&hits, 6.0, &HashMap::new(), &sig);
+        let slots = plan(&hits, 6.0, &HashMap::new(), &sig).slots;
         assert_eq!(slots[1].asset, hits[1].id);
     }
 
@@ -6498,7 +6945,7 @@ mod tests {
     fn scarcity_uses_the_repeat_and_says_so() {
         let hits = vec![hit(0.50, None, None), hit(0.49, None, None)];
         let sig = signals(&hits, &[(Some(BEACH), None), (Some(BEACH_AGAIN), None)]);
-        let mut slots = plan(&hits, 6.0, &HashMap::new(), &sig);
+        let mut slots = plan(&hits, 6.0, &HashMap::new(), &sig).slots;
         assert_eq!(slots.len(), 2, "a repeat beats a shorter reel");
         annotate(&mut slots, &sig);
         assert_eq!(similar_to(&slots, 1), Some(vec![1]));
@@ -6553,7 +7000,8 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &sig,
-        );
+        )
+        .slots;
         // The drop (span 2) takes the moving clip over the better-scoring
         // still; the calm opener still gets the best remaining hit.
         assert_eq!(slots[2].asset, hits[1].id, "motion on the drop");
@@ -6573,7 +7021,8 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &sig,
-        );
+        )
+        .slots;
         let without = plan_synced(
             &hits,
             &hot_grid(),
@@ -6581,7 +7030,8 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &Signals::default(),
-        );
+        )
+        .slots;
         let ids = |s: &[Slot]| s.iter().map(|s| s.asset).collect::<Vec<_>>();
         assert_eq!(ids(&with), ids(&without));
         assert_eq!(with[2].asset, hits[0].id, "hero on the drop, as before");
@@ -6598,7 +7048,8 @@ mod tests {
             &HashMap::new(),
             &HashMap::new(),
             &sig,
-        );
+        )
+        .slots;
         assert_eq!(slots[0].asset, hits[0].id);
     }
 
@@ -6609,7 +7060,7 @@ mod tests {
             hit(0.5, Some(5.0), Some(60.0)),
             hit(0.5, Some(9.0), Some(60.0)),
         ];
-        let mut slots = plan(&hits, 30.0, &HashMap::new(), &Signals::default());
+        let mut slots = plan(&hits, 30.0, &HashMap::new(), &Signals::default()).slots;
         let motion = |id| {
             if id == hits[1].id { Some(0.0) } else { None }
         };

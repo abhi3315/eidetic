@@ -589,7 +589,7 @@ mod tests {
             stored(&lib, 0xcd, "png", false, true),
             stored(&lib, 0xef, "png", false, false),
         ];
-        let slots = reel::plan(&hits, 60.0, &HashMap::new(), &reel::Signals::default());
+        let slots = reel::plan(&hits, 60.0, &HashMap::new(), &reel::Signals::default()).slots;
         assert_eq!(slots.len(), 3);
         // Every slot names its original; the thumbnailed photo's tile is
         // grabbed from its medium thumbnail, the other photo's from itself.
@@ -654,7 +654,7 @@ mod tests {
         std::fs::write(&secret, b"TOP SECRET").unwrap();
         std::fs::create_dir_all(thumb.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&secret, &thumb).unwrap();
-        let slots = reel::plan(&[hit], 60.0, &HashMap::new(), &reel::Signals::default());
+        let slots = reel::plan(&[hit], 60.0, &HashMap::new(), &reel::Signals::default()).slots;
         let err = library_sources(&slots, &lib).unwrap_err().to_string();
         assert!(err.contains("outside the library"), "{err}");
     }
