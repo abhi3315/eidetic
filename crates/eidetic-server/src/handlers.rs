@@ -173,21 +173,6 @@ pub(crate) fn video_src(detail: &eidetic_db::AssetDetail) -> Option<String> {
     }
 }
 
-/// A thumbnail's file in the library: `.thumbs/<size>/ab/cd/<hash>.jpg`.
-pub(crate) fn thumb_path(
-    library_dir: &std::path::Path,
-    size: &str,
-    hash: &impl std::fmt::Display,
-) -> std::path::PathBuf {
-    let hash = hash.to_string();
-    library_dir
-        .join(".thumbs")
-        .join(size)
-        .join(&hash[..2])
-        .join(&hash[2..4])
-        .join(format!("{hash}.jpg"))
-}
-
 #[derive(serde::Deserialize)]
 pub(crate) struct DetailQuery {
     /// Seek offset in seconds — set by person-page deep links into the
@@ -541,20 +526,20 @@ pub(crate) async fn thumb(
     use axum::response::Response;
     use tokio_util::io::ReaderStream;
 
-    // Validate size letter.
-    if size != "s" && size != "m" {
-        return Err(ServerError::NotFound(format!("thumbnail size {size:?}")));
-    }
-    // Validate hash shape: 64 lowercase hex chars only.
-    if hash.len() != 64
-        || !hash
-            .chars()
-            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
-    {
-        return Err(ServerError::NotFound(format!("hash {hash:?}")));
-    }
+    use eidetic_ingest::thumbnail::{ThumbSize, thumbnail_path};
 
-    let path = thumb_path(&state.library_dir, &size, &hash);
+    // Validate size letter.
+    let thumb_size = match size.as_str() {
+        "s" => ThumbSize::Small,
+        "m" => ThumbSize::Medium,
+        _ => return Err(ServerError::NotFound(format!("thumbnail size {size:?}"))),
+    };
+    // Validate hash shape: 64 lowercase hex chars only.
+    let digest = eidetic_core::Sha256::from_hex(&hash)
+        .filter(|_| !hash.bytes().any(|b| b.is_ascii_uppercase()))
+        .ok_or_else(|| ServerError::NotFound(format!("hash {hash:?}")))?;
+
+    let path = thumbnail_path(&state.library_dir, &digest, thumb_size);
 
     let file = match tokio::fs::File::open(&path).await {
         Ok(f) => f,

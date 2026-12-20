@@ -1,5 +1,5 @@
-//! Localhost-bound, no authentication. See
-//! `docs/superpowers/specs/2026-05-19-http-server-design.md` for scope.
+//! Localhost-bound, no authentication. The `eidetic-server` row of
+//! AGENTS.md's workspace map describes what it serves.
 
 use axum::Router;
 use axum::response::IntoResponse;

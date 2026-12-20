@@ -2337,7 +2337,7 @@ async fn reel_edit(
         engine.check_installed(&config.paths.cache_dir)?;
     }
     let embed = project::siglip(config.paths.models_cache.clone());
-    let notes = project::apply_ops(&mut proj, &ops, &config, &embed).await?;
+    let notes = project::edit_for_save(&mut proj, &ops, &config, &embed).await?;
     // What renders the edited project (effects may have come or gone), so
     // a render that would be refused saves nothing either.
     let engine = if dry_run {
@@ -2351,9 +2351,10 @@ async fn reel_edit(
         eprintln!("{note}");
     }
 
-    let render_output = output.unwrap_or_else(|| proj.output.clone());
-    let render_output =
-        std::path::absolute(&render_output).unwrap_or_else(|_| render_output.clone());
+    let render_output = match output {
+        Some(o) => std::path::absolute(&o).unwrap_or(o),
+        None => proj.output.clone(),
+    };
     // Overwriting THIS project's previous render is the whole point of an
     // edit; anything else existing is protected like `reel -o` protects it.
     if render_output != proj.output && render_output.exists() {

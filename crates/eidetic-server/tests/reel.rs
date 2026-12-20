@@ -24,6 +24,11 @@ struct Calls {
     renders: Mutex<usize>,
     /// What the swap double answers next (Ok by default).
     reply: Mutex<Option<Result<SwapDone, ReelError>>>,
+    /// When true, the swap double changes the project file as a save does.
+    writes: Mutex<bool>,
+    /// What the render double does next: fail with this text, or panic for
+    /// "panic" (it renders by default).
+    render_outcome: Mutex<Option<&'static str>>,
 }
 
 struct Fixture {
@@ -88,25 +93,38 @@ fn parse_view(bytes: &[u8]) -> Result<ReelView, String> {
         .collect();
     Ok(ReelView {
         prompt: v["prompt"].as_str().unwrap_or("").to_string(),
-        scope: String::new(),
-        filters: eidetic_db::SearchFilters::default(),
+        scope: "in Goa".into(),
+        filters: eidetic_db::SearchFilters {
+            place: Some("Goa".into()),
+            ..Default::default()
+        },
         audio: Some("song.mp3".into()),
         slots,
     })
 }
 
-fn double(calls: Arc<Calls>, release: Arc<tokio::sync::Notify>, out: PathBuf) -> ReelHooks {
+fn double(
+    calls: Arc<Calls>,
+    release: Arc<tokio::sync::Notify>,
+    project: PathBuf,
+    out: PathBuf,
+) -> ReelHooks {
     let swap_calls = Arc::clone(&calls);
     ReelHooks {
         view: Arc::new(parse_view),
-        swap: Arc::new(move |_bytes, req| {
-            let calls = Arc::clone(&swap_calls);
+        swap: Arc::new(move |mut bytes, req| {
+            let (calls, project) = (Arc::clone(&swap_calls), project.clone());
             Box::pin(async move {
                 calls.swaps.lock().unwrap().push(req.clone());
+                if *calls.writes.lock().unwrap() {
+                    bytes.extend_from_slice(b"\n");
+                    std::fs::write(&project, &bytes).unwrap();
+                }
                 calls.reply.lock().unwrap().take().unwrap_or_else(|| {
                     Ok(SwapDone {
                         notes: vec!["a note".into()],
                         line: format!("slot {}: the new clip", req.slot),
+                        saved: bytes,
                     })
                 })
             })
@@ -114,6 +132,12 @@ fn double(calls: Arc<Calls>, release: Arc<tokio::sync::Notify>, out: PathBuf) ->
         render: Arc::new(move |_bytes| {
             let (calls, release, out) = (Arc::clone(&calls), Arc::clone(&release), out.clone());
             Box::pin(async move {
+                let outcome = calls.render_outcome.lock().unwrap().take();
+                match outcome {
+                    Some("panic") => panic!("the render double was told to panic"),
+                    Some(why) => return Err(why.to_string()),
+                    None => {}
+                }
                 *calls.renders.lock().unwrap() += 1;
                 release.notified().await;
                 std::fs::write(&out, b"not really an mp4, but bytes to serve").unwrap();
@@ -177,11 +201,11 @@ fn tiny_jpeg() -> Vec<u8> {
     bytes
 }
 
-/// A library of four assets (two videos, two photos with thumbnails), each
-/// embedded under [`MODEL`], and a project of four slots over the first
-/// three: a video from 2.5 s, a pinned photo, a photo saved without its
-/// filename and the
-/// 10 s video IMG_2201.MOV (asset 4) from 1.0 s.
+/// A library of four assets taken in Goa (two videos, two photos with
+/// thumbnails) and a fifth photo from elsewhere, each embedded under
+/// [`MODEL`], and a project scoped to Goa of four slots, one per Goa asset:
+/// a video from 2.5 s, a pinned photo, a photo saved without its filename,
+/// and the 10 s video IMG_2201.MOV from 1.0 s for 5 s.
 async fn fixture() -> Fixture {
     let tmp = tempfile::tempdir().expect("tmpdir");
     let config = Config {
@@ -199,10 +223,12 @@ async fn fixture() -> Fixture {
     let video = |name: &str, hash: u8, secs: f64| NewAsset {
         duration_secs: Some(secs),
         video_codec: Some("h264".into()),
+        place: Some("Goa".into()),
         ..asset(name, "video/mp4", lib.join(name), hash)
     };
     let photo = |name: &str, hash: u8| NewAsset {
         thumbnails_generated: true,
+        place: Some("Goa".into()),
         ..asset(name, "image/jpeg", lib.join(name), hash)
     };
     let ids = vec![
@@ -210,6 +236,14 @@ async fn fixture() -> Fixture {
         insert(&repo, photo("pier.jpg", 0x22)).await,
         insert(&repo, photo("sunset.jpg", 0x33)).await,
         insert(&repo, video("IMG_2201.MOV", 0x44, 10.0)).await,
+        insert(
+            &repo,
+            NewAsset {
+                place: Some("Mumbai".into()),
+                ..photo("away.jpg", 0x55)
+            },
+        )
+        .await,
     ];
     // Medium thumbnails for the photos.
     for byte in [0x22u8, 0x33] {
@@ -223,14 +257,15 @@ async fn fixture() -> Fixture {
         std::fs::write(p, tiny_jpeg()).unwrap();
     }
     // Embeddings: the beach video's frame near its slot's moment, the pier
-    // close to it, the sunset far.
-    let frame = |v: Vec<f32>| eidetic_db::NewFrame {
-        ts_secs: 4.5,
+    // close to it, IMG_2201.MOV closest near its end, the sunset far, and
+    // the photo from outside the scope closest of all.
+    let frame = |ts_secs: f64, v: Vec<f32>| eidetic_db::NewFrame {
+        ts_secs,
         vector: v,
         motion: None,
         sideways: None,
     };
-    repo.store_frame_embeddings(ids[0], &[frame(vec![1.0, 0.0])], MODEL)
+    repo.store_frame_embeddings(ids[0], &[frame(4.5, vec![1.0, 0.0])], MODEL)
         .await
         .unwrap();
     repo.store_embedding(ids[1], &[0.9, 0.436], MODEL)
@@ -239,7 +274,14 @@ async fn fixture() -> Fixture {
     repo.store_embedding(ids[2], &[-1.0, 0.0], MODEL)
         .await
         .unwrap();
-    repo.store_frame_embeddings(ids[3], &[frame(vec![0.8, 0.6])], MODEL)
+    repo.store_frame_embeddings(
+        ids[3],
+        &[frame(4.5, vec![0.8, 0.6]), frame(9.5, vec![0.85, 0.527])],
+        MODEL,
+    )
+    .await
+    .unwrap();
+    repo.store_embedding(ids[4], &[0.99, 0.141], MODEL)
         .await
         .unwrap();
 
@@ -260,6 +302,7 @@ async fn fixture() -> Fixture {
     let hooks = double(
         Arc::clone(&calls),
         Arc::clone(&release),
+        project.clone(),
         tmp.path().join("trip.preview.mp4"),
     );
     let router = eidetic_server::test_router_with_reel(
@@ -629,6 +672,60 @@ async fn one_preview_renders_at_a_time_and_its_output_is_served() {
     f.release.notify_one();
 }
 
+/// A render that fails, or panics, ends as a failure the page shows with
+/// why, and another render may start after it.
+#[tokio::test]
+async fn a_failed_preview_says_why_and_another_may_start() {
+    let f = fixture().await;
+    for (outcome, want) in [("boom", "boom"), ("panic", "stopped unexpectedly")] {
+        *f.calls.render_outcome.lock().unwrap() = Some(outcome);
+        let (status, _, body) = send(&f.router, post("/reel/preview", "")).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{outcome}: {}", text(&body));
+        let mut state = serde_json::Value::Null;
+        for _ in 0..200 {
+            let (_, _, body) = get(&f.router, "/reel/preview/status").await;
+            state = serde_json::from_slice(&body).unwrap();
+            if state["state"] != "rendering" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(state["state"], "failed", "{outcome}: {state}");
+        let error = state["error"].as_str().unwrap();
+        assert!(error.contains(want), "{outcome}: {error}");
+    }
+    let (status, _, _) = send(&f.router, post("/reel/preview", "")).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "a render after a panic");
+    f.release.notify_one();
+}
+
+/// Saves run one at a time: of two saves sent at once against the same
+/// version, the second finds the file the first wrote and saves nothing.
+#[tokio::test]
+async fn two_saves_against_one_version_save_once() {
+    let f = fixture().await;
+    *f.calls.writes.lock().unwrap() = true;
+    let form = format!("version={}&start=2", version_of(&f.project));
+    let both = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(
+            send(&f.router, post("/reel/slots/1/swap", &form)),
+            send(&f.router, post("/reel/slots/1/swap", &form)),
+        )
+    })
+    .await
+    .expect("both saves answered");
+    let mut statuses = [both.0.0, both.1.0];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+    let stale = if both.0.0 == StatusCode::CONFLICT {
+        &both.0.2
+    } else {
+        &both.1.2
+    };
+    assert!(text(stale).contains("nothing was saved"), "{}", text(stale));
+    assert_eq!(f.calls.swaps.lock().unwrap().len(), 1, "one save ran");
+}
+
 #[tokio::test]
 async fn a_slot_page_offers_similar_shots_and_a_pinned_one_is_locked() {
     let f = fixture().await;
@@ -641,10 +738,21 @@ async fn a_slot_page_offers_similar_shots_and_a_pinned_one_is_locked() {
     let pier = html
         .find(&format!("/reel/slots/1/pick/{}\"", f.ids[1]))
         .expect("the pier photo");
+    // Matched at 9.5 s of 10 s: the slot's 4 s are centred there, then
+    // pulled back inside the clip.
     let clip = html
-        .find(&format!("/reel/slots/1/pick/{}?t=", f.ids[3]))
-        .expect("the other video, from an in-point");
+        .find(&format!("/reel/slots/1/pick/{}?t=6\"", f.ids[3]))
+        .unwrap_or_else(|| panic!("the other video, from 6 s: {html}"));
     assert!(pier < clip, "most similar first");
+    // Only shots within the project's scope are offered, however close.
+    assert!(
+        html.contains("Within the project's scope: in Goa"),
+        "{html}"
+    );
+    assert!(
+        !html.contains(&format!("/pick/{}", f.ids[4])),
+        "not the shot from outside the scope: {html}"
+    );
     assert!(
         !html.contains(&format!(
             "class=\"tile\" href=\"/reel/slots/1/pick/{}",

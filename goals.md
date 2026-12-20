@@ -19,7 +19,7 @@ One person: me. My personal photo library, on my own hardware.
 
 - **Not a SaaS.** No multi-tenant features, ever.
 - **Not a competitor to Immich or PhotoPrism.** Different purpose: learning Rust deeply on a real systems project, plus owning a media engine end-to-end.
-- **Not a UI project.** The interfaces are the CLI, a deliberately minimal localhost web viewer (`eidetic serve`, v0.7), read-only WebDAV (v0.6), and the MCP server for agents (v0.8). None of them is a product surface to invest in for its own sake — the CLI and MCP are where capability lands first.
+- **Not a UI project.** The interfaces are the CLI, a deliberately minimal localhost web viewer (`eidetic serve`, v0.7; `--reel` adds a page for swapping one reel project's clips), read-only WebDAV (v0.6), and the MCP server for agents (v0.8). None of them is a product surface to invest in for its own sake — the CLI and MCP are where capability lands first.
 
 ## Anti-goals
 

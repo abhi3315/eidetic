@@ -97,11 +97,15 @@ pub struct SwapRequest {
     pub start: Option<f64>,
 }
 
-/// A saved swap: the edit's notes and a line describing the new slot.
+/// A saved swap: the edit's notes, a line describing the new slot and the
+/// bytes the save wrote.
 #[derive(Debug, Clone)]
 pub struct SwapDone {
     pub notes: Vec<String>,
     pub line: String,
+    /// The page's next version is these bytes' sha256, not a re-read of
+    /// the file, which another writer may have replaced since.
+    pub saved: Vec<u8>,
 }
 
 /// A finished preview render.
@@ -112,11 +116,13 @@ pub struct RenderDone {
 }
 
 /// Why a swap saved nothing; the text is shown to the owner verbatim.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, thiserror::Error)]
 pub enum ReelError {
     /// The project file changed on disk while the swap ran.
+    #[error("{0}")]
     Stale(String),
     /// The edit itself was refused.
+    #[error("{0}")]
     Refused(String),
 }
 
@@ -294,9 +300,16 @@ async fn read_project(path: &std::path::Path) -> Result<Vec<u8>, String> {
     tokio::task::spawn_blocking(move || {
         use std::io::Read;
         let fail = |e: std::io::Error| format!("could not read {}: {e}", owned.display());
+        let not_a_file = || format!("{} is not a regular file", owned.display());
+        // Checked before opening: opening a FIFO for reading blocks until a
+        // writer appears. Re-checked on the handle in case the path was
+        // swapped in between.
+        if !std::fs::metadata(&owned).map_err(fail)?.is_file() {
+            return Err(not_a_file());
+        }
         let file = std::fs::File::open(&owned).map_err(fail)?;
         if !file.metadata().map_err(fail)?.is_file() {
-            return Err(format!("{} is not a regular file", owned.display()));
+            return Err(not_a_file());
         }
         let mut bytes = Vec::new();
         file.take(MAX_PROJECT_BYTES + 1)
@@ -856,38 +869,47 @@ async fn swap(
         }
     };
 
-    let _one_at_a_time = state.save.lock().await;
-    let bytes = match read_project(&state.project).await {
-        Ok(b) => b,
-        Err(e) => return text(StatusCode::INTERNAL_SERVER_ERROR, e),
-    };
-    if version(&bytes) != seen {
-        return text(StatusCode::CONFLICT, STALE);
-    }
     let request = SwapRequest {
         slot: n,
         asset,
         start,
     };
-    match (state.hooks.swap)(bytes, request).await {
-        Ok(done) => {
-            let mut body = format!("Saved. {}", done.line);
-            for note in &done.notes {
-                body.push('\n');
-                body.push_str(note);
-            }
-            let mut reply = text(StatusCode::OK, body);
-            // The page saves again against the file it just wrote.
-            if let Ok(now) = read_project(&state.project).await
-                && let Ok(v) = HeaderValue::from_str(&version(&now))
-            {
-                reply.headers_mut().insert("x-project-version", v);
-            }
-            reply
+    let seen = seen.to_string();
+    // Its own task, so a request dropped mid-save (a closed tab) keeps the
+    // lock until the save it started has finished.
+    let saving = tokio::spawn(async move {
+        let _one_at_a_time = state.save.lock().await;
+        let bytes = match read_project(&state.project).await {
+            Ok(b) => b,
+            Err(e) => return text(StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
+        if version(&bytes) != seen {
+            return text(StatusCode::CONFLICT, STALE);
         }
-        Err(ReelError::Stale(why)) => text(StatusCode::CONFLICT, why),
-        Err(ReelError::Refused(why)) => text(StatusCode::UNPROCESSABLE_ENTITY, why),
-    }
+        match (state.hooks.swap)(bytes, request).await {
+            Ok(done) => {
+                let mut body = format!("Saved. {}", done.line);
+                for note in &done.notes {
+                    body.push('\n');
+                    body.push_str(note);
+                }
+                let mut reply = text(StatusCode::OK, body);
+                // The page saves again against the file it just wrote.
+                if let Ok(v) = HeaderValue::from_str(&version(&done.saved)) {
+                    reply.headers_mut().insert("x-project-version", v);
+                }
+                reply
+            }
+            Err(ReelError::Stale(why)) => text(StatusCode::CONFLICT, why),
+            Err(ReelError::Refused(why)) => text(StatusCode::UNPROCESSABLE_ENTITY, why),
+        }
+    });
+    saving.await.unwrap_or_else(|e| {
+        text(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("The save stopped unexpectedly: {e}"),
+        )
+    })
 }
 
 async fn start_preview(State(state): State<Arc<ReelState>>) -> Response {
@@ -1006,9 +1028,13 @@ async fn frame(
         None
     } else {
         match state.app.repo.fetch_by_id(slot.asset).await {
-            Ok(d) => d
-                .filter(|d| d.thumbnails_generated)
-                .map(|d| crate::handlers::thumb_path(&state.app.library_dir, "m", &d.hash)),
+            Ok(d) => d.filter(|d| d.thumbnails_generated).map(|d| {
+                eidetic_ingest::thumbnail::thumbnail_path(
+                    &state.app.library_dir,
+                    &d.hash,
+                    eidetic_ingest::thumbnail::ThumbSize::Medium,
+                )
+            }),
             Err(e) => return ServerError::DbFailed(e).into_response(),
         }
     };
@@ -1087,6 +1113,40 @@ mod tests {
         assert_eq!(hundredths(2.509), 2.5);
         assert_eq!(hundredths(2.5), 2.5);
         assert_eq!(hundredths(-1.0), 0.0);
+    }
+
+    /// A photo slot's frame is turned as the render turns it: a landscape
+    /// photo in a slot turned 90° shows portrait.
+    #[test]
+    fn a_turned_slot_shows_its_frame_turned() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("wide.jpg");
+        image::RgbImage::from_fn(96, 48, |x, _| image::Rgb([x as u8, 0, 0]))
+            .save(&source)
+            .unwrap();
+        let slot = |rotate| SlotView {
+            asset: AssetId::new(),
+            source: source.clone(),
+            filename: None,
+            video: false,
+            start: 0.0,
+            duration: 2.0,
+            rotate,
+            pinned: false,
+            effect: None,
+            reel_at: 0.0,
+            music_at: None,
+            moment: None,
+        };
+        let portrait = |rotate| {
+            let jpeg = slot_picture(&slot(rotate), None).unwrap();
+            let img = image::load_from_memory(&jpeg).unwrap();
+            img.height() > img.width()
+        };
+        assert!(!portrait(0));
+        assert!(portrait(90));
+        assert!(!portrait(180));
+        assert!(portrait(270));
     }
 
     #[test]

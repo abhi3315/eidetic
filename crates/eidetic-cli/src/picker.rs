@@ -2,9 +2,10 @@
 //! the server shows of it, the exact swap it saves and the preview it
 //! renders, all through the reel code `reel edit` runs. The server hands
 //! these hooks the file's bytes; only the hooks write, and only to the one
-//! project path and its preview render, both fixed here at startup.
+//! project path, fixed here at startup, and to the preview render beside
+//! the `output` the project names when it is rendered.
 
-use crate::project::{self, EditOp, ProjectId, ReelProject};
+use crate::project::{self, EditOp, ReelProject};
 use crate::reel;
 use eidetic_core::Config;
 use eidetic_server::{ReelError, ReelHooks, ReelView, RenderDone, SlotView, SwapDone, SwapRequest};
@@ -95,9 +96,7 @@ async fn swap(
     req: SwapRequest,
 ) -> Result<SwapDone, ReelError> {
     let refused = |e: anyhow::Error| ReelError::Refused(format!("{e:#}"));
-    let mut proj = ReelProject::parse(path, &bytes).map_err(refused)?;
-    // As `ReelProject::load` does: the save records the id.
-    proj.id.get_or_insert_with(ProjectId::generate);
+    let mut proj = ReelProject::parse_adopted(path, &bytes).map_err(refused)?;
     let op = EditOp::Swap {
         slot: req.slot,
         query: None,
@@ -105,16 +104,15 @@ async fn swap(
         start: req.start,
     };
     let embed = project::siglip(config.paths.models_cache.clone());
-    let notes = project::apply_ops(&mut proj, &[op], config, &embed)
+    let notes = project::edit_for_save(&mut proj, &[op], config, &embed)
         .await
         .map_err(refused)?;
-    proj.output = std::path::absolute(&proj.output).unwrap_or_else(|_| proj.output.clone());
     let line = match proj.slots.get(req.slot.wrapping_sub(1)) {
         Some(s) => format!("slot {}: {}", req.slot, s.describe()),
         None => format!("slot {}", req.slot),
     };
     let path = path.to_path_buf();
-    tokio::task::spawn_blocking(move || {
+    let saved = tokio::task::spawn_blocking(move || {
         let now = project::read_bounded(&path, project::MAX_PROJECT_BYTES, "reel project file")
             .map_err(refused)?;
         if now != bytes {
@@ -127,12 +125,12 @@ async fn swap(
     })
     .await
     .map_err(|e| ReelError::Refused(format!("the save stopped unexpectedly: {e}")))??;
-    Ok(SwapDone { notes, line })
+    Ok(SwapDone { notes, line, saved })
 }
 
-/// The half-resolution preview `reel edit` would render of the project
-/// `bytes` hold, beside its output (`reel.mp4` → `reel.preview.mp4`),
-/// tagged with the project's id. A project with no id is refused: a preview
+/// The half-resolution preview the MCP `render` tool writes with
+/// `preview: true` for the project `bytes` hold, beside its output
+/// (`reel.mp4` → `reel.preview.mp4`), tagged with the project's id. A project with no id is refused: a preview
 /// tagged with an id the file does not record would not count as its own.
 async fn render(path: &Path, config: &Config, bytes: &[u8]) -> anyhow::Result<RenderDone> {
     let mut proj = ReelProject::parse(path, bytes)?;
@@ -248,6 +246,18 @@ mod tests {
         files
     }
 
+    /// What `reel edit --dry-run --swap 4 IMG_2201@2.5` saves to `path`,
+    /// short of printing and rendering.
+    async fn reel_edit_swap(config: &Config, path: &Path) {
+        let op = project::cli_swap(4, "IMG_2201@2.5", config).await.unwrap();
+        let mut proj = ReelProject::load(path).unwrap();
+        let embed = project::siglip(config.paths.models_cache.clone());
+        project::edit_for_save(&mut proj, &[op], config, &embed)
+            .await
+            .unwrap();
+        proj.save(path).unwrap();
+    }
+
     fn without_modified(path: &Path) -> serde_json::Value {
         let mut v: serde_json::Value =
             serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
@@ -282,19 +292,9 @@ mod tests {
             "{}",
             done.line
         );
+        assert_eq!(done.saved, std::fs::read(&a).unwrap(), "what was written");
 
-        // What `reel edit` does with the same swap, short of rendering.
-        let op = project::cli_swap(4, "IMG_2201@2.5", &lib.config)
-            .await
-            .unwrap();
-        let mut proj = ReelProject::load(&b).unwrap();
-        let embed = project::siglip(lib.config.paths.models_cache.clone());
-        project::apply_ops(&mut proj, &[op], &lib.config, &embed)
-            .await
-            .unwrap();
-        proj.output = std::path::absolute(&proj.output).unwrap();
-        proj.save(&b).unwrap();
-
+        reel_edit_swap(&lib.config, &b).await;
         assert_eq!(without_modified(&a), without_modified(&b));
         let saved = ReelProject::load(&a).unwrap();
         assert_eq!(saved.slots[3].asset, lib.ids[1]);
@@ -416,17 +416,7 @@ mod tests {
         assert_eq!(status, 409);
         server.abort();
 
-        // What `reel edit` does with the same swap, short of rendering.
-        let op = project::cli_swap(4, "IMG_2201@2.5", &lib.config)
-            .await
-            .unwrap();
-        let mut proj = ReelProject::load(&b).unwrap();
-        let embed = project::siglip(lib.config.paths.models_cache.clone());
-        project::apply_ops(&mut proj, &[op], &lib.config, &embed)
-            .await
-            .unwrap();
-        proj.output = std::path::absolute(&proj.output).unwrap();
-        proj.save(&b).unwrap();
+        reel_edit_swap(&lib.config, &b).await;
         assert_eq!(without_modified(&lib.project), without_modified(&b));
     }
 
@@ -533,6 +523,10 @@ mod tests {
         let mut p = cut(vec![turned_video(a, 4.0), photo_of(a)]);
         p.audio = Some(PathBuf::from("/music/song.mp3"));
         p.audio_start = 30.0;
+        p.scope = project::Scope {
+            place: Some("Goa".into()),
+            ..Default::default()
+        };
         p.effects = vec![eidetic_render::effects::EffectUse {
             effect: eidetic_render::effects::Effect::new(
                 eidetic_render::effects::EffectKind::Title,
@@ -544,6 +538,9 @@ mod tests {
             seed: 0,
         }];
         let v = view(&p);
+        // The picker searches within the project's scope.
+        assert_eq!(v.scope, "place matching \"Goa\"");
+        assert_eq!(v.filters.place.as_deref(), Some("Goa"));
         assert_eq!(v.audio.as_deref(), Some("song.mp3"));
         assert_eq!(v.slots.len(), 2);
         let (s1, s2) = (&v.slots[0], &v.slots[1]);
@@ -563,7 +560,7 @@ mod tests {
         );
     }
 
-    /// The page's preview is `reel edit`'s render at preview settings,
+    /// The page's preview is the project's render at preview settings,
     /// beside the output, and writes nothing else there.
     #[tokio::test]
     async fn the_preview_renders_beside_the_output() {

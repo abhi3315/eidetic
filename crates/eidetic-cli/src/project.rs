@@ -350,7 +350,13 @@ impl ReelProject {
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path)
             .with_context(|| format!("failed to read project file {}", path.display()))?;
-        let mut project = Self::parse(path, &bytes)?;
+        Self::parse_adopted(path, &bytes)
+    }
+
+    /// [`parse`](Self::parse) as [`load`](Self::load) reads a file: a
+    /// project without an id gets a fresh one.
+    pub(crate) fn parse_adopted(path: &Path, bytes: &[u8]) -> Result<Self> {
+        let mut project = Self::parse(path, bytes)?;
         project.id.get_or_insert_with(ProjectId::generate);
         Ok(project)
     }
@@ -520,7 +526,9 @@ impl ReelProject {
     ///
     /// The parent directory is not synced: this protects against interrupted
     /// writes, but does not guarantee persistence of the rename after power loss.
-    pub fn save(&self, path: &Path) -> Result<()> {
+    ///
+    /// Returns the bytes written.
+    pub fn save(&self, path: &Path) -> Result<Vec<u8>> {
         let mut value = serde_json::to_value(self).context("serialize project")?;
         let version = self
             .effects
@@ -530,7 +538,8 @@ impl ReelProject {
             .unwrap_or(if self.audio_start != 0.0 { 2 } else { 1 });
         value["version"] = serde_json::json!(version);
         let json = serde_json::to_vec_pretty(&value).context("serialize project")?;
-        write_atomically(path, &json, ".eidetic-project-", "project file", false)
+        write_atomically(path, &json, ".eidetic-project-", "project file", false)?;
+        Ok(json)
     }
 
     /// A fresh project for a just-planned reel. Relative paths are made
@@ -3106,6 +3115,21 @@ async fn slip(slot: &mut Slot, i: usize, start: f64, repo: &AssetsRepo) -> Resul
     );
     slot.start = start;
     Ok(())
+}
+
+/// The edit `reel edit` saves: `ops` applied to `proj` ([`apply_ops`]),
+/// then its output made absolute so the saved file renders from any
+/// working directory. The reel page's swap saves through here too, so both
+/// save the same file for the same swap.
+pub(crate) async fn edit_for_save(
+    proj: &mut ReelProject,
+    ops: &[EditOp],
+    config: &Config,
+    embed: &TextEmbedder,
+) -> Result<Vec<String>> {
+    let notes = apply_ops(proj, ops, config, embed).await?;
+    proj.output = std::path::absolute(&proj.output).unwrap_or_else(|_| proj.output.clone());
+    Ok(notes)
 }
 
 /// Apply a batch of ops to a project, in the documented fixed order:

@@ -6202,6 +6202,51 @@ fn a_query_swap_names_the_new_clip_by_its_filename() {
     assert!(!line.contains(source), "{line}");
 }
 
+/// `serve --reel` saves edits without authentication, so it refuses a
+/// non-loopback bind even with `--expose`, and reads the project before
+/// loading any model, so a bad path fails at once.
+#[test]
+fn serve_reel_binds_loopback_only_and_checks_the_project_first() {
+    let home = scratch();
+    let dir = home.path();
+    let project = dir.join("trip.eidetic.json");
+    std::fs::write(&project, "{}").unwrap();
+    let out = eidetic(
+        dir,
+        &[
+            "serve",
+            "--bind",
+            "0.0.0.0:0",
+            "--expose",
+            "--reel",
+            project.to_str().unwrap(),
+        ],
+    );
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--reel saves edits and has no authentication, so it binds a loopback"),
+        "{stderr}"
+    );
+
+    let missing = dir.join("missing.eidetic.json");
+    let out = eidetic(
+        dir,
+        &[
+            "serve",
+            "--bind",
+            "127.0.0.1:0",
+            "--reel",
+            missing.to_str().unwrap(),
+        ],
+    );
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("failed to read project file"), "{stderr}");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("Loading model"), "{stdout}");
+}
+
 // ---------------------------------------------------------------------------
 // Reel scope (--after / --before / --place)
 // ---------------------------------------------------------------------------
