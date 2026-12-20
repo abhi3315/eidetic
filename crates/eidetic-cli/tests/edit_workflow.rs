@@ -6147,6 +6147,61 @@ fn create_reel_saves_the_scope_it_planned_within() {
     assert_eq!(saved(&output.with_extension("eidetic.json"))["scope"], want);
 }
 
+/// `reel edit --swap N <query>` prints `slot N: old -> new` naming the new
+/// clip as the cut list does, by its filename and asset id, never by its
+/// path in the library.
+#[test]
+fn a_query_swap_names_the_new_clip_by_its_filename() {
+    let Some(models) = plan_setup() else {
+        return;
+    };
+    let home = scratch();
+    let dir = home.path();
+    recipe_library(dir, &models);
+    let mut mcp = Mcp::start_env(dir, &[], &[("EIDETIC_MODELS_CACHE", models.as_path())]);
+    let output = dir.join("swapped.mp4");
+    mcp.call(
+        "create_reel",
+        json!({"prompt": "a colourful pattern", "duration": 6, "output": output}),
+    )
+    .unwrap();
+    drop(mcp);
+    let project = output.with_extension("eidetic.json");
+
+    let out = planned(
+        dir,
+        &models,
+        &[
+            "reel".as_ref(),
+            "edit".as_ref(),
+            project.as_os_str(),
+            "--swap".as_ref(),
+            "1".as_ref(),
+            "a black and white test card".as_ref(),
+            "--dry-run".as_ref(),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let line = stderr
+        .lines()
+        .find(|l| l.starts_with("slot 1: "))
+        .unwrap_or_else(|| panic!("no swap line in:\n{stderr}"));
+    let (_, new) = line.split_once(" -> ").expect("an old -> new line");
+    let slot = &saved(&project)["slots"][0];
+    let name = slot["filename"]
+        .as_str()
+        .expect("the swapped slot is named");
+    assert!(
+        new.starts_with(&format!(
+            "{name} (asset {})",
+            slot["asset"].as_str().unwrap()
+        )),
+        "{line}"
+    );
+    let source = slot["source"].as_str().expect("a slot has a source");
+    assert!(!line.contains(source), "{line}");
+}
+
 // ---------------------------------------------------------------------------
 // Reel scope (--after / --before / --place)
 // ---------------------------------------------------------------------------

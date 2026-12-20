@@ -53,7 +53,7 @@ pub fn ensure_mp4(output: &Path) -> Result<()> {
 }
 
 /// Project files are a few KB to a few hundred; anything bigger is not one.
-const MAX_PROJECT_BYTES: u64 = 8 << 20;
+pub(crate) const MAX_PROJECT_BYTES: u64 = 8 << 20;
 /// Reading a small local file; this only catches a hung network mount.
 const LOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
@@ -481,7 +481,8 @@ impl ReelProject {
         Ok(())
     }
 
-    fn parse(path: &Path, bytes: &[u8]) -> Result<Self> {
+    /// Read a project from its file's `bytes`; `path` names it in errors.
+    pub(crate) fn parse(path: &Path, bytes: &[u8]) -> Result<Self> {
         // The version first, so a newer file is called newer even when its
         // schema (a new effect kind, say) would not parse here.
         #[derive(Deserialize)]
@@ -3497,6 +3498,11 @@ pub async fn apply_ops(
     } else {
         None
     };
+    // Before the swaps, so every message about a slot's clip names it by
+    // its filename rather than its storage path.
+    if let Some(repo) = &repo {
+        name_slots(repo, &mut proj.slots).await?;
+    }
 
     if let Some(repo) = repo.as_ref().filter(|_| !swaps.is_empty()) {
         let queries: Vec<String> = swaps
@@ -3582,6 +3588,7 @@ pub async fn apply_ops(
             slot.transition_in = old.transition_in;
             probe_geometry(std::slice::from_mut(&mut slot)).await?;
             stand_upright(std::slice::from_mut(&mut slot), &signals);
+            name_slots(repo, std::slice::from_mut(&mut slot)).await?;
             used.insert(slot.asset);
             eprintln!("slot {}: {} -> {}", i + 1, old.describe(), slot.describe());
             proj.slots[*i] = slot;
@@ -3631,9 +3638,6 @@ pub async fn apply_ops(
             eidetic_ml::active_model().context("failed to resolve the active embedding model")?;
         let signals = load_signals(repo, model_id, &slot_keys(&proj.slots)).await?;
         reel::annotate(&mut proj.slots, &signals);
-    }
-    if let Some(repo) = &repo {
-        name_slots(repo, &mut proj.slots).await?;
     }
     // Screening never steers an exact pick or a slip, so say when one
     // repeats a shot the edited reel keeps.
@@ -3801,7 +3805,7 @@ async fn check_cutouts(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// What planning does: load the slots' signals, then stand them upright.
@@ -4279,7 +4283,7 @@ mod tests {
     // the config points into an empty temp dir, and a swap that got as far
     // as loading SigLIP would fail loudly rather than download anything.
 
-    fn config(dir: &Path) -> Config {
+    pub(crate) fn config(dir: &Path) -> Config {
         Config {
             paths: eidetic_core::config::Paths {
                 library_dir: dir.join("library"),
@@ -7152,7 +7156,7 @@ mod tests {
 
     /// A real (symlink-free) scratch root: a temp dir under a symlinked
     /// `/tmp` would be refused as a link, as it should.
-    fn real_tempdir() -> (tempfile::TempDir, PathBuf) {
+    pub(crate) fn real_tempdir() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let root = std::fs::canonicalize(dir.path()).unwrap();
         (dir, root)
@@ -7793,6 +7797,14 @@ mod tests {
             scoped.slots[0].asset, ids[2],
             "the best shot inside the scope"
         );
+        // Named as the cut list names it, by filename and asset id.
+        assert!(
+            scoped.slots[0]
+                .describe()
+                .starts_with(&format!("in1.jpg (asset {})", ids[2])),
+            "{}",
+            scoped.slots[0].describe()
+        );
         assert_eq!(scoped.scope, goa_march(), "a swap keeps the scope");
 
         // The scope holds shots, but none scores above zero: the refusal
@@ -7821,17 +7833,17 @@ mod tests {
     /// file sits under its own directory (so names can repeat), and its one
     /// embedding is `vector` (a video's, on its frame at 5 s). No file
     /// exists.
-    struct Clip<'a> {
-        hash: &'a str,
-        path: &'a str,
-        video: bool,
-        secs: f64,
-        taken: &'a str,
-        place: &'a str,
-        vector: [f32; 2],
+    pub(crate) struct Clip<'a> {
+        pub(crate) hash: &'a str,
+        pub(crate) path: &'a str,
+        pub(crate) video: bool,
+        pub(crate) secs: f64,
+        pub(crate) taken: &'a str,
+        pub(crate) place: &'a str,
+        pub(crate) vector: [f32; 2],
     }
 
-    fn clip<'a>(hash: &'a str, path: &'a str, secs: f64) -> Clip<'a> {
+    pub(crate) fn clip<'a>(hash: &'a str, path: &'a str, secs: f64) -> Clip<'a> {
         Clip {
             hash,
             path,
@@ -7843,7 +7855,7 @@ mod tests {
         }
     }
 
-    async fn clips(config: &Config, items: &[Clip<'_>]) -> Vec<AssetId> {
+    pub(crate) async fn clips(config: &Config, items: &[Clip<'_>]) -> Vec<AssetId> {
         let repo = AssetsRepo::new(eidetic_db::connect(config).await.unwrap());
         let (model_id, _) = eidetic_ml::active_model().unwrap();
         let mut ids = Vec::new();
@@ -7884,7 +7896,7 @@ mod tests {
 
     /// A video slot of `asset` from 1 s for `secs`, turned 90° with a
     /// sideways note, framed at x 0.3, joined by a crossfade, unpinned.
-    fn turned_video(asset: AssetId, secs: f64) -> Slot {
+    pub(crate) fn turned_video(asset: AssetId, secs: f64) -> Slot {
         Slot {
             asset,
             source: PathBuf::from("/missing/old.mov"),
@@ -7904,7 +7916,7 @@ mod tests {
         }
     }
 
-    fn cut(slots: Vec<Slot>) -> ReelProject {
+    pub(crate) fn cut(slots: Vec<Slot>) -> ReelProject {
         ReelProject::new(
             "x".into(),
             (320, 180),
@@ -7916,7 +7928,7 @@ mod tests {
         )
     }
 
-    fn photo_of(asset: AssetId) -> Slot {
+    pub(crate) fn photo_of(asset: AssetId) -> Slot {
         Slot {
             asset,
             kind: SlotKind::Photo,
@@ -8295,7 +8307,12 @@ mod tests {
             let mut op = op.clone();
             op["op"] = "swap".into();
             op["slot"] = 1.into();
-            let mut p = cut(vec![turned_video(old, 4.0)]);
+            // Named already: an edit names an unnamed slot before it checks
+            // anything, which is no change to the cut.
+            let mut p = cut(vec![Slot {
+                filename: Some("OLD.MOV".into()),
+                ..turned_video(old, 4.0)
+            }]);
             let before = serde_json::to_value(&p.slots).unwrap();
             let err = edit(&mut p, &config, serde_json::json!([op.clone()]))
                 .await
@@ -8426,6 +8443,31 @@ mod tests {
                 .contains("swap 2: slot 2 is a photo; it has no in-point to move"),
             "{err:#}"
         );
+    }
+
+    /// A slot saved without its filename is named before the edit says
+    /// anything about it: a refused slip names the clip, not where the
+    /// library stores it.
+    #[tokio::test]
+    async fn edit_messages_name_a_slot_saved_without_its_filename() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let ids = clips(&config, &[clip("0dd", "a/OLD.MOV", 20.0)]).await;
+        let mut p = cut(vec![turned_video(ids[0], 4.0)]);
+        assert_eq!(p.slots[0].filename, None, "saved before slots were named");
+        let err = edit(
+            &mut p,
+            &config,
+            serde_json::json!([{"op": "swap", "slot": 1, "start": 17}]),
+        )
+        .await
+        .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(
+            err.contains("runs past the end of OLD.MOV (20.0 s)"),
+            "{err}"
+        );
+        assert!(!err.contains("/missing/old.mov"), "{err}");
     }
 
     /// A name with exactly one match in the project's scope takes it; two

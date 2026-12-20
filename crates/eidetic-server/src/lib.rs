@@ -16,13 +16,21 @@ use tracing::info;
 
 mod dav;
 mod handlers;
+mod reel;
 mod views;
+
+pub use reel::{
+    BoxFuture, ReelDeps, ReelError, ReelHooks, ReelView, RenderDone, RenderHook, SlotView,
+    SwapDone, SwapHook, SwapRequest, ViewHook,
+};
 
 pub struct ServerDeps {
     pub repo: AssetsRepo,
     pub faces: FacesRepo,
     pub library_dir: PathBuf,
     pub models_cache: PathBuf,
+    /// The project the reel page (`/reel`) edits; None serves no reel page.
+    pub reel: Option<ReelDeps>,
 }
 
 pub(crate) type EmbedJob = (String, oneshot::Sender<eidetic_ml::Result<Vec<f32>>>);
@@ -149,7 +157,8 @@ pub async fn serve(addr: SocketAddr, deps: ServerDeps) -> anyhow::Result<()> {
         model_id,
     };
 
-    let mut app = build_router(state);
+    let has_reel = deps.reel.is_some();
+    let mut app = build_router(state, deps.reel);
     // DNS-rebinding guard for the default loopback listener: a page on
     // attacker.example can rebind its hostname to 127.0.0.1 and read this
     // server with the victim's own browser, and same-origin policy will not
@@ -163,8 +172,12 @@ pub async fn serve(addr: SocketAddr, deps: ServerDeps) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("failed to bind {addr}"))?;
-    info!("listening on http://{}", listener.local_addr()?);
-    println!("Listening on http://{}", listener.local_addr()?);
+    let bound = listener.local_addr()?;
+    info!("listening on http://{bound}");
+    println!("Listening on http://{bound}");
+    if has_reel {
+        println!("Reel page: http://{bound}/reel");
+    }
 
     axum::serve(listener, app).await.context("axum::serve")?;
     Ok(())
@@ -185,13 +198,7 @@ pub(crate) async fn require_local_host(
         .get(axum::http::header::HOST)
         .and_then(|h| h.to_str().ok())
         .unwrap_or("");
-    // Strip the port: "[::1]:8080" splits after "]", others at the last ':'.
-    let name = if let Some(rest) = host.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else {
-        host.rsplit_once(':').map_or(host, |(name, _)| name)
-    };
-    if matches!(name, "localhost" | "127.0.0.1" | "::1") {
+    if local_name(host).is_some() {
         next.run(req).await
     } else {
         (
@@ -202,8 +209,21 @@ pub(crate) async fn require_local_host(
     }
 }
 
-pub(crate) fn build_router(state: AppState) -> Router {
-    Router::new()
+/// The loopback name a Host header value names (`localhost`, `127.0.0.1`
+/// or `::1`, port stripped), or None for any other host.
+pub(crate) fn local_name(host: &str) -> Option<&str> {
+    // Strip the port: "[::1]:8080" splits after "]", others at the last ':'.
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        host.rsplit_once(':').map_or(host, |(name, _)| name)
+    };
+    matches!(name, "localhost" | "127.0.0.1" | "::1").then_some(name)
+}
+
+pub(crate) fn build_router(state: AppState, reel: Option<ReelDeps>) -> Router {
+    let reel = reel.map(|deps| reel::router(reel::ReelState::new(state.clone(), deps)));
+    let app = Router::new()
         .route("/", get(handlers::index))
         .route("/search", get(handlers::search))
         .route("/assets/{id}", get(handlers::asset_detail))
@@ -216,8 +236,12 @@ pub(crate) fn build_router(state: AppState) -> Router {
         .route("/dav", axum::routing::any(dav::dav))
         .route("/dav/", axum::routing::any(dav::dav))
         .route("/dav/{*path}", axum::routing::any(dav::dav))
-        .layer(TraceLayer::new_for_http())
-        .with_state(state)
+        .with_state(state);
+    match reel {
+        Some(reel) => app.merge(reel),
+        None => app,
+    }
+    .layer(TraceLayer::new_for_http())
 }
 
 pub type TestRouter = Router;
@@ -227,18 +251,48 @@ pub type TestRouter = Router;
 /// because no embedder worker reads the channel. The empty-redirect path
 /// still works.
 pub fn test_router(repo: AssetsRepo, faces: FacesRepo, library_dir: PathBuf) -> Router {
+    // No embedder is loaded, so no row can belong to it.
+    build_router(test_state(repo, faces, library_dir, ""), None)
+}
+
+/// [`test_router`] plus the reel page over `reel`, reading stored
+/// embeddings as `model_id`'s (for the similar shots). A search with a
+/// query still fails: no embedder worker runs.
+pub fn test_router_with_reel(
+    repo: AssetsRepo,
+    faces: FacesRepo,
+    library_dir: PathBuf,
+    model_id: &'static str,
+    reel: ReelDeps,
+) -> Router {
+    build_router(test_state(repo, faces, library_dir, model_id), Some(reel))
+}
+
+/// Serve a test router on `listener` until the task is dropped, so a
+/// crate without axum can drive it over real HTTP.
+pub async fn serve_test_router(
+    listener: tokio::net::TcpListener,
+    router: TestRouter,
+) -> std::io::Result<()> {
+    axum::serve(listener, router).await
+}
+
+fn test_state(
+    repo: AssetsRepo,
+    faces: FacesRepo,
+    library_dir: PathBuf,
+    model_id: &'static str,
+) -> AppState {
     let (embed_tx, _embed_rx) = mpsc::channel::<EmbedJob>(1);
     // _embed_rx drops at end of scope; embed_tx.send() in tests will fail.
     // That's fine: handler tests for /search use the empty-q redirect path.
-    let state = AppState {
+    AppState {
         repo: Arc::new(repo),
         faces: Arc::new(faces),
         library_dir: Arc::new(library_dir),
         embed_tx,
-        // No embedder is loaded, so no row can belong to it.
-        model_id: "",
-    };
-    build_router(state)
+        model_id,
+    }
 }
 
 #[cfg(test)]
