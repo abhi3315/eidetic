@@ -478,8 +478,11 @@ enum ReelAction {
 
         /// Set the transition INTO slot N: --transition N crossfade.
         /// Styles: cut, crossfade, dip, slide, whip — optionally with
-        /// :secs (e.g. crossfade:0.8). Repeatable. Whichever shot ends up
-        /// first has no joint, so its transition is ignored.
+        /// :secs (e.g. crossfade:0.8) — and flash, a cut under a white
+        /// flash: flash, flash:FADE or flash:FADE:STRENGTH (fade 0.1-0.6 s,
+        /// default 0.3; strength 0.1-1.0, default 0.6). Repeatable.
+        /// Whichever shot ends up first has no joint, so its transition is
+        /// ignored.
         #[arg(long, num_args = 2, value_names = ["SLOT", "STYLE"])]
         transition: Vec<String>,
 

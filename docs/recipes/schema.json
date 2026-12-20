@@ -127,7 +127,7 @@
               "type": "null"
             }
           ],
-          "description": "An effect to place in this section where its footage fits it\n(format 2): shape-split, text-behind-subject, punch-in or\nsubject-pop, with that effect's params beside `use`. Or an array of\n1 to 3 of them: alternatives tried in order, the first that places\nwins and the rest are not tried."
+          "description": "An effect to place in this section where its footage fits it\n(format 2): shape-split, text-behind-subject, punch-in, subject-pop\nor freeze-title (only ever on the reel's last slot, so in practice\nthe closing section's), with that effect's params beside `use`. Or an array of\n1 to 3 of them: alternatives tried in order, the first that places\nwins and the rest are not tried."
         },
         "faces": {
           "$ref": "#/$defs/Lean",
@@ -312,6 +312,50 @@
             "use"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "freeze-title: Ends the reel: over the last slot's last `hold` seconds (default 1.5, 1 to 3) the footage freezes on one frame, a white flash marks the freeze, and a big upper-case title rises in behind the person matted from that frame, with an optional subtitle fading in at the bottom of the safe zone, over the person. The title is sized from its length and the frame's width, so it never wraps or leaves the frame. Only on the reel's last slot (cover-framed), and the freeze must come after the transition into it. Needs a person and room above the head on the freeze frame, and a plain band behind the title there: adding it, changing its params, or a swap, retime or rotate of its slot checks that frame, and the render checks it again.",
+          "properties": {
+            "accent": {
+              "default": "#ffd166",
+              "description": "The subtitle's colour as #rrggbb (default #ffd166).",
+              "type": "string"
+            },
+            "colour": {
+              "default": "#ffffff",
+              "description": "The title's colour as #rrggbb (default #ffffff).",
+              "type": "string"
+            },
+            "hold": {
+              "default": 1.5,
+              "description": "Seconds the freeze holds at the end of the slot, 1 to 3 (default\n1.5). The slot must be at least this long after the transition into\nit.",
+              "format": "double",
+              "maximum": 3.0,
+              "minimum": 1.0,
+              "type": "number"
+            },
+            "subtitle": {
+              "description": "A template over the recipe's params plus {place}, the chosen shot's place name. Filled in: An optional small line (0-30 characters, upper-case; \"\" = none) that\nfades in at the bottom of the safe zone, over the person, e.g. the\ndate or the region.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "text": {
+              "description": "A template over the recipe's params plus {place}, the chosen shot's place name. Filled in: The title, 1-24 characters (trimmed), drawn upper-case on one line\nbehind the person: usually the place name. Long titles are drawn\nsmaller, never wrapped. Capitals of Latin (Vietnamese included),\nGreek and Cyrillic, digits, the space and . , ' ’ - – & · ! ? : / ( ) #.",
+              "type": "string"
+            },
+            "use": {
+              "const": "freeze-title",
+              "description": "The effect."
+            }
+          },
+          "required": [
+            "use",
+            "text"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -430,7 +474,7 @@
       "type": "array"
     },
     "transition": {
-      "description": "The joint between shots inside a section unless the section sets its\nown: cut, crossfade, dip, slide or whip, optionally `:secs`. Default\ncut. Joints between sections are always a short crossfade.",
+      "description": "The joint between shots inside a section unless the section sets its\nown: cut, crossfade, dip, slide or whip, optionally `:secs`, or\nflash (a cut under a white flash), optionally `:FADE` or\n`:FADE:STRENGTH`. Default cut. Joints between sections are always a\nshort crossfade.",
       "type": [
         "string",
         "null"

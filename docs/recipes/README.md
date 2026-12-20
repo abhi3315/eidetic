@@ -51,7 +51,7 @@ that is the whole customisation story.
 | `name` | Short name; becomes the project's prompt. |
 | `description` | Optional prose. |
 | `params` | Named values the templates use as `{name}`. Each has a `description` and an optional `default`; one without a default must be given (`--param name=value`, or `params` over MCP). Every declared parameter must be used. `{{` and `}}` are literal braces. |
-| `transition` | Joint between shots inside a section unless the section sets its own: `cut` (default), `crossfade`, `dip`, `slide`, `whip`, optionally `:secs`. Joints between sections are always a short crossfade. |
+| `transition` | Joint between shots inside a section unless the section sets its own: `cut` (default), `crossfade`, `dip`, `slide`, `whip`, optionally `:secs`, or `flash`, a hard cut under a white flash that peaks on the cut and fades out, optionally `:FADE` or `:FADE:STRENGTH` (fade 0.1-0.6 s, default 0.3; strength 0.1-1.0, default 0.6; `flash:0.25`, `flash:0.3:1`). A flash takes no overlap and both engines draw it. Joints between sections are always a short crossfade, so a flash only ever lands inside a section. |
 | `look` | One colour grade over the whole reel: `natural` (default), `vivid`, `warm`, `cool`, `film`, `mono`. A `--look` (or MCP `look`) given when planning wins. |
 | `orientation` | Which way up the reel is: `portrait` (1080x1920) or `landscape` (1920x1080). Optional, in any format version; absent, the reel is 1920x1080 unless the planner is given a size. A size given when planning wins (`--portrait` or `--size`, MCP `portrait`), then the recipe's `orientation`, then 1920x1080. When the size given is not the recipe's orientation (a square one counts), the plan gets one `orientation: …` note saying so. Framing follows the size actually used, so `--frame auto` (the default) on a portrait recipe follows faces with a cover crop, as `--portrait` does. The postcard starter is portrait. |
 | `order` | `score` (default): shots stay where the planner put them. `time`: the reel runs in the order the shots were taken, a story from first to last. The opening shot, each drop's hero and the last shot keep their places. Every span keeps its own length, so the beat sync holds; shots trade only between spans whose lengths are within a frame of each other, so each clip's footage stays close to what it was chosen for. Shots of one section can land in another's spans, so pick it for stories, not for a reel whose sections must keep their own kind of shot (day-to-night, whose sections already encode the time of day, leaves it off). Photo times are camera-local, video times UTC ([#99](https://github.com/abhi3315/eidetic/issues/99)), so away from UTC photos and videos interleave a few hours off. The trip-montage and family-moments starters use it. |
@@ -147,14 +147,34 @@ without stays `1` and plans exactly as before.
 
 | Field | Meaning |
 |---|---|
-| `sections[].effect` | `{"use": "shape-split"}`, optionally with that effect's params (`shapes`, `stroke`, `stroke_colour`); `{"use": "text-behind-subject", "text": …}`, optionally with `kicker` and `colour`; `{"use": "punch-in"}`, optionally with `style`, `scale` and `every`; or `{"use": "subject-pop"}`, optionally with `background` (`blur`, the default, `mono` or `dim`) and `amount` (0 to 1, default 0.6). The params are the effect's own (MCP `list_effects` lists them; [`schema.json`](schema.json) has them under `SectionEffect`), checked the same way, and an unknown one is refused. |
+| `sections[].effect` | `{"use": "shape-split"}`, optionally with that effect's params (`shapes`, `stroke`, `stroke_colour`); `{"use": "text-behind-subject", "text": …}`, optionally with `kicker` and `colour`; `{"use": "punch-in"}`, optionally with `style`, `scale` and `every`; `{"use": "subject-pop"}`, optionally with `background` (`blur`, the default, `mono` or `dim`) and `amount` (0 to 1, default 0.6); or `{"use": "freeze-title", "text": …}`, optionally with `subtitle`, `colour`, `accent` and `hold` (1 to 3 s, default 1.5), which only ever lands on the reel's last slot, so ask for it in the closing section. The params are the effect's own (MCP `list_effects` lists them; [`schema.json`](schema.json) has them under `SectionEffect`), checked the same way, and an unknown one is refused. |
 | `sections[].effect` as an array | One to three of those objects: alternatives tried in the order listed. The first that places wins and the rest are not tried. Two alternatives may use the same effect only with different params (`subject-pop` blur, then `subject-pop` dim); a repeat, defaults counted as written, is refused (`sections[0].effect[2]: the same subject-pop as sections[0].effect[1]; …`). A subject-pop's check does not depend on its background or amount, so a second subject-pop listed after a first never places where the first failed; list another effect after it instead. |
 
-`text` and `kicker` are templates over the recipe's params plus `{place}`, the
-place name of the shot the text lands on (the library's `assets.place`, filled
-in on import from GPS). So in a recipe with effects, `place` is reserved and
-cannot be declared under `params`. A param used only in `text` or `kicker`
-counts as used.
+`text`, `kicker` and `subtitle` are templates over the recipe's params plus
+`{place}`, the place name of the shot the text lands on (the library's
+`assets.place`, filled in on import from GPS). So in a recipe with effects,
+`place` is reserved and cannot be declared under `params`. A param used only
+in `text`, `kicker` or `subtitle` counts as used.
+
+A reel that cuts on flashes inside its sections and ends on a freeze of its
+last shot, the place name rising in behind the person:
+
+```json
+{
+  "recipe": 2,
+  "name": "Postcard ending",
+  "transition": "flash:0.25",
+  "params": { "region": { "description": "the region", "default": "Goa" } },
+  "sections": [
+    { "role": "opening", "queries": ["a wide beach"] },
+    { "role": "drop", "queries": ["people jumping into the sea"], "kind": "video",
+      "transition": "flash:0.3:1" },
+    { "role": "closing", "queries": ["friends smiling together"], "faces": "prefer",
+      "transition": "flash",
+      "effect": { "use": "freeze-title", "text": "{place}", "subtitle": "{region} trip" } }
+  ]
+}
+```
 
 How each one is placed, after the cut list is planned and before anything
 renders:
@@ -193,11 +213,28 @@ renders:
   80 s on a CPU. A shot a text-behind-subject alternative already checked is
   not matted again where those frames suffice; otherwise only the frames that
   check did not reach are matted.
+- **freeze-title**: the reel's last slot only, and only when that slot is in
+  this section; otherwise it is not placed, and the note says the last slot
+  is not in the section (`closing: freeze-title not placed: a freeze-title
+  ends the reel, and the last slot (slot 24) is not in this section`). Any
+  slot after it would cut away from a held ending. The slot is skipped
+  without a check when its filled text is refused (a place name over 24
+  characters), it has no place name for a `{place}` text, it runs outside
+  1-12 s, it is not cover-framed, or it is shorter than `hold` after the
+  transition into it (the joint into the closing section is a crossfade, so a
+  1.5 s hold needs a slot of at least 1.5 s plus that crossfade). Otherwise
+  one frame is checked: the freeze frame, `hold` before the slot's end, judged
+  as a text-behind-subject's frames are (a person, room above the head for
+  the title, a calm band behind it). That is the frame the render freezes on
+  and checks again, so the check costs one matte, not one per frame. There
+  is no fallback slot, so a freeze-title fails more often than a
+  text-behind-subject; list an alternative after it if the reel must end on
+  an effect.
 
 A section places at most one of its alternatives, and only on its own slots,
 so two effects never meet on a slot. Effects are placed in three passes:
 shape-splits, then punch-ins, then the person-matte effects
-(text-behind-subjects and subject-pops), so the frame checks see the final
+(text-behind-subjects, subject-pops and freeze-titles), so the frame checks see the final
 joints. A section's alternatives are tried in the order it lists them, each
 no earlier than its own pass. The postcard's opening checks at most 3 shots
 for its text and 3 for its subject-pop, fewer matted frames where they are the
@@ -207,8 +244,8 @@ Effects are placed only when the effects engine is installed (`eidetic engine
 install`) and the render's engine is `auto` or `hyperframes`. Otherwise nothing
 is placed and the reel is the one the same recipe plans without effects. The
 same holds for a cut list with a joint the effects engine cannot draw (one
-longer than the slot it enters). A text-behind-subject or a subject-pop needs
-the person-matte model, fetched on its first check (about 176 MB, pinned and
+longer than the slot it enters). A text-behind-subject, a subject-pop or a
+freeze-title needs the person-matte model, fetched on its first check (about 176 MB, pinned and
 digest-checked). If it cannot be fetched, that effect is skipped and the reel
 is still planned.
 
@@ -234,7 +271,8 @@ cover-framed shot.
 
 A placed effect is one `add_effect` could have made, and the planned project
 passes the same checks. A placed text-behind-subject or subject-pop passed the
-render's own check on every frame, so the full-size render of the project as
+render's own check on every frame (a freeze-title on its freeze frame, the one
+the render checks), so the full-size render of the project as
 planned accepts it; a refusal note names the frame, as the render would
 (`slot 3 (Sơn Trà): head too close to the top at 1.60 s: …`). A half-size preview, or an edit made
 afterwards (an edit's check samples 5 frames, and a look or transition change is

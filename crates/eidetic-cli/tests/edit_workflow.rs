@@ -924,6 +924,163 @@ fn edit_reel_refuses_a_subject_pop_it_cannot_place() {
 }
 
 #[test]
+fn list_effects_offers_freeze_title() {
+    let home = scratch();
+    let mut mcp = Mcp::start(home.path());
+    let out = mcp.call("list_effects", json!({})).unwrap();
+    let freeze = out["effects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["id"] == "freeze-title")
+        .unwrap_or_else(|| panic!("no freeze-title in {out}"))
+        .clone();
+    assert_eq!(freeze["version"], 1);
+    assert_eq!(freeze["kind"], "overlay");
+    assert_eq!(
+        (
+            freeze["slots"]["min"].clone(),
+            freeze["slots"]["max"].clone()
+        ),
+        (json!(1), json!(1))
+    );
+    let schema = &freeze["params_schema"];
+    for field in ["text", "subtitle", "colour", "accent", "hold"] {
+        assert!(schema["properties"][field].is_object(), "{field}: {schema}");
+    }
+    assert_eq!(schema["additionalProperties"], json!(false), "{schema}");
+    assert!(
+        freeze["summary"].as_str().unwrap().contains("last slot"),
+        "{freeze}"
+    );
+    let note = out["note"].as_str().unwrap();
+    assert!(
+        note.contains("A freeze-title goes on the reel's LAST slot"),
+        "{note}"
+    );
+}
+
+/// Three cover-framed photo slots, the last 2 s long.
+fn three_photos(dir: &Path) -> PathBuf {
+    let slots: Vec<SlotSpec> = [1.0, 1.0, 2.0]
+        .iter()
+        .enumerate()
+        .map(|(i, &secs)| photo(&dir.join(format!("p{i}.png")), secs))
+        .collect();
+    write_project(dir, (180, 320), "cover", &slots)
+}
+
+/// add_effect freeze-title refusals over MCP, and edits that would move one
+/// off the end: each names the rule and the numbers, the project file stays
+/// byte for byte as it was, and no model is loaded (they are refused before
+/// any footage is sampled).
+#[test]
+fn edit_reel_refuses_a_freeze_title_that_does_not_end_the_reel() {
+    let home = scratch();
+    let dir = home.path();
+    let project = three_photos(dir);
+    let mut mcp = Mcp::start(dir);
+    let before = std::fs::read(&project).unwrap();
+    let add = |first: usize, last: usize, params: Value| {
+        json!([{"op": "add_effect", "effect": "freeze-title", "first": first,
+                "last": last, "params": params}])
+    };
+    let refused = |mcp: &mut Mcp, ops: &Value, want: &str| {
+        let err = mcp
+            .call(
+                "edit_reel",
+                json!({"project": project.to_str().unwrap(), "ops": ops}),
+            )
+            .unwrap_err();
+        assert!(err.contains(want), "{ops}: {err}");
+    };
+    for (ops, want) in [
+        (
+            add(2, 2, json!({"text": "Goa"})),
+            "effect 1 (freeze-title): slot 2 is not the reel's last (3 slots); a freeze-title \
+             ends the reel: put it on slot 3 or drop the slots after it",
+        ),
+        (
+            add(2, 3, json!({"text": "Goa"})),
+            "covers 2 slots (2-3); a freeze-title covers 1 to 1",
+        ),
+        (
+            add(3, 3, json!({"text": "Goa", "hold": 3})),
+            "a hold of 3.00 s does not fit slot 3, which shows 2.00 s",
+        ),
+        (
+            add(3, 3, json!({"text": "x".repeat(25)})),
+            "text is 25 characters; at most 24",
+        ),
+        (
+            add(3, 3, json!({"text": "Goa", "kicker": "x"})),
+            "unknown field `kicker`",
+        ),
+    ] {
+        refused(&mut mcp, &ops, want);
+        assert_eq!(std::fs::read(&project).unwrap(), before, "{ops} wrote");
+    }
+
+    // A project that already ends on one.
+    let mut v = saved(&project);
+    v["version"] = json!(8);
+    v["effects"] = json!([{"effect": "freeze-title", "version": 1, "first": 3, "last": 3,
+                           "params": {"text": "Goa"}}]);
+    std::fs::write(&project, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    let before = std::fs::read(&project).unwrap();
+    for (ops, want) in [
+        (
+            json!([{"op": "reorder", "order": [3, 1, 2]}]),
+            "slot 1 is not the reel's last (3 slots)",
+        ),
+        (
+            json!([{"op": "transition", "slot": 3, "style": "crossfade:1"}]),
+            "a hold of 1.50 s does not fit slot 3, which shows 1.00 s after the 1.00 s \
+             transition into it",
+        ),
+    ] {
+        refused(&mut mcp, &ops, want);
+        assert_eq!(std::fs::read(&project).unwrap(), before, "{ops} wrote");
+    }
+    // The ffmpeg engine draws no effects.
+    let err = mcp
+        .call(
+            "render",
+            json!({"project": project.to_str().unwrap(), "engine": "ffmpeg"}),
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("effect 1 (freeze-title over slots 3-3)"),
+        "{err}"
+    );
+    assert_eq!(std::fs::read(&project).unwrap(), before);
+
+    // A flash into it is a cut: accepted and saved with its numbers.
+    let out = mcp
+        .call(
+            "edit_reel",
+            json!({"project": project.to_str().unwrap(),
+                   "ops": [{"op": "transition", "slot": 3, "style": "flash:0.25:0.8"}]}),
+        )
+        .unwrap();
+    assert_eq!(out["slots"][2]["transition_in"], "flash:0.25:0.8", "{out}");
+    let v = saved(&project);
+    assert_eq!(v["version"], 8);
+    assert_eq!(
+        v["slots"][2]["transition_in"],
+        json!({"flash": {"strength": 0.8, "fade": 0.25}})
+    );
+    // Dropping a slot before it keeps it last.
+    mcp.call(
+        "edit_reel",
+        json!({"project": project.to_str().unwrap(), "ops": [{"op": "drop", "slot": 1}]}),
+    )
+    .unwrap();
+    assert_eq!(saved(&project)["effects"][0]["first"], 2);
+    assert_no_model_touched(dir);
+}
+
+#[test]
 fn edit_reel_adds_a_shape_split_and_keeps_its_inner_joints_cuts() {
     let home = scratch();
     let dir = home.path();

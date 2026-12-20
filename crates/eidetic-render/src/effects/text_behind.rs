@@ -108,8 +108,9 @@ impl TextBehindParams {
 }
 
 /// [`check_text`] with `max`, then every upper-cased character in the
-/// advance table (upper-casing can lengthen text: ß is SS).
-fn check_drawable(field: &str, s: &str, max: usize) -> Result<(), String> {
+/// advance table (upper-casing can lengthen text: ß is SS): what the text
+/// effects that lay their letters out in Rust can draw.
+pub(super) fn check_drawable(field: &str, s: &str, max: usize) -> Result<(), String> {
     check_text(field, s, max)?;
     let upper = s.to_uppercase();
     let n = upper.chars().count();
@@ -123,8 +124,8 @@ fn check_drawable(field: &str, s: &str, max: usize) -> Result<(), String> {
         .find(|&c| inter_metrics::advances(c).is_none())
     {
         return Err(format!(
-            "{field} holds {c:?} (U+{:04X}) upper-cased, which text-behind-subject cannot \
-             draw; use capitals of Latin, Greek or Cyrillic letters, digits, the space and \
+            "{field} holds {c:?} (U+{:04X}) upper-cased, which this effect cannot draw; \
+             use capitals of Latin, Greek or Cyrillic letters, digits, the space and \
              . , ' ’ - – & · ! ? : / ( ) #",
             c as u32
         ));
@@ -176,8 +177,29 @@ pub struct Line {
 }
 
 /// `min(w/1080, h/1920)`: how type scales with the frame.
-fn scale((w, h): (u32, u32)) -> f64 {
+pub(super) fn scale((w, h): (u32, u32)) -> f64 {
     (f64::from(w) / 1080.0).min(f64::from(h) / 1920.0)
+}
+
+/// The size of a small regular line of `letters` (tracked out by
+/// [`KICKER_SPACING`]) in a `size` frame: `px` at 1080x1920, scaled, or
+/// smaller when that would not fit [`FIT`] of the safe zone's width. Long
+/// lines shrink; they never wrap.
+fn small_size(letters: &[char], px: f64, size: (u32, u32)) -> f64 {
+    let [x0, _, x1, _] = safe_zone(size.0, size.1);
+    (px * scale(size)).min(FIT * (x1 - x0) / em_width(letters, true, KICKER_SPACING))
+}
+
+/// A small regular line of `letters` (see [`small_size`]) on `baseline`,
+/// centred on the safe zone: the kicker, a freeze-title's subtitle.
+pub(super) fn small_line(letters: &[char], px: f64, baseline: f64, size: (u32, u32)) -> Line {
+    let [x0, _, x1, _] = safe_zone(size.0, size.1);
+    let s = small_size(letters, px, size);
+    Line {
+        size: s,
+        baseline,
+        letters: place(letters, true, KICKER_SPACING, s, [x0, x1]),
+    }
 }
 
 /// Seconds-free em widths of a line: the sum of advances plus spacing
@@ -225,7 +247,7 @@ fn sizes(p: &TextBehindParams, size: (u32, u32)) -> (f64, Option<f64>, f64) {
     if kicker.is_empty() {
         return (wide, None, 0.0);
     }
-    let k = (KICKER_PX * s).min(room / em_width(&kicker, true, KICKER_SPACING));
+    let k = small_size(&kicker, KICKER_PX, size);
     (wide, Some(k), inter_metrics::cap_height() * k + GAP_PX * s)
 }
 
@@ -253,10 +275,13 @@ pub fn layout(p: &TextBehindParams, head_top: f64, size: (u32, u32)) -> Option<P
     let letters = place(&p.letters(), false, TEXT_SPACING, text, [x0, x1]);
     let width = em_width(&p.letters(), false, TEXT_SPACING) * text;
     let left = x0 + (x1 - x0 - width) / 2.0;
-    let kicker = kicker_size.map(|k| Line {
-        size: k,
-        baseline: baseline - cap * text - GAP_PX * s,
-        letters: place(&p.kicker_letters(), true, KICKER_SPACING, k, [x0, x1]),
+    let kicker = kicker_size.map(|_| {
+        small_line(
+            &p.kicker_letters(),
+            KICKER_PX,
+            baseline - cap * text - GAP_PX * s,
+            size,
+        )
     });
     Some(Placement {
         size: text,

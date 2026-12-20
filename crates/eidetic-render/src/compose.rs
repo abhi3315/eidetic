@@ -36,13 +36,25 @@
 //! ffmpeg), which the effect fades in by opacity, then the cutout, both
 //! clips on their own tracks with the footage's window.
 //!
+//! A freeze-title ends the reel inside its slot's panel the same way: its
+//! segment already holds one frame from the freeze on, and its cutout is
+//! blank before it and that frame's person after. Between them it draws the
+//! title as a text-behind-subject draws its text, from the freeze on; above
+//! the cutout a second host draws its subtitle.
+//!
+//! A flash joint is a cut: no overlap media. Every flash, and the one
+//! marking a freeze-title's freeze, is drawn by one white layer above the
+//! stage and under the tail fade, at `strength * (1 - dt/fade)` from its
+//! cut until the fade ends or the shot it enters does, the formula the
+//! ffmpeg engine's segment overlay uses.
+//!
 //! A punch-in draws nothing of its own: from the same `renderAt(t)` it
 //! scales each covered slot's footage (`v<i>`) inside its panel about the
 //! slot's face or the frame's centre, on the hits worked out from the
 //! timeline's beats ([`Timeline::beats`], [`effects::punch_in`]). Panels,
 //! their markup and the joints are untouched.
 //!
-//! A timeline without effects and without a tail fade writes exactly what
+//! A timeline without effects, flashes and a tail fade writes exactly what
 //! it did before effects existed.
 
 use crate::effects::{self, EffectKind, EffectUse, Role, SlotSpan};
@@ -97,21 +109,24 @@ pub struct Segment {
 }
 
 /// A segment's person cutout: the segment's own frames with the matte as
-/// alpha, drawn inside the segment's panel above what its effect puts
-/// between it and the footage.
+/// alpha (for a freeze-title, no person before the freeze and the freeze
+/// frame's matte from it on), drawn inside the segment's panel above what
+/// its effect puts between it and the footage.
 #[derive(Debug, Clone)]
 pub struct Foreground {
     /// A VP9 WebM with alpha, as long as the segment.
     pub path: PathBuf,
-    /// What the cutout sits over, which says the effect it was made for.
+    /// What the cutout sits over: a text effect's line or a treated copy.
     pub under: Under,
 }
 
 /// What a cutout sits over.
 #[derive(Debug, Clone)]
 pub enum Under {
-    /// A text-behind-subject's text, placed from the highest head top over
-    /// the shot (y, frame pixels).
+    /// A text effect's line (a text-behind-subject's text, a freeze-title's
+    /// title), placed from the highest head top over the frames it was
+    /// measured on, for a freeze-title its freeze frame alone (y, frame
+    /// pixels).
     Text { head_top: f64 },
     /// A subject-pop's treated copy of the segment: the same codec, size,
     /// frame count and colour tags, its background treated.
@@ -119,9 +134,16 @@ pub enum Under {
 }
 
 /// A joint between two segments.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Joint {
     Cut,
+    /// A hard cut under a white layer that peaks at the cut, at opacity
+    /// `strength`, and fades out linearly over `fade` seconds (clipped at
+    /// the end of the shot it enters). No overlap media.
+    Flash {
+        strength: f64,
+        fade: f64,
+    },
     /// xfade `fade`.
     Crossfade,
     /// xfade `fadeblack`.
@@ -132,17 +154,45 @@ pub enum Joint {
     Whip,
 }
 
+/// A flash's default peak opacity and fade (seconds), and the ranges a
+/// flash may take: both engines and every caller use these.
+pub const FLASH_STRENGTH: f64 = 0.6;
+pub const FLASH_FADE: f64 = 0.3;
+pub const FLASH_STRENGTHS: std::ops::RangeInclusive<f64> = 0.1..=1.0;
+pub const FLASH_FADES: std::ops::RangeInclusive<f64> = 0.1..=0.6;
+
+/// Why a flash of `strength` and `fade` is refused, or None when both are
+/// in range.
+pub fn flash_refusal(strength: f64, fade: f64) -> Option<String> {
+    let out = |name: &str, v: f64, r: &std::ops::RangeInclusive<f64>| {
+        (!r.contains(&v)).then(|| {
+            format!(
+                "a flash's {name} is {v}; it must be {} to {}",
+                r.start(),
+                r.end()
+            )
+        })
+    };
+    out("strength", strength, &FLASH_STRENGTHS).or_else(|| out("fade", fade, &FLASH_FADES))
+}
+
 impl Joint {
-    /// The xfade transition this joint reproduces (`None` for a cut). The
-    /// ffmpeg engine's join uses the same name, and `renderAt` switches on it.
+    /// The xfade transition this joint reproduces (`None` for a cut or a
+    /// flash). The ffmpeg engine's join uses the same name, and `renderAt`
+    /// switches on it.
     pub fn xfade_name(self) -> Option<&'static str> {
         match self {
-            Joint::Cut => None,
+            Joint::Cut | Joint::Flash { .. } => None,
             Joint::Crossfade => Some("fade"),
             Joint::DipToBlack => Some("fadeblack"),
             Joint::Slide => Some("slideleft"),
             Joint::Whip => Some("slideright"),
         }
+    }
+
+    /// Whether the joint is a hard cut: a cut or a flash.
+    pub fn is_cut(self) -> bool {
+        matches!(self, Joint::Cut | Joint::Flash { .. })
     }
 }
 
@@ -174,6 +224,43 @@ impl Timeline {
                 (d > 0.0).then_some((i, name, d))
             })
             .collect()
+    }
+
+    /// The flashes `renderAt` draws, as `(at, fade, strength, until)` in
+    /// reel seconds: one per flash joint, at its cut and clipped at the end
+    /// of the shot it enters, and one per freeze-title, at its freeze frame
+    /// with the default strength and fade, lasting to the reel's end.
+    fn flashes(&self) -> Vec<(f64, f64, f64, f64)> {
+        let starts = self.starts();
+        let mut out: Vec<(f64, f64, f64, f64)> = (1..self.segments.len())
+            .filter_map(|i| match self.segments[i].joint {
+                Joint::Flash { strength, fade } => Some((
+                    starts[i],
+                    fade,
+                    strength,
+                    starts[i] + self.segments[i].visible,
+                )),
+                _ => None,
+            })
+            .collect();
+        for u in &self.effects {
+            if let effects::Effect::FreezeTitle(p) = &u.effect {
+                let i = u.first - 1;
+                out.push((
+                    starts[i] + self.freeze_secs(i, p),
+                    FLASH_FADE,
+                    FLASH_STRENGTH,
+                    self.total(),
+                ));
+            }
+        }
+        out
+    }
+
+    /// Seconds into segment `i` of a freeze-title `p`'s freeze frame.
+    fn freeze_secs(&self, i: usize, p: &effects::FreezeTitleParams) -> f64 {
+        let f = effects::freeze_title::freeze_frame(self.segments[i].visible, p.hold, self.fps);
+        f as f64 / f64::from(self.fps)
     }
 }
 
@@ -209,6 +296,11 @@ fn validate(t: &Timeline) -> Result<()> {
                 s.path.display()
             ),
         })?;
+        if let Joint::Flash { strength, fade } = s.joint
+            && let Some(why) = flash_refusal(strength, fade)
+        {
+            return invalid(format!("segment {n}'s joint: {why}"));
+        }
     }
     let total = t.total();
     if !(t.fade_out.is_finite() && (0.0..=total).contains(&t.fade_out)) {
@@ -232,9 +324,14 @@ fn validate(t: &Timeline) -> Result<()> {
     let spans: Vec<SlotSpan> = t
         .segments
         .iter()
-        .map(|s| SlotSpan {
+        .enumerate()
+        .map(|(i, s)| SlotSpan {
             secs: s.visible,
-            cut_in: s.joint == Joint::Cut,
+            cut_in: s.joint.is_cut(),
+            joint: match (i, s.joint.xfade_name()) {
+                (1.., Some(_)) => t.segments[i - 1].extra,
+                _ => 0.0,
+            },
         })
         .collect();
     effects::check(&t.effects, &spans)?;
@@ -273,8 +370,8 @@ fn validate(t: &Timeline) -> Result<()> {
             (None, None) => continue,
             (Some(_), None) => {
                 return invalid(format!(
-                    "segment {n} has a foreground clip, but no text-behind-subject or \
-                     subject-pop is over it"
+                    "segment {n} has a foreground clip, but no effect that draws a cutout \
+                     (text-behind-subject, subject-pop, freeze-title) is over it"
                 ));
             }
             (None, Some(k)) => {
@@ -292,25 +389,29 @@ fn validate(t: &Timeline) -> Result<()> {
                 fg.path.display()
             ));
         }
-        match (&t.effects[k].effect, &fg.under) {
-            (effects::Effect::TextBehindSubject(p), &Under::Text { head_top }) => {
+        match (
+            t.effects[k].effect.behind_text(),
+            &t.effects[k].effect,
+            &fg.under,
+        ) {
+            (Some((p, _)), _, &Under::Text { head_top }) => {
                 if !(head_top.is_finite() && (0.0..f64::from(t.height)).contains(&head_top)) {
                     return invalid(format!(
                         "segment {n}'s head top {head_top} is outside the frame's 0..{}",
                         t.height
                     ));
                 }
-                if effects::text_behind::layout(p, head_top, (t.width, t.height)).is_none() {
+                if effects::text_behind::layout(&p, head_top, (t.width, t.height)).is_none() {
                     return Err(Error::InvalidEffect {
                         reason: format!(
                             "{name}: the head top at y {head_top:.0} leaves less than the {:.0} \
                              px the text needs below the safe zone's top",
-                            effects::text_behind::need(p, (t.width, t.height))
+                            effects::text_behind::need(&p, (t.width, t.height))
                         ),
                     });
                 }
             }
-            (effects::Effect::SubjectPop(_), Under::Treated(treated)) => {
+            (None, effects::Effect::SubjectPop(_), Under::Treated(treated)) => {
                 let ext = asset_ext(&s.path).expect("checked above");
                 if asset_ext(treated) != Some(ext) {
                     return invalid(format!(
@@ -319,19 +420,11 @@ fn validate(t: &Timeline) -> Result<()> {
                     ));
                 }
             }
-            (effects::Effect::TextBehindSubject(_) | effects::Effect::SubjectPop(_), _) => {
+            _ => {
                 return invalid(format!(
                     "segment {n} is under {name}, but its foreground clip was made for another \
                      effect"
                 ));
-            }
-            (
-                effects::Effect::Title(_)
-                | effects::Effect::ShapeSplit(_)
-                | effects::Effect::PunchIn(_),
-                _,
-            ) => {
-                unreachable!("cutout_uses holds only effects that draw a cutout")
             }
         }
     }
@@ -502,15 +595,16 @@ const TREATED_TRACK: usize = 24;
 /// `groups` holds, per covering use, what its group draws above its panels
 /// (a shape-split's strokes); `inside`, per segment under a cutout effect,
 /// what sits inside the segment's panel between the footage and the cutout
-/// (the effect's host: a text-behind-subject's text, a subject-pop's
-/// treated copy); `notes` what the effects could not do.
+/// (the effect's host: a text-behind-subject's or a freeze-title's text, a
+/// subject-pop's treated copy) and what sits above the cutout (a
+/// freeze-title's subtitle); `notes` what the effects could not do.
 struct EffectParts {
     style: String,
     layer: String,
     scripts: String,
     uses: String,
     groups: Vec<(usize, String)>,
-    inside: Vec<(usize, String)>,
+    inside: Vec<(usize, String, String)>,
     notes: Vec<String>,
 }
 
@@ -559,17 +653,32 @@ fn effect_parts(t: &Timeline) -> EffectParts {
                 }
                 effects::Effect::TextBehindSubject(p) => {
                     let i = u.first - 1;
-                    let (extra, markup) = text_behind_parts(t, k, p, &t.segments[i]);
+                    let s = &t.segments[i];
+                    let m = effects::text_behind::motion(
+                        s.visible,
+                        p.letters().len(),
+                        p.kicker.is_some(),
+                    );
+                    let (extra, markup) = text_behind_parts(t, k, p, s, m);
                     for (key, value) in extra {
                         v[key] = value;
                     }
-                    inside.push((i, markup));
+                    inside.push((i, markup, String::new()));
                 }
                 effects::Effect::SubjectPop(_) => {
                     let i = u.first - 1;
                     v["fade_at"] = serde_json::json!(effects::subject_pop::FADE_AT);
                     v["fade_secs"] = serde_json::json!(effects::subject_pop::FADE_SECS);
-                    inside.push((i, subject_pop_host(k, i, starts[i], &t.segments[i])));
+                    let host = subject_pop_host(k, i, starts[i], &t.segments[i]);
+                    inside.push((i, host, String::new()));
+                }
+                effects::Effect::FreezeTitle(p) => {
+                    let i = u.first - 1;
+                    let (extra, under, over) = freeze_title_parts(t, &starts, k, i, p);
+                    for (key, value) in extra {
+                        v[key] = value;
+                    }
+                    inside.push((i, under, over));
                 }
                 effects::Effect::PunchIn(p) => {
                     v["slots"] = punch_in_slots(t, &starts, k, u, p, &mut notes);
@@ -583,7 +692,7 @@ fn effect_parts(t: &Timeline) -> EffectParts {
         .filter(|&k| !t.effects[k].effect.kind().cutout())
         .map(|k| format!(r#"<div id="fx{k}" class="fx"></div>"#))
         .collect();
-    let behind_style = if kinds(t).contains(&EffectKind::TextBehindSubject) {
+    let behind_style = if t.effects.iter().any(|u| u.effect.behind_text().is_some()) {
         r#"
 .tbs text{font-family:"Eidetic Inter";font-synthesis:none;font-kerning:none;font-feature-settings:"kern" 0}.tbs .t{font-weight:900;font-variation-settings:"wght" 900,"opsz" 32}.tbs .k{font-weight:400;font-variation-settings:"wght" 400,"opsz" 14}"#
     } else {
@@ -679,14 +788,16 @@ fn subject_pop_host(k: usize, i: usize, start: f64, segment: &Segment) -> String
 
 /// What a text-behind-subject use `k` over `segment` adds to its `FX`
 /// entry (the letter and kicker ids and characters, the scrim, the rise,
-/// the motion and the placement) and its host's markup: a scrim and one
+/// the motion `m` and the placement) and its host's markup: a scrim and one
 /// empty SVG `<text>` per letter at the place [`effects::text_behind::layout`]
 /// gives it. The letters' characters reach the page only through the entry.
+/// A freeze-title draws its title with the same parts.
 fn text_behind_parts(
     t: &Timeline,
     k: usize,
     p: &effects::TextBehindParams,
     segment: &Segment,
+    m: effects::text_behind::Motion,
 ) -> (Vec<(&'static str, serde_json::Value)>, String) {
     use effects::text_behind;
     let (w, h) = (t.width, t.height);
@@ -698,7 +809,6 @@ fn text_behind_parts(
         unreachable!("validated: a text-behind segment has a cutout over its text")
     };
     let pl = text_behind::layout(p, head_top, (w, h)).expect("validated: the text has room");
-    let m = text_behind::motion(segment.visible, pl.letters.len(), pl.kicker.is_some());
     let s = (f64::from(w) / 1080.0).min(f64::from(h) / 1920.0);
     let colour = &p.colour;
     let mut svg = String::new();
@@ -757,6 +867,81 @@ fn text_behind_parts(
         ("box", serde_json::json!(pl.bbox)),
     ];
     (extra, markup)
+}
+
+/// What a freeze-title use `k` over segment `i` adds to its `FX` entry and
+/// the markup either side of the segment's cutout. Under it, the title as a
+/// text-behind-subject draws its text ([`text_behind_parts`]), its motion
+/// played from the freeze frame over the seconds left in the slot; over it,
+/// the subtitle host `fx<k>o`: a soft bottom scrim (`fx<k>b`) and one empty
+/// SVG `<text>` per subtitle letter on the line
+/// [`effects::freeze_title::subtitle_line`] gives. The entry adds the
+/// freeze's reel time, the subtitle host, its scrim, and the subtitle's
+/// letter ids and characters.
+fn freeze_title_parts(
+    t: &Timeline,
+    starts: &[f64],
+    k: usize,
+    i: usize,
+    p: &effects::FreezeTitleParams,
+) -> (Vec<(&'static str, serde_json::Value)>, String, String) {
+    use effects::{freeze_title, text_behind};
+    let (w, h) = (t.width, t.height);
+    let segment = &t.segments[i];
+    let behind = p.text_behind();
+    let held = t.freeze_secs(i, p);
+    let line = freeze_title::subtitle_line(p, (w, h));
+    let m = text_behind::motion(
+        segment.visible - held,
+        behind.letters().len(),
+        line.is_some(),
+    );
+    let (mut extra, under) = text_behind_parts(t, k, &behind, segment, m);
+    let mut svg = String::new();
+    let mut ids = Vec::new();
+    let mut chars = Vec::new();
+    // A soft dark band behind the subtitle, a line's height either side of
+    // it, for legibility on bright ground.
+    let mut band = (0.0, 0.0);
+    if let Some(line) = &line {
+        band = (
+            line.baseline - (1.0 + crate::inter_metrics::cap_height()) * line.size,
+            line.baseline + line.size,
+        );
+        for (n, (c, x)) in line.letters.iter().enumerate() {
+            let id = format!("fx{k}u{n}");
+            write!(
+                svg,
+                r#"<text id="{id}" class="k" x="{x:.2}" y="{y:.2}" font-size="{size:.2}" fill="{accent}" opacity="0"></text>"#,
+                y = line.baseline,
+                size = line.size,
+                accent = p.accent,
+            )
+            .expect("writing to a String");
+            ids.push(id);
+            chars.push(c.to_string());
+        }
+    }
+    let over = format!(
+        r#"<div id="fx{k}o" class="fx tbs" style="position:absolute;inset:0;visibility:hidden"><div id="fx{k}b" style="position:absolute;left:0;top:{y:.0}px;width:{w}px;height:{tall:.0}px;opacity:0;background:linear-gradient(180deg,rgba(0,0,0,0) 0%,rgba(0,0,0,0.35) 50%,rgba(0,0,0,0) 100%)"></div><svg viewBox="0 0 {w} {h}" width="{w}" height="{h}" style="position:absolute;left:0;top:0;overflow:visible">{svg}</svg></div>"#,
+        y = band.0.floor(),
+        tall = (band.1 - band.0.floor()).ceil(),
+    );
+    extra.extend([
+        ("freeze", serde_json::json!(starts[i] + held)),
+        ("over", serde_json::json!(format!("fx{k}o"))),
+        (
+            "shade",
+            if line.is_some() {
+                serde_json::json!(format!("fx{k}b"))
+            } else {
+                serde_json::Value::Null
+            },
+        ),
+        ("sletters", serde_json::json!(ids)),
+        ("schars", serde_json::json!(chars)),
+    ]);
+    (extra, under, over)
 }
 
 /// What a shape-split use `k` adds to its `FX` entry (the base panel, its
@@ -939,12 +1124,14 @@ fn index_html(t: &Timeline, names: &[String]) -> (String, Vec<String>) {
             None => i % 2,
         };
         // Under a cutout effect the panel stacks, in paint order, the
-        // footage, the effect's host (a text-behind-subject's text, a
-        // subject-pop's treated copy) and the cutout of the person, which
-        // plays on its own track exactly as long as the footage.
-        let behind = match fx.inside.iter().find(|(j, _)| *j == i) {
-            Some((_, host)) => format!(
-                r#"{host}<video id="f{i}" class="clip" src="assets/{fg}" muted playsinline data-start="{start}" data-duration="{len}" data-track-index="{track}"></video>"#,
+        // footage, the effect's host (a text-behind-subject's or a
+        // freeze-title's text, a subject-pop's treated copy), the cutout of
+        // the person, which plays on its own track exactly as long as the
+        // footage, and what the effect draws over the person (a
+        // freeze-title's subtitle).
+        let behind = match fx.inside.iter().find(|(j, ..)| *j == i) {
+            Some((_, host, over)) => format!(
+                r#"{host}<video id="f{i}" class="clip" src="assets/{fg}" muted playsinline data-start="{start}" data-duration="{len}" data-track-index="{track}"></video>{over}"#,
                 fg = foreground_name(i),
                 start = secs(start),
                 len = secs(len),
@@ -1007,6 +1194,33 @@ fn index_html(t: &Timeline, names: &[String]) -> (String, Vec<String>) {
     } else {
         String::new()
     };
+    // Flashes: one white layer above every panel, below the tail fade (as
+    // ffmpeg's segment flash sits under its tail fade), its opacity the
+    // strongest flash in progress: `strength * (1 - dt/fade)`, in
+    // microseconds like the joints, until the shot it enters ends. Times
+    // are written in full, so a flash on a frame's time lands on it.
+    let flashes = t.flashes();
+    let (flash_layer, flash_list) = if flashes.is_empty() {
+        (String::new(), String::new())
+    } else {
+        defs.push_str("\nconst flash=document.getElementById('flash');");
+        let list: Vec<String> = flashes
+            .iter()
+            .map(|&(at, d, s, until)| format!("{{at:{at},d:{d},s:{s},u:{until}}}"))
+            .collect();
+        (
+            format!(
+                "<div id=\"flash\" style=\"position:absolute;inset:0;z-index:{};background:#fff;opacity:0;pointer-events:none\"></div>\n",
+                n + 1
+            ),
+            format!("\nconst F=[{}];", list.join(",")),
+        )
+    };
+    let flash = if flashes.is_empty() {
+        String::new()
+    } else {
+        "\n  let white=0;\n  for(const f of F){\n    const dt=us(t)-us(f.at), du=us(f.d);\n    if(dt<0||dt>=du||us(t)>=us(f.u))continue;\n    white=Math.max(white,f.s*(1-dt/du));\n  }\n  flash.style.opacity=String(white);".to_string()
+    };
     let tail_layer = if t.fade_out > 0.0 {
         // Above every panel and below the effects layer (same z, earlier
         // in the page), so overlays keep their strength through the fade.
@@ -1033,6 +1247,7 @@ fn index_html(t: &Timeline, names: &[String]) -> (String, Vec<String>) {
         .replace("@DEFS@", &defs)
         .replace("@RESET@", &reset)
         .replace("@LAYER@", layer)
+        .replace("@FLASH@", &flash)
         .replace("@TAIL@", &tail);
     let page = format!(
         r#"<!doctype html>
@@ -1044,10 +1259,10 @@ fn index_html(t: &Timeline, names: &[String]) -> (String, Vec<String>) {
 <svg width="0" height="0" style="position:absolute"><filter id="lift" color-interpolation-filters="sRGB"><feComponentTransfer><feFuncR type="linear" slope="1" intercept="0"/><feFuncG type="linear" slope="1" intercept="0"/><feFuncB type="linear" slope="1" intercept="0"/></feComponentTransfer></filter></svg>
 <div id="stage">
 {panels}</div>
-{tail_layer}{fx_layer}{fx_scripts}<script>
+{flash_layer}{tail_layer}{fx_layer}{fx_scripts}<script>
 {script}
 const S=[{windows}];
-const J=[{joints}];
+const J=[{joints}];{flash_list}
 {fx_uses}
 window.addEventListener('hf-seek', e => renderAt(e.detail.time));
 renderAt(0);
@@ -1092,13 +1307,14 @@ renderAt(0);
 /// same pixel even where a double would round the other way.
 ///
 /// A covering range's joints act on its group (`G`, through the layer per
-/// segment `L`), reset like the panels on every frame. The tail fade's
-/// black layer goes from transparent to opaque over the reel's last
-/// seconds. Last, every mounted effect draws itself at `t` (`FXS`).
+/// segment `L`), reset like the panels on every frame. The flash layer
+/// takes the strongest flash in progress (`F`), and the tail fade's black
+/// layer goes from transparent to opaque over the reel's last seconds.
+/// Last, every mounted effect draws itself at `t` (`FXS`).
 ///
-/// `@DEFS@`, `@RESET@`, `@LAYER@` and `@TAIL@` are filled in per page:
-/// `panel` and nothing else for a timeline without covering uses or a
-/// tail fade.
+/// `@DEFS@`, `@RESET@`, `@LAYER@`, `@FLASH@` and `@TAIL@` are filled in
+/// per page: `panel` and nothing else for a timeline without covering
+/// uses, flashes or a tail fade.
 const SCRIPT: &str = r#"const W=WIDTH, LIFT=16/219;
 const panel=[...document.querySelectorAll('.panel')];
 const funcs=[...document.querySelectorAll('#lift feComponentTransfer > *')];
@@ -1130,7 +1346,7 @@ function renderAt(t){
     }
   }
   funcs.forEach(f=>f.setAttribute('intercept',String(-lift)));
-  stage.style.filter=lift>0?'url(#lift)':'none';@TAIL@
+  stage.style.filter=lift>0?'url(#lift)':'none';@FLASH@@TAIL@
   for(const e of FXS)e.renderAt(t);
 }"#;
 
@@ -2369,7 +2585,8 @@ console.log(JSON.stringify(out));
             ),
             (
                 with(&|t| t.segments[0].foreground = Some(stray.clone())),
-                "segment 1 has a foreground clip, but no text-behind-subject or subject-pop is over it",
+                "segment 1 has a foreground clip, but no effect that draws a cutout \
+                 (text-behind-subject, subject-pop, freeze-title) is over it",
             ),
             (with(&head_top(f64::NAN)), "segment 2's head top NaN"),
             (
@@ -2685,7 +2902,8 @@ console.log(JSON.stringify(out));
         for (n, (t, want)) in [
             (
                 with(&popped, &|t| t.segments[0].foreground = Some(treated(t))),
-                "segment 1 has a foreground clip, but no text-behind-subject or subject-pop is over it",
+                "segment 1 has a foreground clip, but no effect that draws a cutout \
+                 (text-behind-subject, subject-pop, freeze-title) is over it",
             ),
             (
                 with(&popped, &|t| t.segments[1].foreground = None),
@@ -3043,5 +3261,261 @@ console.log(JSON.stringify(out));
         assert_eq!(out[5]["o"][1], "hidden", "{out}");
         assert_eq!(v(8, 3), "scale(1.2)", "held through the slide: {out}");
         assert_eq!(v(9, 3), "none", "past its window: {out}");
+    }
+
+    /// Per time: the flash layer's opacity.
+    const FLASH: &str = "Number(hosts.flash.style.opacity)";
+
+    #[test]
+    fn a_flash_peaks_at_its_cut_fades_out_and_ends_with_its_shot() {
+        let src = tempfile::tempdir().unwrap();
+        let comp = tempfile::tempdir().unwrap();
+        let p = src.path().join("seg.mov");
+        std::fs::write(&p, b"x").unwrap();
+        // Flashes into slot 2 (at 1 s, full strength over 0.3 s) and slot 3
+        // (at 2 s, 0.6 over 0.6 s, but slot 3 lasts only 0.25 s).
+        let t = Timeline {
+            width: 320,
+            height: 180,
+            fps: 30,
+            segments: vec![
+                segment(&p, 1.0, 0.0, Joint::Cut),
+                segment(
+                    &p,
+                    1.0,
+                    0.0,
+                    Joint::Flash {
+                        strength: 1.0,
+                        fade: 0.3,
+                    },
+                ),
+                segment(
+                    &p,
+                    0.25,
+                    0.0,
+                    Joint::Flash {
+                        strength: 0.6,
+                        fade: 0.6,
+                    },
+                ),
+                segment(&p, 1.0, 0.0, Joint::Cut),
+            ],
+            effects: vec![],
+            fade_out: 0.0,
+            beats: None,
+        };
+        write(&t, comp.path()).unwrap();
+        let html = read(&comp.path().join("index.html"));
+        // A cut: no xfade joint, no overlap.
+        assert!(html.contains("const J=[];"), "{html}");
+        assert!(
+            html.contains("const F=[{at:1,d:0.3,s:1,u:2},{at:2,d:0.6,s:0.6,u:2.25}];"),
+            "{html}"
+        );
+        let layer = html.find("<div id=\"flash\"").expect("a flash layer");
+        assert!(
+            layer > html.find("<div id=\"stage\">").unwrap(),
+            "above the stage"
+        );
+        let times = [0.99, 1.0, 1.15, 1.3, 2.0, 2.2, 2.25, 2.3];
+        let Some(out) = run_page(comp.path(), 4, &times, FLASH) else {
+            return;
+        };
+        let o = |i: usize| out[i].as_f64().unwrap();
+        assert_eq!(o(0), 0.0, "before the cut: {out}");
+        assert_eq!(o(1), 1.0, "the peak, on the cut: {out}");
+        assert!((o(2) - 0.5).abs() < 1e-6, "halfway: {out}");
+        assert_eq!(o(3), 0.0, "faded out: {out}");
+        assert!((o(4) - 0.6).abs() < 1e-9, "{out}");
+        assert!((o(5) - 0.4).abs() < 1e-6, "{out}");
+        assert_eq!(o(6), 0.0, "clipped where its shot ends: {out}");
+        assert_eq!(o(7), 0.0, "{out}");
+
+        // Without a flash the page has neither the layer nor the list.
+        let plain = tempfile::tempdir().unwrap();
+        write(&three(src.path()), plain.path()).unwrap();
+        let html = read(&plain.path().join("index.html"));
+        assert!(
+            !html.contains("flash") && !html.contains("const F="),
+            "{html}"
+        );
+    }
+
+    /// A flash is a cut, so a covering effect accepts one inside its range,
+    /// and the flash layer still draws it.
+    #[test]
+    fn a_shape_split_over_a_flash_joint_writes_and_draws_the_flash() {
+        let src = tempfile::tempdir().unwrap();
+        let comp = tempfile::tempdir().unwrap();
+        let mut t = seven(src.path(), serde_json::json!({}), 0);
+        t.segments[2].joint = Joint::Flash {
+            strength: 0.6,
+            fade: 0.3,
+        };
+        write(&t, comp.path()).unwrap();
+        let html = read(&comp.path().join("index.html"));
+        assert!(html.contains("const F=[{at:2,d:0.3,s:0.6,u:3}];"), "{html}");
+    }
+
+    #[test]
+    fn a_flash_out_of_range_is_refused_naming_the_segment() {
+        let src = tempfile::tempdir().unwrap();
+        for (strength, fade, want) in [
+            (
+                1.5,
+                0.3,
+                "segment 2's joint: a flash's strength is 1.5; it must be 0.1 to 1",
+            ),
+            (
+                0.6,
+                0.05,
+                "segment 2's joint: a flash's fade is 0.05; it must be 0.1 to 0.6",
+            ),
+            (f64::NAN, 0.3, "a flash's strength is NaN"),
+        ] {
+            let mut t = three(src.path());
+            t.segments[1].joint = Joint::Flash { strength, fade };
+            let comp = src.path().join("comp");
+            let err = write(&t, &comp).unwrap_err();
+            assert!(matches!(err, Error::InvalidTimeline { .. }), "{err}");
+            assert!(err.to_string().contains(want), "{err}");
+            assert!(!comp.exists());
+        }
+    }
+
+    /// `n` segments of 1 s joined by cuts, the last `last` s long under a
+    /// freeze-title with `params`, its cutout's head top at y 900.
+    fn frozen(dir: &Path, n: usize, last: f64, params: serde_json::Value) -> Timeline {
+        let mut t = behind(dir, n, n, serde_json::json!({"text": "x"}));
+        t.segments[n - 1].visible = last;
+        t.effects[0].effect = crate::effects::Effect::new(EffectKind::FreezeTitle, params).unwrap();
+        t
+    }
+
+    /// Per time: the title host's and the subtitle host's visibility, the
+    /// first letter's [translate y, opacity], the first subtitle letter's
+    /// opacity, and the flash layer's opacity.
+    const FROZEN: &str = "(()=>{const u=FX[0];\
+        const st=e=>[Number((e.attrs.transform??'translate(0 NaN)').split(' ')[1].slice(0,-1)),Number(e.attrs.opacity)];\
+        return {vis:hosts.fx0.style.visibility,over:hosts.fx0o.style.visibility,\
+        bg:hosts.fx0.style.background??null,\
+        text:u.letters.map(id=>hosts[id].textContent).join(''),\
+        sub:u.sletters.map(id=>hosts[id].textContent).join(''),\
+        l:st(hosts[u.letters[0]]),s:Number(hosts[u.sletters[0]].attrs.opacity),\
+        flash:Number(hosts.flash.style.opacity)};})()";
+
+    #[test]
+    fn a_freeze_title_draws_its_title_under_the_cutout_and_its_subtitle_over_it() {
+        let src = tempfile::tempdir().unwrap();
+        let comp = tempfile::tempdir().unwrap();
+        // Slot 3 of 3: reel 2 to 5 s, frozen from 3.5 s (frame 45).
+        let t = frozen(
+            src.path(),
+            3,
+            3.0,
+            serde_json::json!({"text": "Goa", "subtitle": "March 2026"}),
+        );
+        write(&t, comp.path()).unwrap();
+        let html = check_nesting(comp.path(), 3);
+        // The subtitle's host sits after the cutout, inside the panel.
+        let p = panel_markup(&html, 2);
+        let (cutout, over) = (
+            p.find("<video id=\"f2\"").unwrap(),
+            p.find("<div id=\"fx0o\" class=\"fx tbs\"")
+                .expect("subtitle host in the panel"),
+        );
+        assert!(cutout < over, "{p}");
+        assert!(
+            html.contains("<script src=\"effects/freeze-title.js\"></script>"),
+            "{html}"
+        );
+        assert_eq!(
+            read(&comp.path().join("effects/freeze-title.js")),
+            EffectKind::FreezeTitle.module()
+        );
+        let u = &fx(&html)[0];
+        assert_eq!(u["id"], "freeze-title");
+        assert_eq!(u["freeze"], 3.5);
+        assert_eq!(u["chars"], serde_json::json!(["G", "O", "A"]));
+        assert_eq!(u["schars"].as_array().unwrap().len(), 10);
+        assert_eq!(u["over"], "fx0o");
+        // The freeze's flash, at the default strength and fade, to the end.
+        assert!(
+            html.contains("const F=[{at:3.5,d:0.3,s:0.6,u:5}];"),
+            "{html}"
+        );
+        let m = crate::effects::text_behind::motion(1.5, 3, true);
+        let landed = 3.5 + m.text_landed(3).max(m.kicker_landed());
+        assert!(
+            landed <= 5.0 - 0.5 + 1e-9,
+            "lands before the tail: {landed}"
+        );
+        let times = [3.49, 3.5, landed + 0.01, 4.999];
+        let Some(out) = run_page(comp.path(), 3, &times, FROZEN) else {
+            return;
+        };
+        let at = |i: usize| &out[i];
+        assert_eq!(at(0)["vis"], "hidden", "{out}");
+        assert_eq!(at(0)["over"], "hidden", "{out}");
+        assert_eq!(at(0)["flash"], 0.0, "{out}");
+        assert_eq!(at(1)["vis"], "visible", "{out}");
+        assert_eq!(at(1)["over"], "visible", "{out}");
+        assert_eq!(at(1)["bg"], "transparent", "the font guard fired: {out}");
+        assert_eq!(at(1)["text"], "GOA");
+        assert_eq!(at(1)["sub"], "MARCH 2026");
+        assert_eq!(at(1)["l"], serde_json::json!([260, 0]), "{out}");
+        assert_eq!(at(1)["flash"], 0.6, "the freeze flashes: {out}");
+        for i in [2, 3] {
+            let l = &at(i)["l"];
+            assert!(l[0].as_f64().unwrap().abs() < 0.5, "{i}: {out}");
+            assert!(l[1].as_f64().unwrap() > 0.99, "{i}: {out}");
+            assert!(at(i)["s"].as_f64().unwrap() > 0.99, "{i}: {out}");
+        }
+        assert_eq!(at(3)["flash"], 0.0, "{out}");
+    }
+
+    #[test]
+    fn a_freeze_title_off_the_last_slot_or_inside_its_joint_is_refused() {
+        let src = tempfile::tempdir().unwrap();
+        let p = serde_json::json!({"text": "Goa"});
+        // On slot 2 of 3.
+        let mut t = frozen(src.path(), 3, 2.0, p.clone());
+        t.effects[0].first = 2;
+        t.effects[0].last = 2;
+        let fg = t.segments[2].foreground.take();
+        t.segments[1].foreground = fg;
+        let err = write(&t, &src.path().join("a")).unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "effect 1 (freeze-title): slot 2 is not the reel's last (3 slots); a \
+                 freeze-title ends the reel: put it on slot 3 or drop the slots after it"
+            ),
+            "{err}"
+        );
+        // A 1.5 s hold in a 2 s slot entered by a 0.8 s crossfade.
+        let mut t = frozen(src.path(), 3, 2.0, p.clone());
+        t.segments[1].extra = 0.8;
+        t.segments[2].joint = Joint::Crossfade;
+        let err = write(&t, &src.path().join("b")).unwrap_err();
+        assert!(
+            err.to_string().contains(
+                "a hold of 1.50 s does not fit slot 3, which shows 1.20 s after the 0.80 s \
+                 transition into it"
+            ),
+            "{err}"
+        );
+        // A treated copy under it.
+        let mut t = frozen(src.path(), 3, 2.0, p);
+        t.segments[2].foreground.as_mut().unwrap().under =
+            Under::Treated(src.path().join("seg_002-bg.mov"));
+        let err = write(&t, &src.path().join("c")).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("its foreground clip was made for another effect"),
+            "{err}"
+        );
+        for d in ["a", "b", "c"] {
+            assert!(!src.path().join(d).exists());
+        }
     }
 }
