@@ -3544,10 +3544,13 @@ fn clip_bounds(ts: f64, duration_secs: Option<f64>, scenes: &[f64]) -> (f64, f64
 /// the upright 1024px medium thumbnail when one was made, else the
 /// original. Renders read the original ([`slot_input`]).
 pub fn photo_thumbnail(r: &SearchResult, library_dir: &Path) -> PathBuf {
-    match stem_hash(&r.storage_path) {
-        Some(hash) if r.thumbnails_generated => medium_path(library_dir, &hash),
-        _ => r.storage_path.clone(),
+    if !r.thumbnails_generated {
+        return r.storage_path.clone();
     }
+    medium_path(
+        library_dir,
+        &stem_hash(&r.storage_path).unwrap_or_else(|| r.hash.clone()),
+    )
 }
 
 /// The content hash a library file is named by (its stem).
@@ -3809,6 +3812,9 @@ pub struct Photos<'a> {
     /// Decode the originals (every full render), or read the medium
     /// thumbnail when one exists (half-resolution previews).
     pub originals: bool,
+    /// Content hashes by asset, for photos whose source is not named by
+    /// its hash (originals referenced in place inside a library root).
+    pub hashes: &'a HashMap<AssetId, eidetic_core::Sha256>,
 }
 
 /// What a segment's ffmpeg run reads for its slot.
@@ -3871,7 +3877,10 @@ pub(crate) fn slot_input(
         });
         return Ok((Input::source(slot), note));
     }
-    let thumbnail = medium_thumbnail(&slot.source, photos.library_dir);
+    let thumbnail = medium_thumbnail(&slot.source, photos.library_dir).or_else(|| {
+        let thumb = medium_path(photos.library_dir, photos.hashes.get(&slot.asset)?);
+        thumb.is_file().then_some(thumb)
+    });
     if !photos.originals
         && let Some(path) = thumbnail.clone()
     {
@@ -3986,6 +3995,7 @@ mod tests {
     fn hit(score: f32, frame_ts: Option<f64>, duration: Option<f64>) -> SearchResult {
         SearchResult {
             id: AssetId::new(),
+            hash: eidetic_core::Sha256::from_hex(&"00".repeat(32)).unwrap(),
             storage_path: PathBuf::from("/x"),
             score,
             frame_ts,
@@ -4123,8 +4133,19 @@ mod tests {
             judged,
             PathBuf::from(format!("/lib/.thumbs/m/ab/ab/{hash}.jpg"))
         );
-        assert_eq!(legacy_thumbnail(&judged).map(|h| h.to_string()), Some(hash));
+        assert_eq!(
+            legacy_thumbnail(&judged).map(|h| h.to_string()),
+            Some(hash.clone())
+        );
         assert_eq!(legacy_thumbnail(&thumbed.storage_path), None);
+
+        // A photo referenced in place is not named by its hash: its asset's
+        // hash names the thumbnail.
+        let mut in_place = hit(0.5, None, None);
+        in_place.storage_path = PathBuf::from("/photos/2024/IMG_0001.jpg");
+        in_place.hash = eidetic_core::Sha256::from_hex(&hash).unwrap();
+        in_place.thumbnails_generated = true;
+        assert_eq!(photo_thumbnail(&in_place, &lib()), judged);
 
         // No thumbnail -> the original is judged too.
         let raw = hit(0.5, None, None);
@@ -6339,6 +6360,7 @@ mod tests {
         let preview = Photos {
             library_dir: &lib,
             originals: false,
+            hashes: &HashMap::new(),
         };
         assert_eq!(
             slot_input(&slot, 0, (64, 36), preview, work.path()).unwrap(),
@@ -6349,6 +6371,25 @@ mod tests {
                 },
                 None
             )
+        );
+        // A photo referenced in place is not named by its hash: a preview
+        // finds its thumbnail by its asset's hash.
+        let in_place = photo_slot(tmp.path().join("photos/IMG_0001.jpg"));
+        let hashes = HashMap::from([(
+            in_place.asset,
+            eidetic_core::Sha256::from_hex(&"77".repeat(32)).unwrap(),
+        )]);
+        let by_hash = Photos {
+            library_dir: &lib,
+            originals: false,
+            hashes: &hashes,
+        };
+        assert_eq!(
+            slot_input(&in_place, 0, (64, 36), by_hash, work.path())
+                .unwrap()
+                .0
+                .path,
+            thumbnail
         );
         // A project naming the thumbnail reads it as it is, and a full
         // render says how to move it to its original.
@@ -6487,9 +6528,12 @@ mod tests {
 
     /// Photos decoded from their originals, thumbnails looked up in `lib`.
     fn originals(lib: &Path) -> Photos<'_> {
+        static NO_HASHES: std::sync::LazyLock<HashMap<AssetId, eidetic_core::Sha256>> =
+            std::sync::LazyLock::new(HashMap::new);
         Photos {
             library_dir: lib,
             originals: true,
+            hashes: &NO_HASHES,
         }
     }
 

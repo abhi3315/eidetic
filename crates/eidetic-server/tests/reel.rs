@@ -783,6 +783,63 @@ async fn a_slot_page_offers_similar_shots_and_a_pinned_one_is_locked() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// A shot whose original is offline (ADR-0016) is never offered: a swap
+/// would refuse it. Mounted, it is.
+#[tokio::test]
+async fn a_slot_page_never_offers_an_offline_shot() {
+    let f = fixture().await;
+    let config = Config {
+        database_path: f.tmp.path().join("eidetic.db"),
+        paths: Paths {
+            library_dir: f.tmp.path().join("library"),
+            models_cache: f.tmp.path().join("models"),
+            cache_dir: f.tmp.path().join("cache"),
+        },
+    };
+    let repo = AssetsRepo::new(eidetic_db::connect(&config).await.expect("connect"));
+    let dir = f.tmp.path().join("photos");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("ghat.jpg"), b"ghat bytes").unwrap();
+    let dir = std::fs::canonicalize(dir).unwrap();
+    let (root, _) = repo
+        .roots()
+        .upsert_root(&dir, eidetic_db::ExcludeChange::Keep)
+        .await
+        .unwrap();
+    let (size, mtime_ns) =
+        eidetic_core::roots::stamp(&std::fs::metadata(dir.join("ghat.jpg")).unwrap());
+    let location = eidetic_db::NewLocation {
+        root: root.id,
+        rel: "ghat.jpg".into(),
+        size,
+        mtime_ns,
+    };
+    let ghat = NewAsset {
+        place: Some("Goa".into()),
+        ..asset("ghat.jpg", "image/jpeg", dir.join("ghat.jpg"), 0x66)
+    };
+    let ghat = match repo.insert_referenced(ghat, &location).await.unwrap() {
+        eidetic_db::InsertOutcome::Inserted(id) | eidetic_db::InsertOutcome::Existing(id) => id,
+    };
+    repo.store_embedding(ghat, &[1.0, 0.0], MODEL)
+        .await
+        .unwrap();
+    let pick = format!("/reel/slots/1/pick/{ghat}");
+
+    let (_, _, body) = get(&f.router, "/reel/slots/1").await;
+    assert!(text(&body).contains(&pick), "mounted, it is offered");
+
+    std::fs::rename(&dir, dir.with_extension("away")).unwrap();
+    let (status, _, body) = get(&f.router, "/reel/slots/1").await;
+    assert_eq!(status, StatusCode::OK);
+    let html = text(&body);
+    assert!(!html.contains(&pick), "not the offline shot: {html}");
+    assert!(
+        html.contains(&format!("/reel/slots/1/pick/{}\"", f.ids[1])),
+        "the others still are: {html}"
+    );
+}
+
 #[tokio::test]
 async fn the_pick_page_shows_the_window_and_refuses_one_past_the_end() {
     let f = fixture().await;

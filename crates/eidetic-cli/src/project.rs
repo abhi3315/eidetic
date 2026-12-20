@@ -233,6 +233,7 @@ impl Scope {
             before: self.before.map(midnight),
             place: self.place.clone(),
             kind,
+            exclude: Default::default(),
         }
     }
 
@@ -1211,7 +1212,9 @@ async fn analyze_track(
 /// overrode the recipe's orientation, how many slots still do not fill the
 /// frame (see [`reel::fill_note`]), and where each effect a recipe asked
 /// for went or why it was not placed. Every search runs within
-/// `spec.scope`, and the queries are embedded by `embed`.
+/// `spec.scope`, and the queries are embedded by `embed`. Assets whose
+/// original is offline are never planned ([`OfflineGate`]); how many were
+/// left out is a note, and part of the error when a plan comes up short.
 pub async fn plan_projects(
     spec: &ReelSpec,
     config: &Config,
@@ -1226,9 +1229,27 @@ pub async fn plan_projects(
     // otherwise download it just to be told to re-embed.
     repo.check_model(eidetic_ml::active_model()?.0).await?;
     require_in_scope(&repo, &spec.scope, "nothing was planned").await?;
-    if let Some(recipe) = &spec.recipe {
-        return plan_recipe(spec, recipe, config, repo, embed).await;
+    let mut gate = OfflineGate::new(&repo).await?;
+    let mut planned = match &spec.recipe {
+        Some(recipe) => plan_recipe(spec, recipe, config, repo, embed, &mut gate).await?,
+        None => plan_prompt(spec, config, repo, embed, &mut gate).await?,
+    };
+    if let Some(note) = gate.note() {
+        for (_, notes) in &mut planned {
+            notes.push(note.clone());
+        }
     }
+    Ok(planned)
+}
+
+/// [`plan_projects`] for a prompt (no recipe).
+async fn plan_prompt(
+    spec: &ReelSpec,
+    config: &Config,
+    repo: AssetsRepo,
+    embed: &TextEmbedder,
+    gate: &mut OfflineGate,
+) -> Result<Vec<(ReelProject, Vec<String>)>> {
     let (size, _) = crate::recipe::frame_size(None, spec.size);
     let within = spec.scope.within();
     let (model_id, embs) = embed_texts(embed, vec![spec.prompt.clone()])
@@ -1237,13 +1258,15 @@ pub async fn plan_projects(
     // One text, so one vector.
     let query_emb = embs.concat();
 
-    let results = repo
+    let filters = gate.filters(spec.scope.filters(None, None));
+    let results = gate
         .search(
+            &repo,
             &spec.prompt,
             query_emb.as_slice(),
             model_id,
             reel::candidate_pool(spec.duration),
-            &spec.scope.filters(None, None),
+            &filters,
         )
         .await
         .context("search failed")?;
@@ -1356,15 +1379,15 @@ pub async fn plan_projects(
         let (model_id, embs) = embed_texts(embed, texts)
             .await?
             .context("failed to embed narration")?;
-        let filters = spec.scope.filters(None, None);
+        let filters = gate.filters(spec.scope.filters(None, None));
 
         let mut pairs = Vec::with_capacity(spans.len());
         let mut prev: Option<eidetic_core::AssetId> = None;
         let mut span_signals = reel::Signals::for_model(model_id);
         let mut placed: Vec<reel::MomentRef> = Vec::new();
         for ((start, end, text), emb) in spans.iter().zip(&embs) {
-            let hits = repo
-                .search(text, emb, model_id, 5, &filters)
+            let hits = gate
+                .search(&repo, text, emb, model_id, 5, &filters)
                 .await
                 .context("voiceover search failed")?;
             // Only this span's hits are new; placed moments are loaded.
@@ -1401,11 +1424,12 @@ pub async fn plan_projects(
             };
             reel::restyle(&mut slots, v - 1);
             finish_slots(&repo, model_id, &mut slots, &within).await?;
-            anyhow::ensure!(
-                !slots.is_empty(),
-                "nothing in the library matches {:?}{within} confidently enough for a reel",
-                spec.prompt
-            );
+            if slots.is_empty() {
+                return Err(gate.short(format!(
+                    "nothing in the library matches {:?}{within} confidently enough for a reel",
+                    spec.prompt
+                )));
+            }
             let mut project = ReelProject::new(
                 spec.prompt.clone(),
                 size,
@@ -1443,11 +1467,12 @@ pub async fn plan_projects(
     if voiceover_pairs.is_none() {
         finish_slots(&repo, model_id, &mut slots, &within).await?;
     }
-    anyhow::ensure!(
-        !slots.is_empty(),
-        "nothing in the library matches {:?}{within} confidently enough for a reel",
-        spec.prompt
-    );
+    if slots.is_empty() {
+        return Err(gate.short(format!(
+            "nothing in the library matches {:?}{within} confidently enough for a reel",
+            spec.prompt
+        )));
+    }
 
     let mut project = ReelProject::new(
         spec.prompt.clone(),
@@ -1550,6 +1575,9 @@ fn matte_check<'a>(
 struct CheckInputs {
     work: Option<tempfile::TempDir>,
     held: std::collections::HashMap<usize, (PathBuf, reel::SlotKind, u16, reel::Input)>,
+    /// Content hashes by asset, for photos not named by theirs
+    /// ([`reel::Photos::hashes`]).
+    hashes: std::collections::HashMap<eidetic_core::AssetId, eidetic_core::Sha256>,
 }
 
 /// What a check of slot `i` reads at `size`: what a full render reads
@@ -1586,6 +1614,7 @@ fn check_input(
     let photos = reel::Photos {
         library_dir: &paths.library_dir,
         originals: true,
+        hashes: &inputs.hashes,
     };
     let input = reel::slot_input(slot, i, size, photos, dir.path())?.0;
     inputs.held.insert(
@@ -1736,6 +1765,7 @@ async fn plan_recipe(
     config: &Config,
     repo: AssetsRepo,
     embed: &TextEmbedder,
+    gate: &mut OfflineGate,
 ) -> Result<Vec<(ReelProject, Vec<String>)>> {
     use crate::recipe::{EffectAsk, Kind};
     let within = spec.scope.within();
@@ -1821,19 +1851,19 @@ async fn plan_recipe(
             .map(|(sp, _)| sp.end - sp.start)
             .sum();
         let per_query = reel::candidate_pool(secs).div_ceil(s.queries.len() as u32) + 5;
-        let filters = spec.scope.filters(
+        let filters = gate.filters(spec.scope.filters(
             s.person.clone(),
             match s.kind {
                 Kind::Any => None,
                 Kind::Photo => Some("image".into()),
                 Kind::Video => Some("video".into()),
             },
-        );
+        ));
         let mut merged: Vec<SearchResult> = Vec::new();
         for q in &s.queries {
             let emb = next.next().expect("one embedding per query");
-            for hit in repo
-                .search(q, emb, model_id, per_query, &filters)
+            for hit in gate
+                .search(&repo, q, emb, model_id, per_query, &filters)
                 .await
                 .with_context(|| format!("search failed for {q:?}"))?
             {
@@ -1870,11 +1900,12 @@ async fn plan_recipe(
     }
 
     let union: Vec<SearchResult> = pools.iter().flatten().cloned().collect();
-    anyhow::ensure!(
-        !union.is_empty(),
-        "nothing in the library matches the recipe {:?}{within}",
-        use_.recipe.name
-    );
+    if union.is_empty() {
+        return Err(gate.short(format!(
+            "nothing in the library matches the recipe {:?}{within}",
+            use_.recipe.name
+        )));
+    }
     // Fewer cuts when the footage is thin (reel::fit_supply). Merging moves
     // span boundaries, so the sections are assigned again.
     let (spans, hot, section_of) = match &grid {
@@ -1957,11 +1988,12 @@ async fn plan_recipe(
             );
         }
         finish_slots(&repo, model_id, &mut slots, &within).await?;
-        anyhow::ensure!(
-            !slots.is_empty(),
-            "nothing in the library matches the recipe {:?}{within} confidently enough for a reel",
-            use_.recipe.name
-        );
+        if slots.is_empty() {
+            return Err(gate.short(format!(
+                "nothing in the library matches the recipe {:?}{within} confidently enough for a reel",
+                use_.recipe.name
+            )));
+        }
         if slots.len() < spans.len() {
             eprintln!(
                 "The library had {} distinct shot(s){within} for {} span(s); the reel runs {:.1}s.",
@@ -2115,13 +2147,20 @@ pub fn preview_path(output: &Path) -> PathBuf {
 /// in `paths.cache_dir`, with models from `paths.models_cache`, photos from
 /// their originals (from their medium thumbnails in `paths.library_dir`
 /// for a preview) and `engine` (see [`reel::render`], whose notes it
-/// returns).
+/// returns). Slots of referenced originals read the files `repo` finds for
+/// them now ([`resolve_originals`]); an offline one refuses the render.
 pub async fn render_project(
     proj: &ReelProject,
     target: &RenderTarget,
     paths: &eidetic_core::Paths,
+    repo: &AssetsRepo,
     engine: reel::Engine,
 ) -> Result<Vec<String>> {
+    let mut slots = proj.slots.clone();
+    let resolved = resolve_originals(&mut slots, repo).await?;
+    if let Some((i, offline)) = resolved.offline.first() {
+        anyhow::bail!("{}", offline_slot(*i, offline));
+    }
     let (w, h) = (target.width, target.height);
     let fit = reel::Fit::parse(&proj.frame, proj.height > proj.width)?;
     if let Some(track) = &proj.audio {
@@ -2157,7 +2196,7 @@ pub async fn render_project(
             }
         }
     }
-    let slots = proj.slots.clone();
+    let (mut notes, hashes) = (resolved.notes, resolved.hashes);
     let fx = proj.effects.clone();
     let output = target.path.clone();
     let (audio, audio_start, look) = (proj.audio.clone(), proj.audio_start, proj.look);
@@ -2167,7 +2206,7 @@ pub async fn render_project(
     let check = target.before_publish.clone();
     let paths = paths.clone();
     let originals = !target.preview;
-    tokio::task::spawn_blocking(move || {
+    let rendered = tokio::task::spawn_blocking(move || {
         let publish = reel::Publish {
             tag: tag.as_deref(),
             check: check.as_deref(),
@@ -2190,6 +2229,7 @@ pub async fn render_project(
             reel::Photos {
                 library_dir: &paths.library_dir,
                 originals,
+                hashes: &hashes,
             },
             &paths.cache_dir,
             &paths.models_cache,
@@ -2197,7 +2237,188 @@ pub async fn render_project(
         )
     })
     .await
-    .context("render thread panicked")?
+    .context("render thread panicked")??;
+    notes.extend(rendered);
+    Ok(notes)
+}
+
+/// Why slot `i` cannot be rendered or checked: its original is offline.
+fn offline_slot(i: usize, offline: &eidetic_db::Offline) -> String {
+    format!(
+        "slot {}: {offline} (asset {}); mount the root and run `eidetic rescan`, or swap the slot",
+        i + 1,
+        offline.asset
+    )
+}
+
+/// The slots' originals as they can be read now (ADR-0016), from
+/// [`resolve_originals`].
+#[derive(Debug, Default)]
+pub struct Resolved {
+    /// A slot whose original was found at a new path.
+    pub notes: Vec<String>,
+    /// Slots (0-based) whose original cannot be read now; they keep their
+    /// source.
+    pub offline: Vec<(usize, eidetic_db::Offline)>,
+    /// The content hash of every slot's asset still in the library, which
+    /// names its thumbnails.
+    pub hashes: std::collections::HashMap<eidetic_core::AssetId, eidetic_core::Sha256>,
+}
+
+/// Point each slot of a referenced asset at the file that holds its bytes
+/// now ([`eidetic_db::RootsRepo::originals`]: a present location whose file
+/// still has the size and mtime it was hashed at), noting a slot whose file
+/// moved. A slot with no such file is listed offline and keeps its source.
+/// Copy slots, and slots whose asset has gone, are left as they are; only
+/// the roots of referenced slots are probed.
+pub async fn resolve_originals(slots: &mut [Slot], repo: &AssetsRepo) -> Result<Resolved> {
+    let mut out = Resolved::default();
+    let mut referenced = Vec::new();
+    for slot in slots.iter() {
+        if out.hashes.contains_key(&slot.asset) {
+            continue;
+        }
+        if let Some(asset) = repo
+            .fetch_by_id(slot.asset)
+            .await
+            .context("look up a slot's asset")?
+        {
+            if asset.referenced {
+                referenced.push(slot.asset);
+            }
+            out.hashes.insert(slot.asset, asset.hash);
+        }
+    }
+    if referenced.is_empty() {
+        return Ok(out);
+    }
+    let roots = repo.roots();
+    let snapshot = roots.snapshot_for(&referenced).await?;
+    let found = roots.originals(&referenced, &snapshot).await?;
+    for (i, slot) in slots.iter_mut().enumerate() {
+        match found.get(&slot.asset) {
+            Some(eidetic_db::Original::Path(path)) if *path != slot.source => {
+                out.notes.push(format!(
+                    "slot {}: its original is now at {} (was {})",
+                    i + 1,
+                    path.display(),
+                    slot.source.display()
+                ));
+                slot.source = path.clone();
+            }
+            Some(eidetic_db::Original::Offline(offline)) => {
+                out.offline.push((i, offline.clone()));
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+/// What a plan or a swap leaves out because its original cannot be read
+/// now (ADR-0016): referenced assets with no present location, kept out of
+/// every search, and hits whose file changed since the last rescan, dropped
+/// once found. Every kept hit's `storage_path` names the file it is read
+/// from. A copy library has nothing to leave out and probes nothing.
+pub(crate) struct OfflineGate {
+    roots: eidetic_db::RootsRepo,
+    snapshot: eidetic_db::Snapshot,
+    excluded: std::collections::HashSet<eidetic_core::AssetId>,
+    dropped: std::collections::HashSet<eidetic_core::AssetId>,
+}
+
+impl OfflineGate {
+    pub(crate) async fn new(repo: &AssetsRepo) -> Result<Self> {
+        let roots = repo.roots();
+        let snapshot = roots.snapshot().await?;
+        let excluded = roots.offline_ids(&snapshot).await?;
+        Ok(Self {
+            roots,
+            snapshot,
+            excluded,
+            dropped: Default::default(),
+        })
+    }
+
+    /// `filters` that also keep the offline assets out.
+    pub(crate) fn filters(
+        &self,
+        mut filters: eidetic_db::SearchFilters,
+    ) -> eidetic_db::SearchFilters {
+        filters.exclude = self.excluded.clone();
+        filters
+    }
+
+    /// `repo.search` under `filters` (from [`Self::filters`]), each hit read
+    /// from where its original is now; a hit whose file cannot be read is
+    /// dropped and counted.
+    pub(crate) async fn search(
+        &mut self,
+        repo: &AssetsRepo,
+        text: &str,
+        emb: &[f32],
+        model_id: &str,
+        limit: u32,
+        filters: &eidetic_db::SearchFilters,
+    ) -> Result<Vec<SearchResult>> {
+        let hits = repo.search(text, emb, model_id, limit, filters).await?;
+        if self.snapshot.roots().is_empty() {
+            return Ok(hits);
+        }
+        let ids: Vec<_> = hits.iter().map(|h| h.id).collect();
+        let found = self.roots.originals(&ids, &self.snapshot).await?;
+        Ok(hits
+            .into_iter()
+            .filter_map(|mut hit| match found.get(&hit.id) {
+                Some(eidetic_db::Original::Path(path)) => {
+                    hit.storage_path = path.clone();
+                    Some(hit)
+                }
+                Some(eidetic_db::Original::Offline(_)) => {
+                    self.dropped.insert(hit.id);
+                    None
+                }
+                None => Some(hit),
+            })
+            .collect())
+    }
+
+    /// `N offline asset(s) left out (…)`, or None when none were.
+    pub(crate) fn note(&self) -> Option<String> {
+        let n = self.excluded.len() + self.dropped.len();
+        if n == 0 {
+            return None;
+        }
+        let roots: Vec<String> = self
+            .snapshot
+            .unavailable()
+            .map(|r| r.path.display().to_string())
+            .collect();
+        let changed = self.dropped.len();
+        let mut why = Vec::new();
+        if !roots.is_empty() {
+            why.push(format!("roots not available: {}", roots.join(", ")));
+        }
+        if changed > 0 {
+            why.push(format!("{changed} changed since the last rescan"));
+        }
+        if why.is_empty() {
+            why.push("not found by the last rescan".into());
+        }
+        Some(format!(
+            "{n} offline asset(s) left out ({}); mount the roots and run `eidetic rescan` to use them",
+            why.join("; ")
+        ))
+    }
+
+    /// `message` as an error, with the note when something was left out:
+    /// for the plans that came up short of footage.
+    pub(crate) fn short(&self, message: String) -> anyhow::Error {
+        match self.note() {
+            Some(note) => anyhow::anyhow!("{message}; {note}"),
+            None => anyhow::anyhow!("{message}"),
+        }
+    }
 }
 
 /// Scene boundaries per video hit, so cuts snap to shots. Missing detection
@@ -3040,7 +3261,9 @@ async fn resolve_clip(
 /// names ([`resolve_clip`]) from `start`, keeping the slot's length and
 /// joint, framed and stood upright as a planned shot is, with score 0
 /// (placed by hand). Refused, with the numbers, when the slot's length does
-/// not fit in the clip from `start`. Returns the slot and the scope note.
+/// not fit in the clip from `start`, and when the clip is a referenced
+/// original that cannot be read now (ADR-0016); one that can is read where
+/// its file is now. Returns the slot, the scope note and the clip's hash.
 async fn exact_slot(
     proj: &ReelProject,
     i: usize,
@@ -3049,10 +3272,24 @@ async fn exact_slot(
     config: &Config,
     repo: &AssetsRepo,
     model_id: &str,
-) -> Result<(Slot, Option<String>)> {
+) -> Result<(Slot, Option<String>, eidetic_core::Sha256)> {
     let n = i + 1;
     let old = &proj.slots[i];
-    let (d, note) = resolve_clip(repo, &proj.scope, n, needle, start.is_some()).await?;
+    let (mut d, note) = resolve_clip(repo, &proj.scope, n, needle, start.is_some()).await?;
+    if d.referenced {
+        let roots = repo.roots();
+        let snapshot = roots.snapshot_for(&[d.id]).await?;
+        match roots.originals(&[d.id], &snapshot).await?.remove(&d.id) {
+            Some(eidetic_db::Original::Path(path)) => d.storage_path = path,
+            Some(eidetic_db::Original::Offline(offline)) => anyhow::bail!(
+                "swap {n}: {} {offline}; mount the root and run `eidetic rescan`, or name \
+                 another clip; nothing was changed",
+                d.original_filename
+            ),
+            None => {}
+        }
+    }
+    let hash = d.hash.clone();
     let name = d.original_filename.clone();
     let mime = d.mime_type.clone().unwrap_or_default();
     let span = old.duration;
@@ -3088,7 +3325,7 @@ async fn exact_slot(
     probe_geometry(std::slice::from_mut(&mut slot)).await?;
     let signals = load_signals(repo, model_id, &[reel::MomentRef::of_slot(&slot)]).await?;
     stand_upright(std::slice::from_mut(&mut slot), &signals);
-    Ok((slot, note))
+    Ok((slot, note, hash))
 }
 
 /// Move video slot `i`'s in-point to `start`, changing nothing else: the
@@ -3159,7 +3396,12 @@ pub(crate) async fn edit_for_save(
 /// that names its medium thumbnail (a project saved before renders read
 /// originals) back at its original, looked up by its asset, with a note;
 /// an effect that draws a cutout on such a slot is checked again, and names
-/// every slot saved without its original filename.
+/// every slot saved without its original filename. Slots of
+/// referenced originals are pointed at where their files are now
+/// ([`resolve_originals`]); an offline slot is a note, unless an op has to
+/// read its footage (a video retime, a cutout check), which is refused.
+/// Swaps never pick an offline asset ([`OfflineGate`]), and an exact swap
+/// refuses an offline clip.
 pub async fn apply_ops(
     proj: &mut ReelProject,
     ops: &[EditOp],
@@ -3371,6 +3613,34 @@ pub async fn apply_ops(
         );
     }
 
+    // Slots of referenced originals read their files where they are now; a
+    // slot whose original is offline keeps its footage and is noted, and an
+    // op that has to read that footage is refused below.
+    let repo = AssetsRepo::new(
+        eidetic_db::connect(config)
+            .await
+            .context("failed to connect to database")?,
+    );
+    let resolved = resolve_originals(&mut proj.slots, &repo).await?;
+    notes.extend(resolved.notes);
+    let offline: HashMap<usize, eidetic_db::Offline> = resolved.offline.into_iter().collect();
+    let mut hashes = resolved.hashes;
+    // A slip keeps the slot's own (offline) clip; only a swap to other
+    // footage takes an offline slot out of the edit's way.
+    let swapped: HashSet<usize> = swaps
+        .iter()
+        .filter(|(_, to)| !matches!(to, SwapTo::Slip(_)))
+        .map(|(i, _)| *i)
+        .collect();
+    for (i, o) in &offline {
+        if !swapped.contains(i) && !drops.contains(i) {
+            notes.push(format!(
+                "slot {}: {o}; it renders once its original is back (or swap the slot)",
+                i + 1
+            ));
+        }
+    }
+
     // Photo slots of a project saved before renders read originals, which
     // name the photo's medium thumbnail: each is pointed back at its
     // original below, which changes the footage its effects are checked on.
@@ -3401,12 +3671,25 @@ pub async fn apply_ops(
 
     // Media length of every retimed video, probed off the async executor
     // because ffprobe blocks. A slot an exact swap or a slip moves is left
-    // out: its swap checks the new length against the clip it ends on.
+    // out: its swap checks the new length against the clip it ends on. An
+    // offline video cannot be measured.
     let placed: HashSet<usize> = swaps
         .iter()
         .filter(|(_, to)| !matches!(to, SwapTo::Query(_)))
         .map(|(i, _)| *i)
         .collect();
+    for (i, _) in &retimes {
+        if proj.slots[*i].kind == reel::SlotKind::Video
+            && !placed.contains(i)
+            && let Some(o) = offline.get(i)
+        {
+            anyhow::bail!(
+                "retime {}: {}; nothing was changed",
+                i + 1,
+                offline_slot(*i, o)
+            );
+        }
+    }
     let to_probe: Vec<(usize, PathBuf)> = retimes
         .iter()
         .filter(|(i, _)| proj.slots[*i].kind == reel::SlotKind::Video && !placed.contains(i))
@@ -3512,23 +3795,12 @@ pub async fn apply_ops(
     // a photo's original needs the library too, as does naming a slot saved
     // without its filename, when there is a library to ask.
     let reannotate = retimed_video || !swaps.is_empty();
-    let unnamed = proj.slots.iter().any(|s| s.filename.is_none()) && config.database_path.exists();
-    let repo = if reannotate || !legacy.is_empty() || unnamed {
-        Some(AssetsRepo::new(
-            eidetic_db::connect(config)
-                .await
-                .context("failed to connect to database")?,
-        ))
-    } else {
-        None
-    };
     // Before the swaps, so every message about a slot's clip names it by
     // its filename rather than its storage path.
-    if let Some(repo) = &repo {
-        name_slots(repo, &mut proj.slots).await?;
-    }
+    name_slots(&repo, &mut proj.slots).await?;
 
-    if let Some(repo) = repo.as_ref().filter(|_| !swaps.is_empty()) {
+    if !swaps.is_empty() {
+        let repo = &repo;
         let queries: Vec<String> = swaps
             .iter()
             .filter_map(|(_, to)| match to {
@@ -3553,15 +3825,20 @@ pub async fn apply_ops(
 
         let mut used: std::collections::HashSet<eidetic_core::AssetId> =
             proj.slots.iter().map(|s| s.asset).collect();
-        let (filters, within) = (proj.scope.filters(None, None), proj.scope.within());
+        let mut gate = OfflineGate::new(repo).await?;
+        let (filters, within) = (
+            gate.filters(proj.scope.filters(None, None)),
+            proj.scope.within(),
+        );
 
         for (i, to) in &swaps {
             let query = match to {
                 SwapTo::Query(q) => q,
                 SwapTo::Clip { needle, start } => {
-                    let (slot, note) =
+                    let (slot, note, hash) =
                         exact_slot(proj, *i, needle, *start, config, repo, model_id).await?;
                     notes.extend(note);
+                    hashes.insert(slot.asset, hash);
                     let old = &proj.slots[*i];
                     eprintln!("slot {}: {} -> {}", i + 1, old.describe(), slot.describe());
                     used.insert(slot.asset);
@@ -3576,8 +3853,8 @@ pub async fn apply_ops(
             let emb = embs
                 .next()
                 .expect("one embedding per query swap, in the same order");
-            let hits = repo
-                .search(query, &emb, model_id, 20, &filters)
+            let hits = gate
+                .search(repo, query, &emb, model_id, 20, &filters)
                 .await
                 .context("swap search failed")?;
             // Near-duplicate screening compares each hit's matched moment
@@ -3601,7 +3878,10 @@ pub async fn apply_ops(
             let hit = choose_swap(&hits, &used, &other_moments, replaced, &signals, |h| {
                 reel::sharp_enough(h, &lib, reel::MIN_SHARPNESS)
             })
-            .with_context(|| format!("nothing in the library matches {query:?}{within}"))?;
+            .ok_or_else(|| {
+                gate.short(format!("nothing in the library matches {query:?}{within}"))
+            })?;
+            hashes.insert(hit.id, hit.hash.clone());
             let scenes = fetch_scenes(repo, std::slice::from_ref(hit)).await?;
             let focus = framing_focus(config, repo, std::slice::from_ref(hit)).await?;
             let old = &proj.slots[*i];
@@ -3631,36 +3911,34 @@ pub async fn apply_ops(
     // asset that has gone, or whose hash is not the thumbnail's, keeps the
     // thumbnail.
     legacy.retain(|&i| reel::legacy_thumbnail(&proj.slots[i].source).is_some());
-    if let Some(repo) = &repo {
-        for i in legacy {
-            let slot = &mut proj.slots[i];
-            let Some(asset) = repo
-                .fetch_by_id(slot.asset)
-                .await
-                .context("look up a photo's original")?
-            else {
-                continue;
-            };
-            if reel::legacy_thumbnail(&slot.source) != Some(asset.hash) {
-                continue;
-            }
-            notes.push(format!(
-                "slot {}: renders from its original {} (the project named its medium thumbnail)",
-                i + 1,
-                asset.storage_path.display()
-            ));
-            slot.source = asset.storage_path;
-            probe_geometry(std::slice::from_mut(slot)).await?;
+    for i in legacy {
+        let slot = &mut proj.slots[i];
+        let Some(asset) = repo
+            .fetch_by_id(slot.asset)
+            .await
+            .context("look up a photo's original")?
+        else {
+            continue;
+        };
+        if reel::legacy_thumbnail(&slot.source) != Some(asset.hash) {
+            continue;
         }
+        notes.push(format!(
+            "slot {}: renders from its original {} (the project named its medium thumbnail)",
+            i + 1,
+            asset.storage_path.display()
+        ));
+        slot.source = asset.storage_path;
+        probe_geometry(std::slice::from_mut(slot)).await?;
     }
 
     // Every slot is re-annotated, pinned ones included: their footage is
     // untouched, but what repeats them (and, after a retime, the moment
     // their motion describes) may have changed.
-    if let Some(repo) = repo.as_ref().filter(|_| reannotate) {
+    if reannotate {
         let (model_id, _dim) =
             eidetic_ml::active_model().context("failed to resolve the active embedding model")?;
-        let signals = load_signals(repo, model_id, &slot_keys(&proj.slots)).await?;
+        let signals = load_signals(&repo, model_id, &slot_keys(&proj.slots)).await?;
         reel::annotate(&mut proj.slots, &signals);
     }
     // Screening never steers an exact pick or a slip, so say when one
@@ -3721,7 +3999,17 @@ pub async fn apply_ops(
         &spans,
     )
     .map_err(|e| anyhow::anyhow!("{e}; nothing was changed"))?;
-    check_cutouts(proj, config, &order, sampled).await?;
+    // A cutout check reads the slot's footage, which an offline slot that
+    // was not swapped away does not have.
+    for (old, op) in &sampled {
+        if !swapped.contains(old)
+            && !drops.contains(old)
+            && let Some(o) = offline.get(old)
+        {
+            anyhow::bail!("{op}: {}; nothing was changed", offline_slot(*old, o));
+        }
+    }
+    check_cutouts(proj, config, &order, sampled, hashes).await?;
     proj.modified = Utc::now();
     Ok(notes)
 }
@@ -3762,6 +4050,7 @@ async fn check_cutouts(
     config: &Config,
     order: &[usize],
     sampled: Vec<(usize, String)>,
+    hashes: std::collections::HashMap<eidetic_core::AssetId, eidetic_core::Sha256>,
 ) -> Result<()> {
     let fit = reel::Fit::parse(&proj.frame, proj.height > proj.width)?;
     reel::require_cover(&proj.slots, &proj.effects, fit)
@@ -3786,7 +4075,10 @@ async fn check_cutouts(
             eidetic_ml::matte::PersonMatte::load(&paths.models_cache, eidetic_ml::Fetch::Download)
                 .context("load the person-matte model")?,
         );
-        let mut inputs = CheckInputs::default();
+        let mut inputs = CheckInputs {
+            hashes,
+            ..Default::default()
+        };
         for (k, i) in effects::cutout_uses(&fx) {
             let Some(op) = ops.get(&i) else { continue };
             let m = held
@@ -4303,9 +4595,10 @@ pub(crate) mod tests {
 
     // -- apply_ops -----------------------------------------------------------
     //
-    // None of these swap successfully, so no model or database is touched:
-    // the config points into an empty temp dir, and a swap that got as far
-    // as loading SigLIP would fail loudly rather than download anything.
+    // None of these swap successfully, so no model is touched: the config
+    // points into an empty temp dir (the edit opens an empty database
+    // there), and a swap that got as far as loading SigLIP would fail loudly
+    // rather than download anything.
 
     pub(crate) fn config(dir: &Path) -> Config {
         Config {
@@ -6694,6 +6987,7 @@ pub(crate) mod tests {
     fn result(score: f32) -> SearchResult {
         SearchResult {
             id: AssetId::new(),
+            hash: eidetic_core::Sha256::from_hex(&"00".repeat(32)).unwrap(),
             storage_path: PathBuf::from("/x"),
             score,
             frame_ts: None,
@@ -8796,5 +9090,300 @@ pub(crate) mod tests {
         .unwrap();
         assert_eq!(assets(&p), vec![other, target]);
         assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    /// Insert a referenced asset for `file` (`rel` inside `root`), embedded
+    /// as `vector` under the active model.
+    async fn referenced(
+        repo: &AssetsRepo,
+        root: &eidetic_db::Root,
+        rel: &str,
+        mime: &str,
+        place: &str,
+        vector: [f32; 2],
+    ) -> AssetId {
+        let file = root.path.join(rel);
+        let (size, mtime_ns) =
+            eidetic_core::roots::stamp(&std::fs::metadata(&file).expect("the fixture file exists"));
+        let hash = eidetic_ingest::hash_file(&file).unwrap().to_string();
+        let asset = eidetic_db::NewAsset {
+            date_taken: Some(day("2025-03-20").and_hms_opt(12, 0, 0).unwrap().and_utc()),
+            place: Some(place.into()),
+            duration_secs: mime.starts_with("video/").then_some(20.0),
+            ..new_asset(hash, file, mime)
+        };
+        let location = eidetic_db::NewLocation {
+            root: root.id,
+            rel: rel.into(),
+            size,
+            mtime_ns,
+        };
+        let id = match repo.insert_referenced(asset, &location).await.unwrap() {
+            eidetic_db::InsertOutcome::Inserted(id) => id,
+            eidetic_db::InsertOutcome::Existing(_) => panic!("fixture bytes are unique"),
+        };
+        let (model_id, _) = eidetic_ml::active_model().unwrap();
+        if mime.starts_with("video/") {
+            let frame = eidetic_db::NewFrame {
+                ts_secs: 5.0,
+                vector: vector.to_vec(),
+                motion: None,
+                sideways: None,
+            };
+            repo.store_frame_embeddings(id, &[frame], model_id)
+                .await
+                .unwrap();
+        } else {
+            repo.store_embedding(id, &vector, model_id).await.unwrap();
+        }
+        id
+    }
+
+    /// With its root mounted, a hit whose file changed since the last rescan
+    /// is dropped and counted as changed, a kept hit names the file it is
+    /// read from, and a slot whose original is gone from the path it names
+    /// is pointed at another present copy, with a note.
+    #[tokio::test]
+    async fn changed_hits_are_dropped_and_slots_follow_a_present_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let mounted = dir.path().join("photos");
+        std::fs::create_dir_all(&mounted).unwrap();
+        std::fs::write(mounted.join("edited.jpg"), b"edited photo bytes").unwrap();
+        std::fs::write(mounted.join("a.jpg"), b"twin photo bytes").unwrap();
+        std::fs::write(mounted.join("b.jpg"), b"twin photo bytes").unwrap();
+        let repo = AssetsRepo::new(eidetic_db::connect(&config).await.unwrap());
+        let roots = repo.roots();
+        let (root, _) = roots
+            .upsert_root(
+                &std::fs::canonicalize(&mounted).unwrap(),
+                eidetic_db::ExcludeChange::Keep,
+            )
+            .await
+            .unwrap();
+        let edited = referenced(&repo, &root, "edited.jpg", "image/jpeg", "Goa", [1.0, 0.0]).await;
+        let twin = referenced(&repo, &root, "a.jpg", "image/jpeg", "Goa", [0.9, 0.436]).await;
+        let (size, mtime_ns) =
+            eidetic_core::roots::stamp(&std::fs::metadata(mounted.join("b.jpg")).unwrap());
+        roots
+            .add_location(
+                twin,
+                &eidetic_db::NewLocation {
+                    root: root.id,
+                    rel: "b.jpg".into(),
+                    size,
+                    mtime_ns,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Edited to another length, and one copy deleted, with no rescan.
+        std::fs::write(mounted.join("edited.jpg"), b"the photo after an edit").unwrap();
+        std::fs::remove_file(mounted.join("a.jpg")).unwrap();
+
+        let (model_id, _) = eidetic_ml::active_model().unwrap();
+        let mut gate = OfflineGate::new(&repo).await.unwrap();
+        let filters = gate.filters(eidetic_db::SearchFilters::default());
+        let hits = gate
+            .search(&repo, "", &[1.0, 0.0], model_id, 10, &filters)
+            .await
+            .unwrap();
+        let got: Vec<_> = hits
+            .iter()
+            .map(|h| (h.id, h.storage_path.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![(twin, root.path.join("b.jpg"))],
+            "{edited} is dropped"
+        );
+        let note = gate.note().expect("a note");
+        assert!(
+            note.contains("1 offline asset(s) left out")
+                && note.contains("1 changed since the last rescan"),
+            "{note}"
+        );
+
+        let mut slots = four().slots;
+        slots.truncate(1);
+        slots[0].asset = twin;
+        slots[0].source = root.path.join("a.jpg");
+        let resolved = resolve_originals(&mut slots, &repo).await.unwrap();
+        assert_eq!(slots[0].source, root.path.join("b.jpg"));
+        assert!(resolved.offline.is_empty(), "{:?}", resolved.offline);
+        assert!(
+            resolved
+                .notes
+                .iter()
+                .any(|n| n.starts_with("slot 1: its original is now at")),
+            "{:?}",
+            resolved.notes
+        );
+    }
+
+    /// A referenced asset that scores best is planned while its root is
+    /// mounted. With the root gone it is never planned or swapped in, the
+    /// plan notes how many assets were left out (and so does the error of a
+    /// plan left with no footage), and an edit that has to read its footage,
+    /// or a render, is refused as offline. A copy asset that also has a
+    /// location on the gone root is not offline and is still planned.
+    #[tokio::test]
+    async fn offline_originals_are_left_out_of_plans_swaps_and_renders() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let ids = library(
+            &config,
+            &[
+                photo_at("c1.jpg", "2025-03-02", "Goa", [0.9, 0.436]),
+                photo_at("c2.jpg", "2025-03-15", "Goa", [0.8, 0.6]),
+                photo_at("c3.jpg", "2025-03-31", "Goa", [0.6, 0.8]),
+            ],
+        )
+        .await;
+        let mounted = dir.path().join("photos");
+        std::fs::create_dir_all(&mounted).unwrap();
+        std::fs::write(mounted.join("best.jpg"), b"best photo bytes").unwrap();
+        std::fs::write(mounted.join("clip.mp4"), b"clip bytes").unwrap();
+        std::fs::write(mounted.join("twin.jpg"), b"twin bytes").unwrap();
+        let repo = AssetsRepo::new(eidetic_db::connect(&config).await.unwrap());
+        let roots = repo.roots();
+        let (root, _) = roots
+            .upsert_root(
+                &std::fs::canonicalize(&mounted).unwrap(),
+                eidetic_db::ExcludeChange::Keep,
+            )
+            .await
+            .unwrap();
+        let best = referenced(&repo, &root, "best.jpg", "image/jpeg", "Hampi", [1.0, 0.0]).await;
+        let clip = referenced(&repo, &root, "clip.mp4", "video/mp4", "Hampi", [0.0, 1.0]).await;
+        // The copy asset c1 also has its bytes on the root.
+        let (size, mtime_ns) =
+            eidetic_core::roots::stamp(&std::fs::metadata(mounted.join("twin.jpg")).unwrap());
+        roots
+            .add_location(
+                ids[0],
+                &eidetic_db::NewLocation {
+                    root: root.id,
+                    rel: "twin.jpg".into(),
+                    size,
+                    mtime_ns,
+                },
+            )
+            .await
+            .unwrap();
+        let embed = fixed_embedder([1.0, 0.0]);
+        let plan = |scope: Scope| {
+            let (s, config, embed) = (spec(dir.path(), scope, None, 9.0), &config, &embed);
+            async move { plan_projects(&s, config, embed).await }
+        };
+
+        let planned = plan(Scope::default()).await.unwrap();
+        assert_eq!(planned[0].0.slots[0].asset, best, "mounted, it ranks first");
+        assert!(
+            planned[0].1.iter().all(|n| !n.contains("offline")),
+            "{:?}",
+            planned[0].1
+        );
+
+        std::fs::rename(&mounted, dir.path().join("unplugged")).unwrap();
+        let offline_ids = roots
+            .offline_ids(&roots.snapshot().await.unwrap())
+            .await
+            .unwrap();
+        assert_eq!(offline_ids, [best, clip].into_iter().collect());
+
+        let planned = plan(Scope::default()).await.unwrap();
+        let (p, notes) = &planned[0];
+        assert!(!assets(p).contains(&best), "{:?}", assets(p));
+        assert!(
+            assets(p).contains(&ids[0]),
+            "the copy asset is still planned"
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("2 offline asset(s) left out")
+                    && n.contains(&root.path.display().to_string())),
+            "{notes:?}"
+        );
+
+        // Only offline assets are in this scope: the plan has no footage,
+        // and its error says why.
+        let hampi = Scope {
+            place: Some("Hampi".into()),
+            ..Scope::default()
+        };
+        let err = plan(hampi).await.unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("nothing in the library matches"), "{err}");
+        assert!(err.contains("2 offline asset(s) left out"), "{err}");
+
+        // A swap never brings an offline asset in.
+        let mut swapped = four();
+        swapped.slots.truncate(2);
+        swapped.slots[0].asset = ids[1];
+        swapped.slots[1].asset = ids[2];
+        let ops: Vec<EditOp> =
+            serde_json::from_value(serde_json::json!([{"op": "swap", "slot": 1, "query": "x"}]))
+                .unwrap();
+        apply_ops(&mut swapped, &ops, &config, &embed)
+            .await
+            .unwrap();
+        assert_eq!(swapped.slots[0].asset, ids[0], "{:?}", assets(&swapped));
+
+        // Retiming an offline video has to measure it: refused, unchanged.
+        let mut cut = four();
+        cut.slots.truncate(2);
+        cut.slots[0].asset = clip;
+        cut.slots[0].kind = SlotKind::Video;
+        cut.slots[0].source = root.path.join("clip.mp4");
+        cut.slots[1].asset = ids[1];
+        let ops: Vec<EditOp> =
+            serde_json::from_value(serde_json::json!([{"op": "retime", "slot": 1, "secs": 1.5}]))
+                .unwrap();
+        let err = apply_ops(&mut cut, &ops, &config, &no_model())
+            .await
+            .unwrap_err();
+        assert_eq!(cut.slots[0].duration, 2.0, "a refused edit changes nothing");
+        let err = format!("{err:#}");
+        assert!(err.contains("offline:"), "{err}");
+        assert!(err.contains(&root.path.display().to_string()), "{err}");
+
+        // An edit that does not read it keeps the slot, with a note.
+        let ops: Vec<EditOp> =
+            serde_json::from_value(serde_json::json!([{"op": "pin", "slot": 1}])).unwrap();
+        let notes = apply_ops(&mut cut, &ops, &config, &no_model())
+            .await
+            .unwrap();
+        assert!(
+            notes.iter().any(|n| n.contains("slot 1: offline:")),
+            "{notes:?}"
+        );
+        assert_eq!(cut.slots[0].asset, clip);
+
+        // An exact swap that names an offline clip is refused, unchanged.
+        let ops: Vec<EditOp> = serde_json::from_value(serde_json::json!([
+            {"op": "swap", "slot": 2, "asset": best.to_string()}
+        ]))
+        .unwrap();
+        let err = apply_ops(&mut cut, &ops, &config, &no_model())
+            .await
+            .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("swap 2:") && err.contains("offline:"), "{err}");
+        assert_eq!(cut.slots[1].asset, ids[1], "a refused swap changes nothing");
+
+        // A render is refused before anything is read.
+        let err = render_project(
+            &cut,
+            &cut.render_target(false),
+            &config.paths,
+            &repo,
+            reel::Engine::Ffmpeg,
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("slot 1: offline:"), "{err:#}");
     }
 }

@@ -38,9 +38,12 @@ pub(crate) async fn index(
         .await
         .map_err(ServerError::DbFailed)?;
 
+    let ids: Vec<_> = recent.iter().map(|r| r.id).collect();
+    let offline = offline_among(&state, &ids).await?;
     let tiles: Vec<GridTile> = recent
         .into_iter()
         .map(|r| GridTile {
+            offline: offline.contains_key(&r.id),
             id: r.id,
             hash: r.hash,
             alt: r.original_filename,
@@ -89,28 +92,24 @@ pub(crate) async fn search(
         .await
         .map_err(ServerError::DbFailed)?;
 
-    // SearchResult carries storage_path (CAS-shaped) but no hash. The CAS
-    // filename's stem IS the hash hex; derive it from there. If the path
-    // shape is somehow weird, fall back to a zero hash and the tile will
-    // show a broken-image icon (404 from /thumbs/m/<bogus>).
+    let ids: Vec<_> = results.iter().map(|r| r.id).collect();
+    let offline = offline_among(&state, &ids).await?;
     let tiles: Vec<GridTile> = results
         .into_iter()
         .map(|r| {
-            let hash = hash_from_path(&r.storage_path)
-                .and_then(|hex| eidetic_core::Sha256::from_hex(&hex))
-                .unwrap_or_else(|| eidetic_core::Sha256::from_bytes([0u8; 32]));
             // Search results are always embedded, which means mime is image/*.
             // Use empty string as a safe default if it's somehow None; the
             // grid will fall through to the placeholder branch.
             let mime_type = r.mime_type.unwrap_or_default();
             GridTile {
                 id: r.id,
-                hash,
+                hash: r.hash,
                 alt: query_text.clone(),
                 score: Some(r.score),
                 mime_type,
                 thumbnails_generated: r.thumbnails_generated,
                 file_size: r.file_size,
+                offline: offline.contains_key(&r.id),
             }
         })
         .collect();
@@ -150,10 +149,47 @@ pub(crate) async fn embed_query(state: &AppState, text: &str) -> Result<Vec<f32>
         .map_err(ServerError::EmbedFailed)
 }
 
-pub(crate) fn hash_from_path(p: &std::path::Path) -> Option<String> {
-    p.file_stem()
-        .and_then(|s| s.to_str())
-        .map(|s| s.to_string())
+/// Where to read asset `id`'s original now: its stored path for a copy (no
+/// root is probed), else a present location whose file still matches what
+/// was hashed. An offline original is [`ServerError::Offline`].
+pub(crate) async fn original(
+    state: &AppState,
+    id: eidetic_core::AssetId,
+) -> Result<std::path::PathBuf, ServerError> {
+    let roots = state.repo.roots();
+    let snapshot = roots
+        .snapshot_for(&[id])
+        .await
+        .map_err(ServerError::DbFailed)?;
+    match roots
+        .originals(&[id], &snapshot)
+        .await
+        .map_err(ServerError::DbFailed)?
+        .remove(&id)
+    {
+        Some(eidetic_db::Original::Path(path)) => Ok(path),
+        Some(eidetic_db::Original::Offline(offline)) => {
+            Err(ServerError::Offline(offline.to_string()))
+        }
+        None => Err(ServerError::NotFound(format!("asset {id}"))),
+    }
+}
+
+/// The referenced assets among `ids` whose originals are offline, judged
+/// from the database alone; only their roots are probed.
+pub(crate) async fn offline_among(
+    state: &AppState,
+    ids: &[eidetic_core::AssetId],
+) -> Result<std::collections::HashMap<eidetic_core::AssetId, eidetic_db::Offline>, ServerError> {
+    let roots = state.repo.roots();
+    let snapshot = roots
+        .snapshot_for(ids)
+        .await
+        .map_err(ServerError::DbFailed)?;
+    roots
+        .offline(ids, &snapshot)
+        .await
+        .map_err(ServerError::DbFailed)
 }
 
 /// Where a video's `<video>` source is, by the codec policy: the original
@@ -247,8 +283,17 @@ pub(crate) async fn asset_detail(
         })
         .collect();
 
+    let offline = offline_among(&state, &[asset_id]).await?.remove(&asset_id);
     let title = detail.original_filename;
-    let body = html! { (detail_page(&view, &people)) };
+    let body = html! {
+        @if let Some(offline) = offline {
+            p class="offline-notice" {
+                "The original cannot be opened now (" (offline.to_string()) "). Thumbnails and \
+                 metadata are kept; mount the root and run \u{60}eidetic rescan\u{60}."
+            }
+        }
+        (detail_page(&view, &people))
+    };
     Ok(Html(layout(&title, body).into_string()))
 }
 
@@ -280,10 +325,8 @@ pub(crate) async fn asset_raw(
         .and_then(|m| m.parse().ok())
         .unwrap_or(mime::APPLICATION_OCTET_STREAM);
 
-    let response = match ServeFile::new_with_mime(&detail.storage_path, &mime)
-        .oneshot(req)
-        .await
-    {
+    let path = original(&state, asset_id).await?;
+    let response = match ServeFile::new_with_mime(&path, &mime).oneshot(req).await {
         Ok(response) => response,
         // ServeFile's error type is Infallible: I/O problems come back as
         // error *responses* (404 for a missing file), not as Err.
@@ -389,6 +432,10 @@ pub(crate) async fn face_crop(
         .await
         .map_err(ServerError::DbFailed)?
         .ok_or_else(|| ServerError::NotFound(format!("face {id}")))?;
+    let face = eidetic_db::PersonFace {
+        storage_path: original(&state, face.asset_id).await?,
+        ..face
+    };
 
     // Decode + align is CPU-bound (the original can be a 50 MP photo), so it
     // must not run on the async worker threads.

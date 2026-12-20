@@ -156,6 +156,9 @@ const PENDING_VIDEOS: &str = "FROM assets a \
 #[derive(Clone)]
 pub struct SearchResult {
     pub id: AssetId,
+    /// The content hash: what the asset's thumbnails are named by, whatever
+    /// its storage path looks like.
+    pub hash: eidetic_core::Sha256,
     pub storage_path: PathBuf,
     pub score: f32,
     /// For videos: the timestamp (seconds) of the best-matching sampled
@@ -183,6 +186,7 @@ impl From<AssetDetail> for SearchResult {
     fn from(d: AssetDetail) -> Self {
         SearchResult {
             id: d.id,
+            hash: d.hash,
             storage_path: d.storage_path,
             score: 0.0,
             frame_ts: None,
@@ -209,6 +213,13 @@ pub struct RemovalManifest {
     pub storage_path: PathBuf,
     pub playback_path: Option<PathBuf>,
     pub face_ids: Vec<eidetic_core::FaceId>,
+    /// The original is referenced in place (ADR-0016), so `rm` must not
+    /// delete `storage_path`.
+    pub referenced: bool,
+    /// Every file inside a library root known to hold the asset's bytes,
+    /// as (root directory, file), whatever the asset's mode: `rm` leaves
+    /// them all in place and says where they are.
+    pub locations: Vec<(PathBuf, PathBuf)>,
 }
 
 /// Structured search filters combined with semantic ranking (v0.7.1).
@@ -225,9 +236,14 @@ pub struct SearchFilters {
     pub place: Option<String>,
     /// "image" or "video".
     pub kind: Option<String>,
+    /// Assets never to return, however well they rank (the reel planner's
+    /// offline originals). Not a SQL filter: ranking skips them, so a page
+    /// still fills from the rest.
+    pub exclude: std::collections::HashSet<AssetId>,
 }
 
 impl SearchFilters {
+    /// No SQL filter is set; [`Self::exclude`] is not one.
     pub fn is_empty(&self) -> bool {
         self.person.is_none()
             && self.after.is_none()
@@ -314,6 +330,9 @@ pub struct AssetDetail {
     /// (goals-v0.5.md #1). None = original is already playable, or the
     /// transcode backfill hasn't run.
     pub playback_path: Option<PathBuf>,
+    /// The original is referenced in place inside a library root (ADR-0016)
+    /// rather than copied into the library.
+    pub referenced: bool,
 }
 
 /// One sampled video frame to persist: where it was sampled, its embedding,
@@ -408,17 +427,17 @@ fn group_backlog(rows: Vec<(String, String, Option<f64>, f64)>) -> Vec<FrameBack
 
 /// UUIDs are stored as lowercase hyphenated TEXT so the database stays
 /// readable from the `sqlite3` CLI.
-fn id_text(id: AssetId) -> String {
+pub(crate) fn id_text(id: AssetId) -> String {
     id.as_uuid().to_string()
 }
 
-fn parse_id(raw: &str) -> AssetId {
+pub(crate) fn parse_id(raw: &str) -> AssetId {
     let uuid = uuid::Uuid::parse_str(raw)
         .expect("id column holds hyphenated UUID text written by id_text()");
     AssetId::from(uuid)
 }
 
-fn parse_hash(raw: &str) -> eidetic_core::Sha256 {
+pub(crate) fn parse_hash(raw: &str) -> eidetic_core::Sha256 {
     eidetic_core::Sha256::from_hex(raw)
         .expect("hash column is 64 lowercase hex chars written by our own code")
 }
@@ -1353,6 +1372,18 @@ impl AssetsRepo {
         limit: u32,
         allowed: Option<&std::collections::HashSet<AssetId>>,
     ) -> crate::Result<Vec<(AssetId, f64, String)>> {
+        self.rank_transcripts(query_text, limit, allowed, &Default::default())
+            .await
+    }
+
+    /// [`Self::search_transcripts`], never returning an asset in `exclude`.
+    async fn rank_transcripts(
+        &self,
+        query_text: &str,
+        limit: u32,
+        allowed: Option<&std::collections::HashSet<AssetId>>,
+        exclude: &std::collections::HashSet<AssetId>,
+    ) -> crate::Result<Vec<(AssetId, f64, String)>> {
         // FTS5 has its own query syntax; quoting each token neutralises it.
         let fts_query = query_text
             .split_whitespace()
@@ -1394,6 +1425,9 @@ impl AssetsRepo {
                 {
                     continue;
                 }
+                if exclude.contains(&asset) {
+                    continue;
+                }
                 if seen.insert(asset) {
                     out.push((asset, ts, text));
                     if out.len() == limit as usize {
@@ -1428,10 +1462,16 @@ impl AssetsRepo {
 
         let allowed = self.fetch_filtered_ids(filters).await?;
         let semantic = self
-            .search_similar(query_vec, model_id, limit, allowed.as_ref())
+            .rank_similar(
+                query_vec,
+                model_id,
+                limit,
+                allowed.as_ref(),
+                &filters.exclude,
+            )
             .await?;
         let spoken = self
-            .search_transcripts(query_text, limit, allowed.as_ref())
+            .rank_transcripts(query_text, limit, allowed.as_ref(), &filters.exclude)
             .await?;
         if spoken.is_empty() {
             return Ok(semantic);
@@ -1670,7 +1710,24 @@ impl AssetsRepo {
             .fetch_all(&self.pool)
             .await
             .map_err(crate::Error::Query)?;
+        let locations: Vec<(String, String)> = sqlx::query_as(
+            "SELECT r.path, l.rel_path FROM asset_locations l JOIN roots r ON r.id = l.root_id \
+             WHERE l.asset_id = ? ORDER BY r.path, l.rel_path",
+        )
+        .bind(id_text(id))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(crate::Error::Query)?;
         Ok(Some(RemovalManifest {
+            referenced: detail.referenced,
+            locations: locations
+                .into_iter()
+                .map(|(root, rel)| {
+                    let root = PathBuf::from(root);
+                    let file = crate::roots::join_rel(&root, &rel);
+                    (root, file)
+                })
+                .collect(),
             id,
             hash: detail.hash,
             original_filename: detail.original_filename,
@@ -1791,12 +1848,28 @@ impl AssetsRepo {
         limit: u32,
         allowed: Option<&std::collections::HashSet<AssetId>>,
     ) -> crate::Result<Vec<SearchResult>> {
+        self.rank_similar(query_vec, model_id, limit, allowed, &Default::default())
+            .await
+    }
+
+    /// [`Self::search_similar`], never returning an asset in `exclude`: the
+    /// excluded assets are dropped before the cut to `limit`, so the page
+    /// fills from the rest.
+    async fn rank_similar(
+        &self,
+        query_vec: &[f32],
+        model_id: &str,
+        limit: u32,
+        allowed: Option<&std::collections::HashSet<AssetId>>,
+        exclude: &std::collections::HashSet<AssetId>,
+    ) -> crate::Result<Vec<SearchResult>> {
         // One read snapshot across pages, so a video being re-embedded
         // meanwhile is scored on either its old frames or its new ones.
         let mut tx = self.pool.begin().await.map_err(crate::Error::Query)?;
-        let (read, best) = self
+        let (read, mut best) = self
             .best_per_asset(&mut tx, query_vec, model_id, allowed, SEARCH_PAGE_ROWS)
             .await?;
+        best.retain(|id, _| !exclude.contains(id));
         tx.commit().await.map_err(crate::Error::Query)?;
         if read == 0 {
             self.check_model(model_id).await?;
@@ -1822,7 +1895,7 @@ impl AssetsRepo {
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(
-            "SELECT id, storage_path, mime_type, file_size, thumbnails_generated, date_taken, \
+            "SELECT id, hash, storage_path, mime_type, file_size, thumbnails_generated, date_taken, \
                     camera_make, camera_model, latitude, longitude, duration_secs \
              FROM assets WHERE id IN ({placeholders})"
         );
@@ -1830,6 +1903,7 @@ impl AssetsRepo {
         #[derive(sqlx::FromRow)]
         struct MetaRow {
             id: String,
+            hash: String,
             storage_path: String,
             mime_type: Option<String>,
             file_size: i64,
@@ -1858,6 +1932,7 @@ impl AssetsRepo {
                 let m = by_id.remove(&id)?;
                 Some(SearchResult {
                     id,
+                    hash: parse_hash(&m.hash),
                     storage_path: PathBuf::from(m.storage_path),
                     score,
                     frame_ts,
@@ -2012,75 +2087,109 @@ impl AssetsRepo {
     }
 
     pub async fn insert_asset(&self, asset: NewAsset) -> crate::Result<InsertOutcome> {
-        let new_id = AssetId::new();
-        // Backfill semantic: an asset that parsed-but-had-no-EXIF still gets
-        // an empty-object sentinel so `WHERE exif_raw IS NULL` distinguishes
-        // "never processed" from "processed, nothing there."
-        let exif_raw = asset
-            .exif_raw
-            .clone()
-            .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
-        let row: Option<(String,)> = sqlx::query_as(
-            "INSERT INTO assets \
+        let mut conn = self.pool.acquire().await.map_err(crate::Error::Query)?;
+        insert_row(&mut conn, &asset, "copy").await
+    }
+
+    /// Insert an asset whose original stays where it is (ADR-0016), with
+    /// `location` as one of its files, in one transaction. When the hash is
+    /// already in the library (in either mode), no asset is inserted and
+    /// the location is recorded for the asset that has it.
+    pub async fn insert_referenced(
+        &self,
+        asset: NewAsset,
+        location: &crate::roots::NewLocation,
+    ) -> crate::Result<InsertOutcome> {
+        let mut tx = self.pool.begin().await.map_err(crate::Error::Query)?;
+        let outcome = insert_row(&mut tx, &asset, "reference").await?;
+        let (InsertOutcome::Inserted(id) | InsertOutcome::Existing(id)) = outcome;
+        crate::roots::upsert_location(&mut tx, id, location).await?;
+        tx.commit().await.map_err(crate::Error::Query)?;
+        Ok(outcome)
+    }
+
+    /// Roots and locations, over the same database (ADR-0016).
+    pub fn roots(&self) -> crate::RootsRepo {
+        crate::RootsRepo::new(self.pool.clone())
+    }
+}
+
+/// Insert one asset row in `mode` ('copy' or 'reference'), or find the
+/// asset that already has its hash.
+async fn insert_row(
+    conn: &mut sqlx::SqliteConnection,
+    asset: &NewAsset,
+    mode: &str,
+) -> crate::Result<InsertOutcome> {
+    let new_id = AssetId::new();
+    // Backfill semantic: an asset that parsed-but-had-no-EXIF still gets
+    // an empty-object sentinel so `WHERE exif_raw IS NULL` distinguishes
+    // "never processed" from "processed, nothing there."
+    let exif_raw = asset
+        .exif_raw
+        .clone()
+        .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+    let row: Option<(String,)> = sqlx::query_as(
+        "INSERT INTO assets \
              (id, hash, original_filename, storage_path, file_size, mime_type, \
               date_taken, latitude, longitude, camera_make, camera_model, \
               lens_make, lens_model, focal_length, focal_length_35mm, aperture, \
               shutter, iso, orientation, altitude, gps_direction, exif_raw, \
               country_code, country_name, admin1, place, place_distance_m, \
               thumbnails_generated, duration_secs, video_codec, \
-              pixel_width, pixel_height) \
+              pixel_width, pixel_height, storage_mode) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
                      ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \
-                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+                     ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT (hash) DO NOTHING \
              RETURNING id",
-        )
-        .bind(id_text(new_id))
-        .bind(&asset.hash)
-        .bind(&asset.original_filename)
-        .bind(asset.storage_path.to_string_lossy().as_ref())
-        .bind(asset.file_size as i64)
-        .bind(asset.mime_type.as_deref())
-        .bind(asset.date_taken)
-        .bind(asset.latitude)
-        .bind(asset.longitude)
-        .bind(asset.camera_make.as_deref())
-        .bind(asset.camera_model.as_deref())
-        .bind(asset.lens_make.as_deref())
-        .bind(asset.lens_model.as_deref())
-        .bind(asset.focal_length)
-        .bind(asset.focal_length_35mm)
-        .bind(asset.aperture)
-        .bind(asset.shutter.as_deref())
-        .bind(asset.iso)
-        .bind(asset.orientation)
-        .bind(asset.altitude)
-        .bind(asset.gps_direction)
-        .bind(exif_raw)
-        .bind(asset.country_code.as_deref())
-        .bind(asset.country_name.as_deref())
-        .bind(asset.admin1.as_deref())
-        .bind(asset.place.as_deref())
-        .bind(asset.place_distance_m)
-        .bind(asset.thumbnails_generated)
-        .bind(asset.duration_secs)
-        .bind(asset.video_codec.as_deref())
-        .bind(asset.pixel_width)
-        .bind(asset.pixel_height)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(crate::Error::Query)?;
+    )
+    .bind(id_text(new_id))
+    .bind(&asset.hash)
+    .bind(&asset.original_filename)
+    .bind(asset.storage_path.to_string_lossy().as_ref())
+    .bind(asset.file_size as i64)
+    .bind(asset.mime_type.as_deref())
+    .bind(asset.date_taken)
+    .bind(asset.latitude)
+    .bind(asset.longitude)
+    .bind(asset.camera_make.as_deref())
+    .bind(asset.camera_model.as_deref())
+    .bind(asset.lens_make.as_deref())
+    .bind(asset.lens_model.as_deref())
+    .bind(asset.focal_length)
+    .bind(asset.focal_length_35mm)
+    .bind(asset.aperture)
+    .bind(asset.shutter.as_deref())
+    .bind(asset.iso)
+    .bind(asset.orientation)
+    .bind(asset.altitude)
+    .bind(asset.gps_direction)
+    .bind(exif_raw)
+    .bind(asset.country_code.as_deref())
+    .bind(asset.country_name.as_deref())
+    .bind(asset.admin1.as_deref())
+    .bind(asset.place.as_deref())
+    .bind(asset.place_distance_m)
+    .bind(asset.thumbnails_generated)
+    .bind(asset.duration_secs)
+    .bind(asset.video_codec.as_deref())
+    .bind(asset.pixel_width)
+    .bind(asset.pixel_height)
+    .bind(mode)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(crate::Error::Query)?;
 
-        match row {
-            Some((id,)) => Ok(InsertOutcome::Inserted(parse_id(&id))),
-            None => {
-                let (id,): (String,) = sqlx::query_as("SELECT id FROM assets WHERE hash = ?")
-                    .bind(&asset.hash)
-                    .fetch_one(&self.pool)
-                    .await
-                    .map_err(crate::Error::Query)?;
-                Ok(InsertOutcome::Existing(parse_id(&id)))
-            }
+    match row {
+        Some((id,)) => Ok(InsertOutcome::Inserted(parse_id(&id))),
+        None => {
+            let (id,): (String,) = sqlx::query_as("SELECT id FROM assets WHERE hash = ?")
+                .bind(&asset.hash)
+                .fetch_one(&mut *conn)
+                .await
+                .map_err(crate::Error::Query)?;
+            Ok(InsertOutcome::Existing(parse_id(&id)))
         }
     }
 }
@@ -2094,7 +2203,7 @@ macro_rules! detail_columns {
             shutter, iso, orientation, altitude, gps_direction, exif_raw, \
             country_code, country_name, admin1, place, place_distance_m, \
             thumbnails_generated, duration_secs, video_codec, \
-            pixel_width, pixel_height, playback_path \
+            pixel_width, pixel_height, playback_path, storage_mode \
      FROM assets"
     };
 }
@@ -2150,6 +2259,7 @@ struct DetailRow {
     pixel_width: Option<i64>,
     pixel_height: Option<i64>,
     playback_path: Option<String>,
+    storage_mode: String,
 }
 
 impl DetailRow {
@@ -2189,6 +2299,7 @@ impl DetailRow {
             pixel_width: self.pixel_width,
             pixel_height: self.pixel_height,
             playback_path: self.playback_path.map(PathBuf::from),
+            referenced: self.storage_mode == "reference",
         }
     }
 }

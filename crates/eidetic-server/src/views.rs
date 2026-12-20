@@ -39,6 +39,8 @@ pub(crate) struct GridTile {
     pub(crate) mime_type: String,
     pub(crate) thumbnails_generated: bool,
     pub(crate) file_size: i64,
+    /// The original is referenced in place and cannot be read now.
+    pub(crate) offline: bool,
 }
 
 /// Max bytes we're willing to embed inline as `<img src="/raw">`.
@@ -143,6 +145,8 @@ header a.nav { font-weight: 400; color: #555; margin-left: 1rem; }
 .face-link .face-play { position: absolute; right: 4px; bottom: 4px; font-size: 11px; color: #fff; background: rgba(0,0,0,.55); border-radius: 3px; padding: 0 4px; pointer-events: none; }
 .people-row { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-top: 0.5rem; }
 .person-chip { display: flex; flex-direction: column; align-items: center; gap: 0.2rem; text-decoration: none; color: #111; font-size: 0.75rem; }
+.tile .offline-badge { position: absolute; top: 0.3rem; right: 0.3rem; background: #b00020; color: white; padding: 0.1rem 0.4rem; border-radius: 3px; font-size: 0.75rem; pointer-events: none; }
+.offline-notice { padding: 0.6rem 0.8rem; margin-bottom: 1rem; background: #fdecea; border: 1px solid #f5c2c0; border-radius: 4px; color: #611a15; }
 .person-chip img { width: 56px; height: 56px; object-fit: cover; border-radius: 50%; background: #eee; display: block; }
 "#;
 
@@ -222,6 +226,9 @@ pub(crate) fn asset_grid(tiles: &[GridTile]) -> Markup {
                     }
                     @if tile.mime_type.starts_with("video/") {
                         span class="play-badge" { "▶" }
+                    }
+                    @if tile.offline {
+                        span class="offline-badge" title="The original's library root is not available" { "offline" }
                     }
                     @if let Some(score) = tile.score {
                         span class="score" { (format!("{:.0}%", score * 100.0)) }
@@ -459,6 +466,7 @@ mod tests {
             mime_type: mime.into(),
             thumbnails_generated: thumbs,
             file_size: size,
+            offline: false,
         }
     }
 

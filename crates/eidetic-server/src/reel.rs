@@ -486,7 +486,7 @@ struct SlotQuery {
 /// One candidate on a slot's page.
 struct Candidate {
     id: AssetId,
-    hash: Option<Sha256>,
+    hash: Sha256,
     thumbnails: bool,
     name: String,
     video: bool,
@@ -598,9 +598,10 @@ fn candidate_tile(n: usize, c: &Candidate, used: &[usize]) -> Markup {
     };
     html! {
         a class="tile" href=(href) title=(c.name) {
-            @match (&c.hash, c.thumbnails) {
-                (Some(hash), true) => { img src=(format!("/thumbs/m/{hash}")) loading="lazy" alt=(c.name); }
-                _ => { div class="tile-placeholder" { span class="filename" { (c.name) } } }
+            @if c.thumbnails {
+                img src=(format!("/thumbs/m/{}", c.hash)) loading="lazy" alt=(c.name);
+            } @else {
+                div class="tile-placeholder" { span class="filename" { (c.name) } }
             }
             span class="play-badge" { (label) }
             @if !used.is_empty() {
@@ -667,7 +668,10 @@ async fn candidates(
                 .collect()
         }
     };
+    // A swap never picks an offline original (ADR-0016), so neither does
+    // the picker.
     let ids: Vec<AssetId> = hits.iter().map(|h| h.id).collect();
+    let offline = crate::handlers::offline_among(app, &ids).await?;
     let names = app
         .repo
         .fetch_original_filenames(&ids)
@@ -675,6 +679,7 @@ async fn candidates(
         .map_err(ServerError::DbFailed)?;
     let found = hits
         .into_iter()
+        .filter(|h| !offline.contains_key(&h.id))
         .map(|h| {
             let video = h
                 .mime_type
@@ -688,8 +693,7 @@ async fn candidates(
             };
             Candidate {
                 id: h.id,
-                hash: crate::handlers::hash_from_path(&h.storage_path)
-                    .and_then(|hex| Sha256::from_hex(&hex)),
+                hash: h.hash,
                 thumbnails: h.thumbnails_generated,
                 name: names
                     .get(&h.id)
