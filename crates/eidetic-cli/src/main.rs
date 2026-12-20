@@ -3,6 +3,7 @@ mod embed;
 mod eval;
 mod mcp;
 mod otio;
+mod picker;
 mod preview;
 mod project;
 mod recipe;
@@ -110,6 +111,12 @@ enum Command {
         /// gets the whole library — originals, faces, locations, WebDAV.
         #[arg(long)]
         expose: bool,
+        /// Also serve a page at /reel for this reel project file
+        /// (reel.eidetic.json): pick replacement clips for its slots,
+        /// save them to the file, and render a preview. It saves edits
+        /// without authentication, so it binds loopback only.
+        #[arg(long, value_name = "PROJECT")]
+        reel: Option<PathBuf>,
     },
     /// Run COCO 5K (Karpathy) text-to-image retrieval eval. Bypasses the
     /// library entirely; embeds images and captions in-memory.
@@ -1189,7 +1196,7 @@ async fn main() -> anyhow::Result<()> {
             println!("Named {id} → {name}");
         }
 
-        Command::Serve { bind, expose } => {
+        Command::Serve { bind, expose, reel } => {
             use std::net::SocketAddr;
 
             let config = Config::from_env()?;
@@ -1211,6 +1218,28 @@ async fn main() -> anyhow::Result<()> {
                      whole library. Pass --expose to bind it anyway."
                 );
             }
+            // The reel page writes the project file for whoever can reach
+            // it, so it stays on this machine whatever --expose says.
+            if reel.is_some() && !addr.ip().is_loopback() {
+                anyhow::bail!(
+                    "--reel saves edits and has no authentication, so it binds a loopback \
+                     address only; {addr} is not one"
+                );
+            }
+            // Read once now, so a bad file fails before the model loads.
+            let reel = match reel {
+                Some(path) => {
+                    let path = std::path::absolute(&path)
+                        .with_context(|| format!("cannot resolve {}", path.display()))?;
+                    project::ReelProject::load(&path)?;
+                    Some(eidetic_server::ReelDeps {
+                        hooks: picker::hooks(path.clone(), config.clone()),
+                        project: path,
+                    })
+                }
+                None => None,
+            };
+            let with_reel = reel.is_some();
 
             let pool = eidetic_db::connect(&config)
                 .await
@@ -1223,12 +1252,26 @@ async fn main() -> anyhow::Result<()> {
                 faces,
                 library_dir: config.paths.library_dir.clone(),
                 models_cache: config.paths.models_cache.clone(),
+                reel,
             };
 
             println!(
                 "Loading model (downloads ~4.3 GiB on first run; 1.4 GiB with EIDETIC_MODEL=base)…"
             );
-            eidetic_server::serve(addr, deps).await?;
+            if with_reel {
+                // A preview through the effects engine runs processes that
+                // lead their own groups, which the terminal's Ctrl-C misses:
+                // kill them before exiting.
+                tokio::select! {
+                    served = eidetic_server::serve(addr, deps) => served?,
+                    _ = tokio::signal::ctrl_c() => {
+                        eidetic_ingest::subprocess::kill_running_groups();
+                        std::process::exit(130);
+                    }
+                }
+            } else {
+                eidetic_server::serve(addr, deps).await?;
+            }
         }
 
         Command::Reel {
@@ -2294,7 +2337,7 @@ async fn reel_edit(
         engine.check_installed(&config.paths.cache_dir)?;
     }
     let embed = project::siglip(config.paths.models_cache.clone());
-    let notes = project::apply_ops(&mut proj, &ops, &config, &embed).await?;
+    let notes = project::edit_for_save(&mut proj, &ops, &config, &embed).await?;
     // What renders the edited project (effects may have come or gone), so
     // a render that would be refused saves nothing either.
     let engine = if dry_run {
@@ -2308,9 +2351,10 @@ async fn reel_edit(
         eprintln!("{note}");
     }
 
-    let render_output = output.unwrap_or_else(|| proj.output.clone());
-    let render_output =
-        std::path::absolute(&render_output).unwrap_or_else(|_| render_output.clone());
+    let render_output = match output {
+        Some(o) => std::path::absolute(&o).unwrap_or(o),
+        None => proj.output.clone(),
+    };
     // Overwriting THIS project's previous render is the whole point of an
     // edit; anything else existing is protected like `reel -o` protects it.
     if render_output != proj.output && render_output.exists() {

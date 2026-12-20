@@ -69,33 +69,13 @@ pub(crate) async fn search(
     use axum::http::StatusCode;
     use axum::response::{Html, IntoResponse, Redirect};
     use maud::html;
-    use tokio::sync::oneshot;
 
     let query_text = match q.q.as_deref().map(str::trim) {
         Some(s) if !s.is_empty() => s.to_string(),
         _ => return Ok(Redirect::to("/").into_response()),
     };
     let limit = q.limit.unwrap_or(24).min(60);
-
-    let (reply_tx, reply_rx) = oneshot::channel();
-    state
-        .embed_tx
-        .send((query_text.clone(), reply_tx))
-        .await
-        .map_err(|_| {
-            ServerError::EmbedFailed(eidetic_ml::Error::Inference(
-                "embedder worker dropped".into(),
-            ))
-        })?;
-
-    let query_vec = reply_rx
-        .await
-        .map_err(|_| {
-            ServerError::EmbedFailed(eidetic_ml::Error::Inference(
-                "embedder reply dropped".into(),
-            ))
-        })?
-        .map_err(ServerError::EmbedFailed)?;
+    let query_vec = embed_query(&state, &query_text).await?;
 
     let results = state
         .repo
@@ -148,10 +128,49 @@ pub(crate) async fn search(
         .into_response())
 }
 
-fn hash_from_path(p: &std::path::Path) -> Option<String> {
+/// `text` embedded by the server's one embedder worker.
+pub(crate) async fn embed_query(state: &AppState, text: &str) -> Result<Vec<f32>, ServerError> {
+    let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+    state
+        .embed_tx
+        .send((text.to_string(), reply_tx))
+        .await
+        .map_err(|_| {
+            ServerError::EmbedFailed(eidetic_ml::Error::Inference(
+                "embedder worker dropped".into(),
+            ))
+        })?;
+    reply_rx
+        .await
+        .map_err(|_| {
+            ServerError::EmbedFailed(eidetic_ml::Error::Inference(
+                "embedder reply dropped".into(),
+            ))
+        })?
+        .map_err(ServerError::EmbedFailed)
+}
+
+pub(crate) fn hash_from_path(p: &std::path::Path) -> Option<String> {
     p.file_stem()
         .and_then(|s| s.to_str())
         .map(|s| s.to_string())
+}
+
+/// Where a video's `<video>` source is, by the codec policy: the original
+/// when a browser can play it, the transcoded copy when one exists, else
+/// None (the page explains how to make one). None for anything not a video.
+pub(crate) fn video_src(detail: &eidetic_db::AssetDetail) -> Option<String> {
+    let mime = detail.mime_type.as_deref()?;
+    if !mime.starts_with("video/") {
+        return None;
+    }
+    if eidetic_core::playback::is_browser_playable(detail.video_codec.as_deref(), mime) {
+        Some(format!("/assets/{}/raw", detail.id))
+    } else if detail.playback_path.is_some() {
+        Some(format!("/assets/{}/play", detail.id))
+    } else {
+        None
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -178,27 +197,14 @@ pub(crate) async fn asset_detail(
         .map_err(ServerError::DbFailed)?
         .ok_or_else(|| ServerError::NotFound(format!("asset {id}")))?;
 
-    // Pick the <video> source by the codec policy: the original when a
-    // browser can play it, the transcoded copy when one exists, else none
-    // (the page explains how to generate one).
-    let video_src = detail.mime_type.as_deref().and_then(|mime| {
-        if !mime.starts_with("video/") {
-            return None;
-        }
-        let base =
-            if eidetic_core::playback::is_browser_playable(detail.video_codec.as_deref(), mime) {
-                format!("/assets/{id}/raw")
-            } else if detail.playback_path.is_some() {
-                format!("/assets/{id}/play")
-            } else {
-                return None;
-            };
-        // Media fragment: browsers start playback at the offset natively.
-        match query.t.filter(|t| t.is_finite() && *t >= 0.0) {
-            Some(t) => Some(format!("{base}#t={t:.1}")),
-            None => Some(base),
-        }
-    });
+    // Media fragment: browsers start playback at the offset natively.
+    let video_src =
+        video_src(&detail).map(
+            |base| match query.t.filter(|t| t.is_finite() && *t >= 0.0) {
+                Some(t) => format!("{base}#t={t:.1}"),
+                None => base,
+            },
+        );
 
     let view = DetailView {
         id: detail.id,
@@ -520,27 +526,20 @@ pub(crate) async fn thumb(
     use axum::response::Response;
     use tokio_util::io::ReaderStream;
 
-    // Validate size letter.
-    if size != "s" && size != "m" {
-        return Err(ServerError::NotFound(format!("thumbnail size {size:?}")));
-    }
-    // Validate hash shape: 64 lowercase hex chars only.
-    if hash.len() != 64
-        || !hash
-            .chars()
-            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
-    {
-        return Err(ServerError::NotFound(format!("hash {hash:?}")));
-    }
+    use eidetic_ingest::thumbnail::{ThumbSize, thumbnail_path};
 
-    let path = state
-        .library_dir
-        .as_ref()
-        .join(".thumbs")
-        .join(&size)
-        .join(&hash[..2])
-        .join(&hash[2..4])
-        .join(format!("{hash}.jpg"));
+    // Validate size letter.
+    let thumb_size = match size.as_str() {
+        "s" => ThumbSize::Small,
+        "m" => ThumbSize::Medium,
+        _ => return Err(ServerError::NotFound(format!("thumbnail size {size:?}"))),
+    };
+    // Validate hash shape: 64 lowercase hex chars only.
+    let digest = eidetic_core::Sha256::from_hex(&hash)
+        .filter(|_| !hash.bytes().any(|b| b.is_ascii_uppercase()))
+        .ok_or_else(|| ServerError::NotFound(format!("hash {hash:?}")))?;
+
+    let path = thumbnail_path(&state.library_dir, &digest, thumb_size);
 
     let file = match tokio::fs::File::open(&path).await {
         Ok(f) => f,

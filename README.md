@@ -49,7 +49,7 @@ Written in Rust.
 - `eidetic name-person <id> <name>`: name a person
 - `eidetic transcribe`: transcribe speech in videos with Whisper (needs a `--features speech` build), so search finds spoken words — "ask not what your country" returns the video where it's said, at the moment it's said, ranked above visual matches. Transcripts are recall fuel, never displayed as subtitles: casual home audio transcribes too roughly to show. Silent tracks are skipped by an energy gate
 - `eidetic transcode`: generate browser-playable H.264 copies of videos whose codec or container browsers can't stream (HEVC iPhone footage, MKV). Cheap remux when only the container is wrong; originals never touched; the web player picks the copy automatically
-- `eidetic serve`: localhost web viewer — thumbnail grid (videos play inline with seeking), semantic search, per-asset detail, and a People section with face-crop grids per person (naming stays in the CLI). **There is no authentication**: loopback binds carry a DNS-rebinding guard, and a non-loopback `--bind`/`EIDETIC_BIND` is refused unless you pass `--expose` — doing so hands the whole library to anyone who can reach the port. Also exposes the library read-only over **WebDAV** at `/dav/` in a virtual `year/month/filename` tree — mount it from any file manager (`dav://127.0.0.1:8080/dav/`)
+- `eidetic serve`: localhost web viewer — thumbnail grid (videos play inline with seeking), semantic search, per-asset detail, and a People section with face-crop grids per person (naming stays in the CLI). **There is no authentication**: loopback binds carry a DNS-rebinding guard, and a non-loopback `--bind`/`EIDETIC_BIND` is refused unless you pass `--expose` — doing so hands the whole library to anyone who can reach the port. Also exposes the library read-only over **WebDAV** at `/dav/` in a virtual `year/month/filename` tree — mount it from any file manager (`dav://127.0.0.1:8080/dav/`). With `--reel <project>` it adds a reel page at `/reel` for picking replacement clips for a reel's slots and previewing the result ([Pick clips in the browser](#pick-clips-in-the-browser))
 - `eidetic rm <id|hash|path>…`: remove assets — the database rows plus the stored original, thumbnails, playback copies and face crops. Dry-run by default; `--force` deletes
 - `eidetic verify`: integrity check — re-hashes every stored original against the database, reports corruption, missing files and orphans; exits non-zero on damage
 - `eidetic dupes`: report perceptual duplicates — re-exported photos, re-encoded/remuxed/truncated copies of videos — by comparing the SigLIP embeddings the library already stores. Reporting only; nothing is deleted
@@ -92,7 +92,48 @@ eidetic reel --recipe recipes/trip-montage.json --after 2025-03-01 --before 2025
 eidetic reel edit trip.eidetic.json --swap 4 "the waterfall" --rotate 7 -90 --look warm
 #    ...or put a clip you know at slot 2, from 12.5 s in, and start slot 5 at 3 s
 eidetic reel edit trip.eidetic.json --swap 2 IMG_2201@0:12.5 --swap 5 @3
+
+# 7. ...or pick the clips in the browser (see below)
+eidetic serve --reel trip.eidetic.json
 ```
+
+### Pick clips in the browser
+
+`eidetic serve --reel trip.eidetic.json` serves the normal viewer plus a
+reel page at `http://127.0.0.1:8080/reel` for that one project file:
+
+1. The page lists the slots in order: a frame at each in-point, the
+   filename, in-point and length, a 🔒 on pinned slots, the effect over a
+   slot, and where each slot starts in the reel and in the music.
+2. Click a slot. Before you search it shows the shots most like the slot's
+   current one; the search box runs the usual semantic search, limited to
+   the project's scope. Tiles say `video 12.3 s` or `photo`, and which
+   slots already use them.
+3. Pick a video, scrub the player to the in-point (or type it), and the bar
+   shows the slot's fixed length as a window from there. **Play window**
+   plays just that part. Save stays off while the window runs past the
+   clip's end. A photo needs no in-point. From the slot's own clip, the
+   save moves its in-point and keeps its turn and framing (a slip).
+4. Saving runs the same exact swap as `reel edit --swap N <clip>@<time>`
+   with the same checks; a refusal is shown on the page as `reel edit`
+   prints it. Each save rewrites the project file atomically, and one
+   changed on disk since the page loaded (another `reel edit`, an agent) is
+   refused with a reload message instead of being overwritten.
+5. **Render preview** renders the edited project at preview size beside
+   its output (`trip.preview.mp4`, what `render` with `preview: true`
+   writes), shows the time it has taken or the error, and plays the result
+   on the page. One render runs at a time. A project saved before Eidetic
+   gave projects an id is not rendered until a save (or `reel edit
+   --dry-run`) records one.
+
+The page saves edits and has no authentication, so `--reel` binds loopback
+only, even with `--expose`. Every change is a POST that must carry an
+`Origin` matching the loopback host it was sent to, and the only files it
+writes are the project named on the command line and its preview render.
+Effects, retimes, reorders, drops and transitions stay in `reel edit`.
+Videos whose codec browsers cannot play (iPhone HEVC on Linux) need
+`eidetic transcode` before they can be scrubbed; their in-point can still be
+typed.
 
 The reel planner starts the music where its first long drop lands about a
 third of the way in, turns clips whose content lies on its side or upside down, and never
@@ -115,7 +156,7 @@ All settings have sensible defaults (`~/.cache/eidetic/`). Override with environ
 | `EIDETIC_FACE_MODEL` | `auraface` | Face detection/recognition pair: `auraface` (YuNet + AuraFace, 512-dim), `sface` (smaller, 128-dim), or `buffalo_l` (InsightFace, **non-commercial weights**). Face rows and detection runs are keyed by model, so switching re-queues face work for the new pair. |
 | `EIDETIC_SPEECH_MODEL` | `small` | Whisper model for `eidetic transcribe` (speech builds): `base`, `small`, or `large-v3-turbo`. Transcript runs are keyed by model, so switching re-transcribes. |
 | `EIDETIC_BEAT_TRACKER` | `auto` | Beat tracker for music reels: `auto` (Beat This if built with `downbeats` and its model is already cached and verified, else Ellis; never downloads), `ellis`, or `beat-this` (downloads the pinned ~11 MB model on first use, verifies SHA-256, and errors rather than substituting Ellis). Unknown values are rejected. See [docs/beat-tracking.md](docs/beat-tracking.md). |
-| `EIDETIC_BIND` | `127.0.0.1:8080` | `eidetic serve` bind address (same as `--bind`). Non-loopback values are refused without `--expose` — the server has no authentication. |
+| `EIDETIC_BIND` | `127.0.0.1:8080` | `eidetic serve` bind address (same as `--bind`). Non-loopback values are refused without `--expose` — the server has no authentication — and always with `--reel`. |
 | `EIDETIC_FFMPEG_PATH` / `EIDETIC_FFPROBE_PATH` | found on `PATH` | Explicit ffmpeg/ffprobe binaries when they aren't on PATH. Point them at the binaries themselves: if a run times out, only the process Eidetic started is killed, so a wrapper script would leave its ffmpeg running. |
 | `ORT_DYLIB_PATH` | _unset_ | CUDA builds only: path to an ONNX Runtime ≥ 1.27 CUDA `libonnxruntime.so` loaded at runtime ([ADR-0006](docs/adr/0006-gpu-execution-provider.md)). |
 
