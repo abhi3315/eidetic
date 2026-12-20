@@ -43,11 +43,15 @@ enum Command {
     /// Import a file or directory into the library.
     Import {
         /// File or directory to import.
-        path: PathBuf,
+        #[arg(
+            required_unless_present = "backfill_camera",
+            conflicts_with = "backfill_camera"
+        )]
+        path: Option<PathBuf>,
         /// Reference the files where they are instead of copying them into
         /// the library. <path> becomes a library root; nothing inside it is
         /// written.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "backfill_camera")]
         in_place: bool,
         /// Skip files or directories matching this glob (`*`, `?`,
         /// case-insensitive; no `/` matches a name anywhere, a pattern with
@@ -59,6 +63,15 @@ enum Command {
         /// (none clears them).
         #[arg(long, requires = "in_place")]
         replace_excludes: bool,
+        /// Import nothing: re-read the container tags of videos already in
+        /// the library that have no camera make (imported before videos'
+        /// make and model were read) and store their make, model and tags.
+        /// Reads the files only; a run that stops resumes where it left off.
+        /// A file that is missing (an unmounted drive), offline (referenced
+        /// on a root that is not available, or changed since its last
+        /// rescan) or unreadable is skipped and counted. Needs ffprobe.
+        #[arg(long)]
+        backfill_camera: bool,
     },
     /// Re-read library roots: trust files whose size and mtime are
     /// unchanged, re-hash changed ones, import new ones, follow moves, mark
@@ -192,6 +205,12 @@ enum Command {
     /// and person). The scope is saved in the project file; a query swap
     /// (`reel edit --swap N "query"`) searches within it, and an exact swap
     /// may name a clip outside it.
+    ///
+    /// Footage received from someone else (messenger forwards, downloads:
+    /// see docs/footage-source.md) is placed only after every unused camera
+    /// or unknown-source shot, and frames mostly near black or blown out
+    /// after every other shot; the cut list marks each one that is still
+    /// used. Swaps and voiceover reels ignore both.
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Reel {
         #[command(subcommand)]
@@ -261,8 +280,8 @@ enum Command {
         /// frame: a shot that would render letterboxed or pillarboxed (a
         /// landscape shot fitted into a portrait reel, or the reverse)
         /// waits until no other unused shot that fills it is left, apart
-        /// from shots in doubt of being sideways, which come after it. The
-        /// cut list marks it. Voiceover reels do not apply this preference;
+        /// from shots in doubt of being sideways, received footage and
+        /// clipped frames, which come after it. The cut list marks it. Voiceover reels do not apply this preference;
         /// there the mark only reports framing. Only orientation counts.
         /// Under cover only faceless photos in music and recipe reels,
         /// which are always fitted over a blurred backdrop, can still
@@ -277,7 +296,9 @@ enum Command {
 
         /// Blur floor (Laplacian variance at 640px): candidates whose
         /// matched frame or photo scores below this never enter the reel.
-        /// 0 disables the gate.
+        /// The same decode scores exposure: a frame mostly near black (with
+        /// no lights in it) or blown out to white is placed only after every
+        /// other unused shot, and the cut list marks it. 0 disables both.
         #[arg(long, default_value_t = reel::MIN_SHARPNESS)]
         min_sharpness: f64,
 
@@ -660,7 +681,38 @@ async fn main() -> anyhow::Result<()> {
             in_place,
             exclude,
             replace_excludes,
+            backfill_camera,
         } => {
+            if backfill_camera {
+                let config = Config::from_env()?;
+                let pool = eidetic_db::connect(&config)
+                    .await
+                    .context("failed to connect to database")?;
+                let repo = eidetic_db::AssetsRepo::new(pool);
+                let Some(c) = eidetic_ingest::backfill_video_camera(&repo)
+                    .await
+                    .context("camera backfill failed")?
+                else {
+                    anyhow::bail!(
+                        "camera backfill needs ffprobe; install ffmpeg (or set \
+                         EIDETIC_FFPROBE_PATH) and re-run"
+                    );
+                };
+                println!(
+                    "Camera backfill: {} filled, {} without a make, {} missing, {} offline, {} \
+                     unreadable",
+                    c.filled, c.no_make, c.missing, c.offline, c.unreadable
+                );
+                if c.offline > 0 {
+                    eprintln!(
+                        "Offline videos are on library roots that are not available, or changed \
+                         since the last rescan: mount the root and run `eidetic rescan`, then \
+                         re-run the backfill"
+                    );
+                }
+                return Ok(());
+            }
+            let path = path.expect("clap requires a path without --backfill-camera");
             if in_place {
                 return import_in_place(&path, &exclude, replace_excludes).await;
             }
@@ -884,15 +936,9 @@ async fn main() -> anyhow::Result<()> {
                     .await
                     .context("probe thread panicked")?
                     {
-                        repo.update_video_probe(
-                            id,
-                            p.duration_secs,
-                            p.video_codec.as_deref(),
-                            p.width,
-                            p.height,
-                        )
-                        .await
-                        .context("failed to store probe metadata")?;
+                        repo.update_video_probe(id, &(&p).into())
+                            .await
+                            .context("failed to store probe metadata")?;
                         duration = p.duration_secs;
                     }
                 }
@@ -1701,15 +1747,9 @@ async fn main() -> anyhow::Result<()> {
                         .context("probe thread panicked")?
                         {
                             Ok(Some(p)) => {
-                                repo.update_video_probe(
-                                    c.id,
-                                    p.duration_secs,
-                                    p.video_codec.as_deref(),
-                                    p.width,
-                                    p.height,
-                                )
-                                .await
-                                .context("failed to store probe metadata")?;
+                                repo.update_video_probe(c.id, &(&p).into())
+                                    .await
+                                    .context("failed to store probe metadata")?;
                                 p.video_codec
                             }
                             _ => None,

@@ -262,6 +262,8 @@ fn edit_reel_descriptions_state_the_contract_the_tests_check() {
         "saved in the project and returned as scope",
         "refused naming it",
         "Photo times are camera-local and video times UTC",
+        "footage received from someone else",
+        "origin, exposure",
     ] {
         assert!(
             plan.contains(claim),
@@ -532,6 +534,69 @@ fn cut_lists_mark_the_slots_that_do_not_fill_the_frame() {
         "{}",
         out["signals"]
     );
+}
+
+/// A planned slot's footage source and clipped exposure reach both cut
+/// lists: the CLI marks them, MCP returns origin, origin_evidence and
+/// exposure, and a slot from before the check has origin null and no
+/// exposure key.
+#[test]
+fn cut_lists_show_each_slots_source_and_clipped_exposure() {
+    let home = scratch();
+    let dir = home.path();
+    let project = four_photos(dir);
+    let mut p = saved(&project);
+    p["slots"][0]["origin"] = json!({"origin": "received", "evidence": "UUID filename"});
+    p["slots"][0]["exposure"] = json!("dark");
+    p["slots"][1]["origin"] = json!({"origin": "camera", "evidence": "make Apple"});
+    p["slots"][2]["exposure"] = json!("blown");
+    std::fs::write(&project, serde_json::to_vec_pretty(&p).unwrap()).unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_eidetic"));
+    cmd.args(["reel", "edit"])
+        .arg(&project)
+        .args(["--pin", "4", "--dry-run"]);
+    hermetic(&mut cmd, dir);
+    let out = cmd.output().expect("run eidetic reel edit");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("[received: UUID filename] [frame mostly near black]"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("[camera: make Apple]"), "{stdout}");
+    assert!(stdout.contains("[frame blown out]"), "{stdout}");
+
+    let mut mcp = Mcp::start(dir);
+    let out = mcp
+        .call(
+            "edit_reel",
+            json!({"project": project.to_str().unwrap(), "ops": [{"op": "unpin", "slot": 4}]}),
+        )
+        .unwrap();
+    let slots = &out["slots"];
+    assert_eq!(slots[0]["origin"], json!("received"));
+    assert_eq!(slots[0]["origin_evidence"], json!("UUID filename"));
+    assert_eq!(slots[0]["exposure"], json!("dark"));
+    assert_eq!(slots[1]["origin"], json!("camera"));
+    assert!(slots[1].get("exposure").is_none(), "{}", slots[1]);
+    assert_eq!(slots[2]["exposure"], json!("blown"));
+    assert_eq!(slots[3]["origin"], Value::Null);
+    assert_eq!(slots[3]["origin_evidence"], Value::Null);
+    let note = out["signals"].as_str().unwrap();
+    for claim in [
+        "origin: the footage source",
+        "exposure: dark",
+        "Swaps and voiceover",
+    ] {
+        assert!(note.contains(claim), "signals note lost {claim:?}: {note}");
+    }
+    // Kept in the file as planned.
+    assert_eq!(saved(&project)["slots"][0]["exposure"], json!("dark"));
 }
 
 #[test]

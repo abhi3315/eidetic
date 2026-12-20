@@ -40,6 +40,37 @@ pub struct NewAsset {
     pub pixel_height: Option<i64>,
 }
 
+/// A video's probed metadata for [`AssetsRepo::update_video_probe`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VideoMeta {
+    pub duration_secs: Option<f64>,
+    pub video_codec: Option<String>,
+    pub pixel_width: Option<i64>,
+    pub pixel_height: Option<i64>,
+    pub camera_make: Option<String>,
+    pub camera_model: Option<String>,
+    /// The container tags, stored in `exif_raw`.
+    pub raw: Option<serde_json::Value>,
+}
+
+/// What [`AssetsRepo::fetch_origin_facts`] returns for one asset: the
+/// stored facts that say whose footage it is.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OriginRow {
+    pub original_filename: String,
+    pub mime_type: Option<String>,
+    /// The file to read the original from: the stored `storage_path`, which
+    /// a caller points at where a referenced original is now
+    /// ([`crate::RootsRepo::originals`]), or None when it cannot be read
+    /// (offline).
+    pub storage_path: Option<PathBuf>,
+    pub camera_make: Option<String>,
+    pub exif_raw: Option<serde_json::Value>,
+    /// Display size; stored for videos only.
+    pub pixel_width: Option<i64>,
+    pub pixel_height: Option<i64>,
+}
+
 #[derive(Debug)]
 pub enum InsertOutcome {
     Inserted(AssetId),
@@ -1170,28 +1201,104 @@ impl AssetsRepo {
     }
 
     /// Backfill probe metadata onto a video imported while ffprobe was
-    /// absent (the thumbnail/embed passes re-probe and call this).
-    pub async fn update_video_probe(
-        &self,
-        id: AssetId,
-        duration_secs: Option<f64>,
-        video_codec: Option<&str>,
-        pixel_width: Option<i64>,
-        pixel_height: Option<i64>,
-    ) -> crate::Result<()> {
+    /// absent, or before camera tags were read (the thumbnail, transcode and
+    /// embed passes re-probe and call this, and so does the camera backfill).
+    /// It fills and never clobbers: a column that already holds a value keeps
+    /// it, and the tags replace only a missing or empty `exif_raw`.
+    pub async fn update_video_probe(&self, id: AssetId, meta: &VideoMeta) -> crate::Result<()> {
         sqlx::query(
-            "UPDATE assets SET duration_secs = ?, video_codec = ?, \
-             pixel_width = ?, pixel_height = ? WHERE id = ?",
+            "UPDATE assets SET duration_secs = COALESCE(duration_secs, ?), \
+             video_codec = COALESCE(video_codec, ?), \
+             pixel_width = COALESCE(pixel_width, ?), pixel_height = COALESCE(pixel_height, ?), \
+             camera_make = COALESCE(camera_make, ?), camera_model = COALESCE(camera_model, ?), \
+             exif_raw = CASE WHEN exif_raw IS NULL OR exif_raw = '{}' \
+                        THEN COALESCE(?, exif_raw) ELSE exif_raw END \
+             WHERE id = ?",
         )
-        .bind(duration_secs)
-        .bind(video_codec)
-        .bind(pixel_width)
-        .bind(pixel_height)
+        .bind(meta.duration_secs)
+        .bind(meta.video_codec.as_deref())
+        .bind(meta.pixel_width)
+        .bind(meta.pixel_height)
+        .bind(meta.camera_make.as_deref())
+        .bind(meta.camera_model.as_deref())
+        .bind(meta.raw.as_ref())
         .bind(id_text(id))
         .execute(&self.pool)
         .await
         .map_err(crate::Error::Query)?;
         Ok(())
+    }
+
+    /// Videos with no camera make whose container tags were never stored:
+    /// imported before tags were read, or while ffprobe was absent. A video
+    /// already probed with tags but no make is left out, so the camera
+    /// backfill does not read it again; one whose container has no tags at
+    /// all keeps an empty `exif_raw` and stays listed.
+    pub async fn fetch_video_camera_backlog(&self) -> crate::Result<Vec<(AssetId, PathBuf)>> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT id, storage_path FROM assets \
+             WHERE mime_type LIKE 'video/%' AND camera_make IS NULL \
+               AND (exif_raw IS NULL OR exif_raw = '{}') \
+             ORDER BY id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(crate::Error::Query)?;
+        Ok(rows
+            .into_iter()
+            .map(|(id, path)| (parse_id(&id), PathBuf::from(path)))
+            .collect())
+    }
+
+    /// The stored facts the footage-source rule reads, for each listed asset
+    /// that exists.
+    pub async fn fetch_origin_facts(
+        &self,
+        ids: &[AssetId],
+    ) -> crate::Result<std::collections::HashMap<AssetId, OriginRow>> {
+        type Row = (
+            String,
+            String,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<serde_json::Value>,
+            Option<i64>,
+            Option<i64>,
+        );
+        let mut out = std::collections::HashMap::new();
+        if ids.is_empty() {
+            return Ok(out);
+        }
+        let placeholders = std::iter::repeat_n("?", ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT id, original_filename, mime_type, storage_path, camera_make, exif_raw, \
+                    pixel_width, pixel_height FROM assets WHERE id IN ({placeholders})"
+        );
+        // Safe: constant text plus `?` placeholders; every value goes through `.bind`.
+        let mut q = sqlx::query_as::<_, Row>(sqlx::AssertSqlSafe(sql));
+        for id in ids {
+            q = q.bind(id_text(*id));
+        }
+        for (id, filename, mime, path, make, raw, w, h) in
+            q.fetch_all(&self.pool).await.map_err(crate::Error::Query)?
+        {
+            out.insert(
+                parse_id(&id),
+                OriginRow {
+                    original_filename: filename,
+                    mime_type: mime,
+                    storage_path: Some(PathBuf::from(path)),
+                    camera_make: make,
+                    exif_raw: raw,
+                    pixel_width: w,
+                    pixel_height: h,
+                },
+            );
+        }
+        Ok(out)
     }
 
     /// Every video with no playback copy yet, with the fields the codec

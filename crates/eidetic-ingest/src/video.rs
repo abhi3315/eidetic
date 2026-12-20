@@ -67,6 +67,53 @@ pub struct VideoProbe {
     /// The video stream's colour matrix as ffprobe names it (`bt709`,
     /// `bt470bg`, `smpte170m`, ...); `None` when the file does not say.
     pub color_space: Option<String>,
+    /// The recording device's make and model from the container tags (see
+    /// [`MAKE_KEYS`], [`MODEL_KEYS`]), trimmed; `None` when no key holds one.
+    pub camera_make: Option<String>,
+    pub camera_model: Option<String>,
+    /// Every `format.tags` entry as a flat object of strings, the shape a
+    /// photo's EXIF is stored in; `None` when the container has no tags.
+    pub tags: Option<serde_json::Value>,
+}
+
+impl From<&VideoProbe> for eidetic_db::VideoMeta {
+    fn from(p: &VideoProbe) -> Self {
+        Self {
+            duration_secs: p.duration_secs,
+            video_codec: p.video_codec.clone(),
+            pixel_width: p.width,
+            pixel_height: p.height,
+            camera_make: p.camera_make.clone(),
+            camera_model: p.camera_model.clone(),
+            raw: p.tags.clone(),
+        }
+    }
+}
+
+/// Container tags naming the device's make, most specific first: iPhone
+/// (`com.apple.quicktime.make`), Android since 11 (`com.android.manufacturer`),
+/// and the QuickTime user-data atom `©mak` that cameras write, which ffmpeg's
+/// mov demuxer names `make`.
+pub const MAKE_KEYS: [&str; 4] = [
+    "com.apple.quicktime.make",
+    "com.android.manufacturer",
+    "make",
+    "manufacturer",
+];
+/// Container tags naming the device's model, in the order of [`MAKE_KEYS`]
+/// (`©mod` is ffmpeg's `model`).
+pub const MODEL_KEYS: [&str; 3] = ["com.apple.quicktime.model", "com.android.model", "model"];
+/// Container tags naming the software that wrote the file: iOS's version on
+/// an iPhone, the `©swr` atom, and ffmpeg's `encoder` (where many apps also
+/// put their own name).
+pub const SOFTWARE_KEYS: [&str; 3] = ["com.apple.quicktime.software", "software", "encoder"];
+
+/// The first of `keys` whose value in `tags` is a non-empty string, trimmed.
+pub fn first_tag<'a>(tags: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .filter_map(|k| tags.get(*k)?.as_str())
+        .map(str::trim)
+        .find(|v| !v.is_empty())
 }
 
 /// The filter chain that tone-maps an HDR picture to SDR BT.709: linearise,
@@ -268,6 +315,19 @@ fn parse_probe(json: &serde_json::Value) -> VideoProbe {
         .and_then(parse_iso6709)
         .map_or((None, None), |(la, lo)| (Some(la), Some(lo)));
 
+    let camera_make = first_tag(tags, &MAKE_KEYS).map(str::to_string);
+    let camera_model = first_tag(tags, &MODEL_KEYS).map(str::to_string);
+    let tags = tags.as_object().filter(|t| !t.is_empty()).map(|t| {
+        let flat: serde_json::Map<String, serde_json::Value> = t
+            .iter()
+            .map(|(k, v)| {
+                let text = v.as_str().map_or_else(|| v.to_string(), str::to_string);
+                (k.clone(), serde_json::Value::String(text))
+            })
+            .collect();
+        serde_json::Value::Object(flat)
+    });
+
     VideoProbe {
         duration_secs,
         video_codec,
@@ -280,6 +340,9 @@ fn parse_probe(json: &serde_json::Value) -> VideoProbe {
         rotation_cw,
         hdr,
         color_space,
+        camera_make,
+        camera_model,
+        tags,
     }
 }
 
@@ -1117,6 +1180,65 @@ mod tests {
         assert_eq!(p.video_codec, None);
         assert_eq!((p.width, p.height), (None, None));
         assert_eq!(p.duration_secs, Some(3.0));
+    }
+
+    fn probe_with_tags(tags: serde_json::Value) -> VideoProbe {
+        parse_probe(&serde_json::json!({"streams": [], "format": {"tags": tags}}))
+    }
+
+    #[test]
+    fn probe_parse_reads_an_iphone_make_and_model() {
+        let p = probe_with_tags(serde_json::json!({
+            "major_brand": "qt  ",
+            "com.apple.quicktime.make": "Apple",
+            "com.apple.quicktime.model": "iPhone 15 Pro",
+            "com.apple.quicktime.software": "17.4.1",
+            "make": "ignored: the QuickTime key comes first",
+        }));
+        assert_eq!(p.camera_make.as_deref(), Some("Apple"));
+        assert_eq!(p.camera_model.as_deref(), Some("iPhone 15 Pro"));
+        let tags = p.tags.expect("tags kept");
+        assert_eq!(tags["com.apple.quicktime.software"], "17.4.1");
+        assert_eq!(tags["major_brand"], "qt  ", "values are kept untrimmed");
+    }
+
+    #[test]
+    fn probe_parse_reads_android_keys() {
+        let p = probe_with_tags(serde_json::json!({
+            "com.android.version": "14",
+            "com.android.manufacturer": "Google",
+            "com.android.model": "Pixel 8",
+        }));
+        assert_eq!(p.camera_make.as_deref(), Some("Google"));
+        assert_eq!(p.camera_model.as_deref(), Some("Pixel 8"));
+    }
+
+    #[test]
+    fn probe_parse_reads_the_mov_user_data_atoms_and_skips_blanks() {
+        // A camera's ©mak/©mod as ffmpeg names them; a blank Apple key does
+        // not hide them.
+        let p = probe_with_tags(serde_json::json!({
+            "com.apple.quicktime.make": "  ",
+            "make": " Canon ",
+            "model": "Canon EOS R6",
+            "encoder": "Lavf61.7.100",
+        }));
+        assert_eq!(p.camera_make.as_deref(), Some("Canon"));
+        assert_eq!(p.camera_model.as_deref(), Some("Canon EOS R6"));
+    }
+
+    #[test]
+    fn probe_parse_without_tags_keeps_nothing() {
+        let p = parse_probe(&serde_json::json!({"streams": [], "format": {}}));
+        assert_eq!((p.camera_make, p.camera_model, p.tags), (None, None, None));
+        let empty = probe_with_tags(serde_json::json!({}));
+        assert_eq!(empty.tags, None, "an empty tag object is no tags");
+        let numeric = probe_with_tags(serde_json::json!({"track": 3}));
+        assert_eq!(
+            numeric.tags.unwrap()["track"],
+            "3",
+            "every value is stored as a string"
+        );
     }
 
     #[test]

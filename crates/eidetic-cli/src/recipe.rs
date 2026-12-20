@@ -2351,6 +2351,8 @@ mod tests {
                 geometry: None,
                 near_duplicates: Some(Vec::new()),
                 filename: None,
+                origin: None,
+                exposure: None,
             })
             .collect()
     }

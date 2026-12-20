@@ -586,12 +586,16 @@ async fn pixel_sizes_come_back_for_probed_videos_only() {
     let tall = insert(&repo, 2, "video/quicktime").await;
     let unprobed = insert(&repo, 3, "video/mp4").await;
     let photo = insert(&repo, 4, "image/jpeg").await;
-    repo.update_video_probe(wide, Some(10.0), Some("h264"), Some(3840), Some(2160))
-        .await
-        .unwrap();
-    repo.update_video_probe(tall, Some(10.0), Some("hevc"), Some(1080), Some(1920))
-        .await
-        .unwrap();
+    for (id, codec, w, h) in [(wide, "h264", 3840, 2160), (tall, "hevc", 1080, 1920)] {
+        let meta = eidetic_db::VideoMeta {
+            duration_secs: Some(10.0),
+            video_codec: Some(codec.into()),
+            pixel_width: Some(w),
+            pixel_height: Some(h),
+            ..Default::default()
+        };
+        repo.update_video_probe(id, &meta).await.unwrap();
+    }
 
     let got = repo
         .fetch_pixel_sizes(&[wide, tall, unprobed, photo, AssetId::new()])

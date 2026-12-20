@@ -15,8 +15,8 @@ use tracing::info;
 pub mod assets;
 pub use assets::{
     AssetDetail, AssetsRepo, DavAsset, FRAME_SAMPLING, FrameBacklog, InsertOutcome, LibraryStats,
-    MomentKey, MomentSignals, NewAsset, NewFrame, RecentAsset, RemovalManifest, SearchFilters,
-    SearchResult,
+    MomentKey, MomentSignals, NewAsset, NewFrame, OriginRow, RecentAsset, RemovalManifest,
+    SearchFilters, SearchResult, VideoMeta,
 };
 
 pub mod roots;

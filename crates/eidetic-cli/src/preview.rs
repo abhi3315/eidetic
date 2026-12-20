@@ -493,6 +493,8 @@ mod tests {
             geometry: None,
             near_duplicates: None,
             filename: None,
+            origin: None,
+            exposure: None,
         }
     }
 
