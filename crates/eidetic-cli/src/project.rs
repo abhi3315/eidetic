@@ -2304,7 +2304,7 @@ pub async fn render_project(
 /// Why slot `i` cannot be rendered or checked: its original is offline.
 fn offline_slot(i: usize, offline: &eidetic_db::Offline) -> String {
     format!(
-        "slot {}: {offline} (asset {}); mount the root and run `eidetic rescan`, or swap the slot",
+        "slot {}: {offline}; or swap the slot (asset {})",
         i + 1,
         offline.asset
     )
@@ -3392,8 +3392,7 @@ async fn exact_slot(
         match roots.originals(&[d.id], &snapshot).await?.remove(&d.id) {
             Some(eidetic_db::Original::Path(path)) => d.storage_path = path,
             Some(eidetic_db::Original::Offline(offline)) => anyhow::bail!(
-                "swap {n}: {} {offline}; mount the root and run `eidetic rescan`, or name \
-                 another clip; nothing was changed",
+                "swap {n}: {} {offline}; or name another clip; nothing was changed",
                 d.original_filename
             ),
             None => {}
@@ -3757,9 +3756,11 @@ pub async fn apply_ops(
     // Photo slots of a project saved before renders read originals, which
     // name the photo's medium thumbnail: each is pointed back at its
     // original below, which changes the footage its effects are checked on.
+    // An offline one keeps its thumbnail: its stored path cannot be read.
     let mut legacy: Vec<usize> = (0..n)
         .filter(|&i| {
             proj.slots[i].kind != reel::SlotKind::Video
+                && !offline.contains_key(&i)
                 && reel::legacy_thumbnail(&proj.slots[i].source).is_some()
         })
         .collect();

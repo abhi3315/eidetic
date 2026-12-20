@@ -820,17 +820,18 @@ async fn main() -> anyhow::Result<()> {
             println!("  copied   {:>8}", s.total - storage.referenced);
             println!("  referenced {:>6}", storage.referenced);
             println!(
-                "  offline  {:>8}{}",
+                "  offline  {:>8}   ({OFFLINE_MEANING}){}",
                 storage.offline,
-                if storage.offline > 0 {
-                    "   mount the root and run `eidetic rescan`"
+                if storage.offline > storage.no_location {
+                    "; mount the root and run `eidetic rescan`"
                 } else {
                     ""
                 }
             );
             if storage.no_location > 0 {
                 println!(
-                    "  no location {:>5}   `eidetic rm` removes them (a rescan cannot bring them back)",
+                    "  no location {:>5}   of them; `eidetic rm` removes them (a rescan cannot \
+                     bring them back)",
                     storage.no_location
                 );
             }
@@ -2202,8 +2203,8 @@ async fn main() -> anyhow::Result<()> {
             }
 
             println!(
-                "Done. {ok} ok, {corrupt} corrupt, {missing} missing, {} changed, {} offline, \
-                 {} not checked (root unavailable), {orphans} orphan file(s).",
+                "Done. {ok} ok, {corrupt} corrupt, {missing} missing, {} changed, {} offline \
+                 ({OFFLINE_MEANING}), {} not checked (root unavailable), {orphans} orphan file(s).",
                 checked.changed, checked.offline, checked.unchecked
             );
             if corrupt > 0 || missing > 0 || checked.changed > 0 {
@@ -2741,12 +2742,17 @@ async fn rescan(only: Option<&std::path::Path>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// What `stats` and `verify` mean by offline, the count
+/// [`eidetic_db::RootsRepo::offline_ids`] gives.
+const OFFLINE_MEANING: &str = "referenced assets with no present location";
+
 /// What `verify` found among the files referenced in place.
 #[derive(Default)]
 struct RefChecks {
     ok: u32,
     changed: u32,
-    offline: u32,
+    /// Referenced assets offline after the pass, by the one rule.
+    offline: usize,
     /// Locations on roots that are not available.
     unchecked: u32,
 }
@@ -2754,13 +2760,17 @@ struct RefChecks {
 /// `verify` for referenced assets (ADR-0016): every location on an
 /// available root is re-hashed. A missing file, or one that is no longer a
 /// regular file or is reached through a symbolic link
-/// ([`eidetic_db::roots::file_matches`]), is OFFLINE; one whose bytes
-/// differ is CHANGED and its location is dropped from the database (the
-/// next rescan imports the new bytes as a new asset); an unavailable root
-/// is reported once with how many files it holds. A referenced asset with
-/// no location is OFFLINE and no file is opened. Nothing inside a root is
-/// written.
+/// ([`eidetic_db::roots::file_matches`]), is OFFLINE and its location is
+/// marked missing until a rescan sees it again; one whose bytes differ is
+/// CHANGED and its location is dropped from the database (the next rescan
+/// imports the new bytes as a new asset); an unavailable root is reported
+/// once with how many files it holds. A referenced asset with no location
+/// is OFFLINE and no file is opened. A marked-missing file found again is
+/// reported, and left marked for a rescan to clear. The offline count is
+/// per asset, from [`eidetic_db::RootsRepo::offline_ids`] after the pass.
+/// Nothing inside a root is written.
 async fn verify_referenced(roots: &eidetic_db::RootsRepo) -> anyhow::Result<RefChecks> {
+    use eidetic_db::Fate;
     let snapshot = roots.snapshot().await?;
     let mut checks = RefChecks::default();
     let mut away: std::collections::BTreeMap<PathBuf, u32> = Default::default();
@@ -2772,7 +2782,6 @@ async fn verify_referenced(roots: &eidetic_db::RootsRepo) -> anyhow::Result<RefC
                 asset.storage_path.display(),
                 asset.id
             );
-            checks.offline += 1;
             continue;
         }
         let expected = asset.hash.to_string();
@@ -2792,8 +2801,20 @@ async fn verify_referenced(roots: &eidetic_db::RootsRepo) -> anyhow::Result<RefC
             })
             .await
             .context("hash thread panicked")?;
-            match hashed {
-                Some(Ok(actual)) if actual.to_string() == expected => checks.ok += 1,
+            let fate = match hashed {
+                Some(Ok(actual)) if actual.to_string() == expected => {
+                    checks.ok += 1;
+                    if loc.missing {
+                        eprintln!(
+                            "OFFLINE  {}  {} (marked missing, though the file is back; `eidetic \
+                             rescan {}` brings it back)",
+                            asset.id,
+                            path.display(),
+                            loc.root_path.display()
+                        );
+                    }
+                    None
+                }
                 Some(Ok(actual)) => {
                     eprintln!(
                         "CHANGED  {}  {}\n  expected {expected}\n  got      {actual}\n  location \
@@ -2802,12 +2823,12 @@ async fn verify_referenced(roots: &eidetic_db::RootsRepo) -> anyhow::Result<RefC
                         path.display(),
                         loc.root_path.display()
                     );
-                    roots.drop_location(loc.root, &loc.rel, &snapshot).await?;
                     checks.changed += 1;
+                    Some(Fate::Changed)
                 }
                 Some(Err(e)) => {
                     eprintln!("OFFLINE  {}  {} ({e})", asset.id, path.display());
-                    checks.offline += 1;
+                    Some(Fate::Missing)
                 }
                 None => {
                     eprintln!(
@@ -2816,8 +2837,13 @@ async fn verify_referenced(roots: &eidetic_db::RootsRepo) -> anyhow::Result<RefC
                         asset.id,
                         path.display()
                     );
-                    checks.offline += 1;
+                    Some(Fate::Missing)
                 }
+            };
+            if let Some(fate) = fate {
+                roots
+                    .settle_location(loc.root, &loc.rel, fate, &snapshot)
+                    .await?;
             }
         }
     }
@@ -2825,6 +2851,7 @@ async fn verify_referenced(roots: &eidetic_db::RootsRepo) -> anyhow::Result<RefC
         eprintln!("UNAVAILABLE  {} ({n} file(s) not checked)", root.display());
         checks.unchecked += n;
     }
+    checks.offline = roots.offline_ids(&snapshot).await?.len();
     Ok(checks)
 }
 

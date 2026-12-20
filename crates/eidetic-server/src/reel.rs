@@ -66,8 +66,6 @@ pub struct ReelView {
 #[derive(Debug, Clone)]
 pub struct SlotView {
     pub asset: AssetId,
-    /// What the render reads; the page grabs the slot's frame from it.
-    pub source: PathBuf,
     /// The original's filename; None when the project never recorded it.
     pub filename: Option<String>,
     pub video: bool,
@@ -214,6 +212,8 @@ img.picked { background: #eee; max-height: 70vh; }
 .controls { display: flex; flex-wrap: wrap; gap: 0.6rem; align-items: center; margin: 0.4rem 0; }
 .controls input[type=number] { width: 7rem; padding: 0.45rem; border: 1px solid #ccc; border-radius: 4px; font-size: 1rem; }
 .warn { color: #a12; }
+.slot-card .offline-notice { margin: 0; padding: 0.3rem; font-size: 0.7rem; overflow-wrap: anywhere; }
+.slot-card > .offline-notice { flex: none; width: 112px; height: 112px; box-sizing: border-box; overflow: hidden; }
 .tile .caption { position: absolute; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.6); color: white; font-size: 0.7rem; padding: 0.15rem 0.3rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tile .used { position: absolute; top: 0.3rem; right: 0.3rem; background: #8a5a00; color: white; padding: 0.1rem 0.4rem; border-radius: 3px; font-size: 0.7rem; }
 "#;
@@ -428,6 +428,10 @@ async fn reel_page(State(state): State<Arc<ReelState>>) -> Response {
         Ok(loaded) => loaded,
         Err(r) => return r,
     };
+    let offline = match offline_frames(&state.app, &view.slots).await {
+        Ok(o) => o,
+        Err(e) => return e.into_response(),
+    };
     let total: f64 = view.slots.iter().map(|s| s.duration).sum();
     let body = html! {
         div id="reel" data-version=(version) {
@@ -448,7 +452,7 @@ async fn reel_page(State(state): State<Arc<ReelState>>) -> Response {
             }
             ol class="slots" {
                 @for (i, slot) in view.slots.iter().enumerate() {
-                    li { (slot_card(i + 1, slot)) }
+                    li { (slot_card(i + 1, slot, offline.get(&slot.asset))) }
                 }
             }
         }
@@ -456,11 +460,71 @@ async fn reel_page(State(state): State<Arc<ReelState>>) -> Response {
     html_page("Reel", body)
 }
 
-fn slot_card(n: usize, slot: &SlotView) -> Markup {
+/// A slot whose original cannot be opened now.
+struct OfflineFrame {
+    offline: eidetic_db::Offline,
+    /// Whether its frame still shows, from its medium thumbnail.
+    thumbnail: bool,
+}
+
+/// The slots among `slots` whose original cannot be opened now, by asset,
+/// resolved as [`frame`] resolves them (so a changed file is caught too).
+async fn offline_frames(
+    app: &AppState,
+    slots: &[SlotView],
+) -> Result<HashMap<AssetId, OfflineFrame>, ServerError> {
+    let ids: Vec<AssetId> = slots
+        .iter()
+        .map(|s| s.asset)
+        .collect::<std::collections::HashSet<_>>()
+        .into_iter()
+        .collect();
+    let mut out = HashMap::new();
+    for (id, original) in crate::handlers::originals_of(app, &ids).await? {
+        let eidetic_db::Original::Offline(offline) = original else {
+            continue;
+        };
+        let photo = slots.iter().any(|s| s.asset == id && !s.video);
+        let thumbnail = photo && thumbnail_file(app, id).await?.is_some();
+        out.insert(id, OfflineFrame { offline, thumbnail });
+    }
+    Ok(out)
+}
+
+/// A photo's medium thumbnail, when it is on disk: what its slot frame
+/// shows. It lives in the library directory, so it never goes offline.
+async fn thumbnail_file(app: &AppState, id: AssetId) -> Result<Option<PathBuf>, ServerError> {
+    let Some(detail) = app
+        .repo
+        .fetch_by_id(id)
+        .await
+        .map_err(ServerError::DbFailed)?
+        .filter(|d| d.thumbnails_generated)
+    else {
+        return Ok(None);
+    };
+    let path = eidetic_ingest::thumbnail::thumbnail_path(
+        &app.library_dir,
+        &detail.hash,
+        eidetic_ingest::thumbnail::ThumbSize::Medium,
+    );
+    let is_file = tokio::fs::metadata(&path).await.is_ok_and(|m| m.is_file());
+    Ok(is_file.then_some(path))
+}
+
+fn slot_card(n: usize, slot: &SlotView, offline: Option<&OfflineFrame>) -> Markup {
     html! {
         a class="slot-card" href=(format!("/reel/slots/{n}")) {
-            img src=(frame_url(n, slot)) loading="lazy" alt=(format!("slot {n}"));
+            @match offline {
+                Some(o) if !o.thumbnail => {
+                    div class="offline-notice" title=(o.offline.to_string()) { (o.offline.to_string()) }
+                }
+                _ => { img src=(frame_url(n, slot)) loading="lazy" alt=(format!("slot {n}")); }
+            }
             div class="facts" {
+                @if let Some(o) = offline.filter(|o| o.thumbnail) {
+                    span class="offline-notice" { (o.offline.to_string()) }
+                }
                 span class="name" { (n) ". " (slot_name(slot)) }
                 span {
                     @if slot.video { "video from " (clock(slot.start)) " · " }
@@ -509,6 +573,10 @@ async fn slot_page(
         Ok(s) => s,
         Err(r) => return *r,
     };
+    let offline = match offline_frames(&state.app, std::slice::from_ref(&slot)).await {
+        Ok(mut o) => o.remove(&slot.asset),
+        Err(e) => return e.into_response(),
+    };
     let query = q.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let (found, empty_note) = if slot.pinned {
         (Vec::new(), None)
@@ -528,8 +596,14 @@ async fn slot_page(
             p { a href="/reel" { "← the reel" } }
             h2 { "Slot " (n) " of " (view.slots.len()) ": " (slot_name(&slot)) }
             div class="current" {
-                img src=(frame_url(n, &slot)) alt=(format!("slot {n}"));
+                @match &offline {
+                    Some(o) if !o.thumbnail => { (crate::handlers::offline_notice(&o.offline)) }
+                    _ => { img src=(frame_url(n, &slot)) alt=(format!("slot {n}")); }
+                }
                 div {
+                    @if let Some(o) = offline.as_ref().filter(|o| o.thumbnail) {
+                        (crate::handlers::offline_notice(&o.offline))
+                    }
                     p {
                         @if slot.video { "Video from " (clock(slot.start)) ", " }
                         @else { "Photo, " }
@@ -1008,7 +1082,9 @@ async fn preview_file(State(state): State<Arc<ReelState>>, req: Request) -> Resp
 
 /// A slot's picture as the reel shows it, small: a video's frame at its
 /// in-point, a photo's medium thumbnail (its original when it has none),
-/// turned as the render turns it.
+/// turned as the render turns it. The original is the file the database
+/// resolves now, as `/raw` serves it; an offline one answers 503
+/// `offline: …`.
 async fn frame(
     State(state): State<Arc<ReelState>>,
     Path(n): Path<usize>,
@@ -1031,21 +1107,22 @@ async fn frame(
     let thumb = if slot.video {
         None
     } else {
-        match state.app.repo.fetch_by_id(slot.asset).await {
-            Ok(d) => d.filter(|d| d.thumbnails_generated).map(|d| {
-                eidetic_ingest::thumbnail::thumbnail_path(
-                    &state.app.library_dir,
-                    &d.hash,
-                    eidetic_ingest::thumbnail::ThumbSize::Medium,
-                )
-            }),
-            Err(e) => return ServerError::DbFailed(e).into_response(),
+        match thumbnail_file(&state.app, slot.asset).await {
+            Ok(t) => t,
+            Err(e) => return e.into_response(),
         }
+    };
+    let picture = match thumb {
+        Some(path) => Picture::Thumbnail(path),
+        None => match crate::handlers::original(&state.app, slot.asset).await {
+            Ok(path) => Picture::Original(path),
+            Err(e) => return e.into_response(),
+        },
     };
     let Ok(_permit) = state.frames.acquire().await else {
         return text(StatusCode::SERVICE_UNAVAILABLE, "shutting down");
     };
-    let grabbed = tokio::task::spawn_blocking(move || slot_picture(&slot, thumb.as_deref())).await;
+    let grabbed = tokio::task::spawn_blocking(move || slot_picture(&slot, &picture)).await;
     match grabbed {
         Ok(Ok(bytes)) => (
             [
@@ -1072,19 +1149,27 @@ async fn frame(
     }
 }
 
+/// What a slot's frame is made from.
+enum Picture {
+    /// A photo's medium thumbnail, already upright.
+    Thumbnail(PathBuf),
+    /// The original, as resolved now.
+    Original(PathBuf),
+}
+
 /// The JPEG [`frame`] serves. Runs on a blocking thread: ffmpeg and image
 /// decoding block.
-fn slot_picture(slot: &SlotView, thumb: Option<&std::path::Path>) -> Result<Vec<u8>, String> {
-    let img = if slot.video {
-        let sdr = eidetic_ingest::video::sdr_filter(&slot.source);
-        eidetic_ingest::video::extract_frame(&slot.source, slot.start, sdr)
-            .map_err(|e| e.to_string())?
-            .ok_or("ffmpeg is not installed")?
-    } else {
-        match thumb.filter(|p| p.is_file()) {
-            Some(p) => image::open(p).map_err(|e| e.to_string())?,
-            None => eidetic_ml::image_io::load_oriented_image(&slot.source)
-                .map_err(|e| e.to_string())?,
+fn slot_picture(slot: &SlotView, picture: &Picture) -> Result<Vec<u8>, String> {
+    let img = match picture {
+        Picture::Thumbnail(p) => image::open(p).map_err(|e| e.to_string())?,
+        Picture::Original(p) if slot.video => {
+            let sdr = eidetic_ingest::video::sdr_filter(p);
+            eidetic_ingest::video::extract_frame(p, slot.start, sdr)
+                .map_err(|e| e.to_string())?
+                .ok_or("ffmpeg is not installed")?
+        }
+        Picture::Original(p) => {
+            eidetic_ml::image_io::load_oriented_image(p).map_err(|e| e.to_string())?
         }
     };
     let img = img.thumbnail(360, 360);
@@ -1130,7 +1215,6 @@ mod tests {
             .unwrap();
         let slot = |rotate| SlotView {
             asset: AssetId::new(),
-            source: source.clone(),
             filename: None,
             video: false,
             start: 0.0,
@@ -1143,7 +1227,7 @@ mod tests {
             moment: None,
         };
         let portrait = |rotate| {
-            let jpeg = slot_picture(&slot(rotate), None).unwrap();
+            let jpeg = slot_picture(&slot(rotate), &Picture::Original(source.clone())).unwrap();
             let img = image::load_from_memory(&jpeg).unwrap();
             img.height() > img.width()
         };

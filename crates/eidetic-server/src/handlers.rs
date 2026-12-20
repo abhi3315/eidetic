@@ -149,24 +149,31 @@ pub(crate) async fn embed_query(state: &AppState, text: &str) -> Result<Vec<f32>
         .map_err(ServerError::EmbedFailed)
 }
 
-/// Where to read asset `id`'s original now: its stored path for a copy (no
+/// Where to read each of `ids`' originals now: a copy's stored path (no
 /// root is probed), else a present location whose file still matches what
-/// was hashed. An offline original is [`ServerError::Offline`].
+/// was hashed, else why it is offline. Ids that do not exist are left out.
+pub(crate) async fn originals_of(
+    state: &AppState,
+    ids: &[eidetic_core::AssetId],
+) -> Result<std::collections::HashMap<eidetic_core::AssetId, eidetic_db::Original>, ServerError> {
+    let roots = state.repo.roots();
+    let snapshot = roots
+        .snapshot_for(ids)
+        .await
+        .map_err(ServerError::DbFailed)?;
+    roots
+        .originals(ids, &snapshot)
+        .await
+        .map_err(ServerError::DbFailed)
+}
+
+/// Where to read asset `id`'s original now ([`originals_of`]). An offline
+/// original is [`ServerError::Offline`].
 pub(crate) async fn original(
     state: &AppState,
     id: eidetic_core::AssetId,
 ) -> Result<std::path::PathBuf, ServerError> {
-    let roots = state.repo.roots();
-    let snapshot = roots
-        .snapshot_for(&[id])
-        .await
-        .map_err(ServerError::DbFailed)?;
-    match roots
-        .originals(&[id], &snapshot)
-        .await
-        .map_err(ServerError::DbFailed)?
-        .remove(&id)
-    {
+    match originals_of(state, &[id]).await?.remove(&id) {
         Some(eidetic_db::Original::Path(path)) => Ok(path),
         Some(eidetic_db::Original::Offline(offline)) => {
             Err(ServerError::Offline(offline.to_string()))
@@ -287,14 +294,21 @@ pub(crate) async fn asset_detail(
     let title = detail.original_filename;
     let body = html! {
         @if let Some(offline) = offline {
-            p class="offline-notice" {
-                "The original cannot be opened now (" (offline.to_string()) "). Thumbnails and \
-                 metadata are kept; mount the root and run \u{60}eidetic rescan\u{60}."
-            }
+            (offline_notice(&offline))
         }
         (detail_page(&view, &people))
     };
     Ok(Html(layout(&title, body).into_string()))
+}
+
+/// What a page shows in place of an original that cannot be opened now.
+pub(crate) fn offline_notice(offline: &eidetic_db::Offline) -> maud::Markup {
+    maud::html! {
+        p class="offline-notice" {
+            "The original cannot be opened now (" (offline.to_string()) "). Thumbnails and \
+             metadata are kept."
+        }
+    }
 }
 
 pub(crate) async fn asset_raw(
