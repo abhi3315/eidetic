@@ -2520,7 +2520,8 @@ mod tests {
             "shape-split not placed: the drop's first stretch (slots 1-4) has no 3 slots \
              in a row of 0.25-3 s each within 10 s in all (its slots run 4.0-4.1 s)"
         );
-        // section_of covers every span, the slots only the filled ones.
+        // A section_of longer than the slots is tolerated: its extra
+        // entries are ignored.
         let mut s = slots(&[1.0; 2]);
         let (u, note) = place_shape_split(&mut s, &[0, 0, 1, 1, 1], 1, "drop", &split());
         assert!(u.is_none());

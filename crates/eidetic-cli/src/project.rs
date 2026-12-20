@@ -1394,9 +1394,10 @@ async fn plan_prompt(
         grid.is_some().then_some(&focus),
     );
 
-    // Voiceover: each spoken span becomes a search; its best
-    // un-recently-used hit long enough for it becomes the shot for exactly
-    // that span.
+    // Voiceover: each spoken span becomes a search, and its best
+    // un-recently-used hit long enough for it becomes the span's shot. A
+    // span with none is held by the shot before or carried into the next
+    // (reel::place_span), so one shot may cover several spans.
     let mut voiceover_pairs: Option<Vec<(f64, SearchResult)>> = None;
     let mut voiceover_short = 0;
     if let Some(segments) = &voiceover_segments {
@@ -1504,7 +1505,7 @@ async fn plan_prompt(
                 &project.slots,
                 cut.short_clips,
                 rule,
-                grid.is_some().then_some(cut.spans_end),
+                cut.spans_end,
                 &within,
             ));
             projects.push((project, notes));
@@ -1525,13 +1526,12 @@ async fn plan_prompt(
             finish_slots(&repo, model_id, &mut slots, &within).await?;
             (slots, voiceover_short, Some(total))
         }
-        (None, Some(g)) => {
-            let cut = reel::plan_synced(&results, g, total, &scenes, &focus, &signals);
-            (cut.slots, cut.short_clips, Some(cut.spans_end))
-        }
-        (None, None) => {
-            let cut = reel::plan(&results, total, &scenes, &signals);
-            (cut.slots, cut.short_clips, None)
+        (None, _) => {
+            let cut = match &grid {
+                Some(g) => reel::plan_synced(&results, g, total, &scenes, &focus, &signals),
+                None => reel::plan(&results, total, &scenes, &signals),
+            };
+            (cut.slots, cut.short_clips, cut.spans_end)
         }
     };
     if voiceover_pairs.is_none() {
@@ -2198,7 +2198,7 @@ async fn plan_recipe(
             &project.slots,
             cut.short_clips,
             reel::FILLS_ITS_SLOT,
-            Some(cut.spans_end),
+            cut.spans_end,
             &within,
         ));
         if asks_effects {

@@ -1145,7 +1145,7 @@ pub fn plan(
         slots,
         first_span: Vec::new(),
         short_clips: short.len(),
-        spans_end: target_secs,
+        spans_end: None,
     }
 }
 
@@ -1161,8 +1161,9 @@ pub struct Cut {
     /// nowhere in the reel.
     pub short_clips: usize,
     /// Where the planned spans end: the reel's length when every one is
-    /// filled ([`plan`]: its target).
-    pub spans_end: f64,
+    /// filled. None for [`plan`], which stops at the shot that would pass
+    /// its target.
+    pub spans_end: Option<f64>,
 }
 
 /// Whether `r` has the footage to fill `secs` from its own in-point: a
@@ -3864,7 +3865,7 @@ pub fn plan_sections(p: &SectionPlan<'_>) -> Cut {
         slots,
         first_span,
         short_clips,
-        spans_end: p.spans.last().map_or(0.0, |s| s.end),
+        spans_end: Some(p.spans.last().map_or(0.0, |s| s.end)),
     }
 }
 
@@ -4692,6 +4693,12 @@ mod tests {
         let (start, len) = clip_bounds(10.0, Some(60.0), &[9.8, 10.4]);
         assert!((start - 9.8).abs() < 1e-9);
         assert!((len - 0.6).abs() < 1e-9);
+
+        // Final shot [9.8, 10.0) of a 10 s file: the half-second floor
+        // starts the cut early, in the shot before, so it ends at the end.
+        let (start, len) = clip_bounds(9.9, Some(10.0), &[9.8]);
+        assert!((start - 9.5).abs() < 1e-9, "{start}");
+        assert!((len - 0.5).abs() < 1e-9, "{len}");
     }
 
     // -- plan_sections (recipes) --------------------------------------------
@@ -5036,8 +5043,48 @@ mod tests {
         let lens: Vec<f64> = cut.slots.iter().map(|s| s.duration).collect();
         assert_eq!(lens, vec![1.0, 3.0, 1.0]);
         assert_eq!(cut.first_span, vec![0, 1, 3]);
-        assert_eq!((cut.short_clips, cut.spans_end), (1, 5.0));
+        assert_eq!((cut.short_clips, cut.spans_end), (1, Some(5.0)));
         assert!(cut.slots[0].start + 1.0 <= 1.2 + 1e-9);
+    }
+
+    /// A slot that holds on through an empty span keeps the section of the
+    /// span it starts on, and the next joint compares the two spans it
+    /// separates: a section change at that joint crossfades, one inside the
+    /// held slot leaves no joint to soften.
+    #[test]
+    fn plan_sections_joins_across_a_section_boundary() {
+        let pool = vec![
+            hit(0.9, None, None),
+            hit(0.85, Some(0.6), Some(1.2)),
+            hit(0.8, None, None),
+            hit(0.75, Some(0.6), Some(1.2)),
+        ];
+        let spans = spans_of(&[1.0, 1.0, 2.0, 1.0]);
+        let (scenes, focus, sig) = (HashMap::new(), HashMap::new(), Signals::default());
+        let calm = prefs(Lean::Any, Transition::Cut);
+        // The empty 2 s span ends section 0, then starts section 1.
+        for (section, fade_at_slot_2) in [([0, 0, 0, 1], true), ([0, 0, 1, 1], false)] {
+            let cut = plan_sections(&SectionPlan {
+                spans: &spans,
+                section: &section,
+                pools: &[&pool, &pool],
+                prefs: &[calm, calm],
+                priority: &[3],
+                scenes: &scenes,
+                focus: &focus,
+                signals: &sig,
+                by_time: false,
+            });
+            assert_eq!(cut.first_span, vec![0, 1, 3], "{section:?}");
+            let slot_sections: Vec<usize> = cut.first_span.iter().map(|&i| section[i]).collect();
+            assert_eq!(slot_sections, vec![0, 0, 1], "{section:?}");
+            assert_eq!(cut.slots[1].transition_in, Transition::Cut, "{section:?}");
+            assert_eq!(
+                matches!(cut.slots[2].transition_in, Transition::Crossfade { .. }),
+                fade_at_slot_2,
+                "{section:?}"
+            );
+        }
     }
 
     /// When the shot before an unfillable span is a clip too short to hold
@@ -5064,7 +5111,8 @@ mod tests {
         assert_eq!(ids, vec![pool[1].id], "the hero for span 2 is dropped");
         assert_eq!(cut.short_clips, 1);
         assert!(
-            short_reel_note(total_secs(&cut.slots), cut.spans_end, "")
+            cut.spans_end
+                .and_then(|end| short_reel_note(total_secs(&cut.slots), end, ""))
                 .is_some_and(|n| n.starts_with("the reel runs 1.0 s of 4.0 s"))
         );
 
@@ -6004,9 +6052,35 @@ mod tests {
         assert_eq!(cut.short_clips, 1);
     }
 
+    /// Clips too short for any span are no supply: with four of them at the
+    /// top of the ranking and twelve long clips for sixteen split hot bars,
+    /// four bars merge back so the twelve fill the whole track.
+    #[test]
+    fn plan_synced_merges_bars_when_short_clips_lead_the_ranking() {
+        let mut grid = inferred_grid(20.0, (0..40).step_by(4).collect());
+        grid.high_energy = vec![(0.0, 20.0)];
+        assert_eq!(beat_spans(&grid, 16.0).len(), 16);
+        let mut results: Vec<SearchResult> = (0..4)
+            .map(|i| hit(0.9 - i as f32 * 0.001, Some(0.05), Some(0.15)))
+            .collect();
+        results.extend((0..12).map(|i| hit(0.85 - i as f32 * 0.001, Some(5.0), Some(30.0))));
+        let cut = plan_synced(
+            &results,
+            &grid,
+            16.0,
+            &HashMap::new(),
+            &HashMap::new(),
+            &Signals::default(),
+        );
+        assert_eq!(cut.slots.len(), 12, "{:?}", cut.slots);
+        assert_eq!(cut.spans_end, Some(16.0));
+        assert_eq!(short_reel_note(total_secs(&cut.slots), 16.0, ""), None);
+        assert_eq!(cut.short_clips, 4);
+    }
+
     /// The silent plan cuts at least half a second, so a 0.15 s clip is
-    /// left out rather than cut past its end; a long clip near its end is
-    /// cut back to finish inside the file.
+    /// left out rather than cut past its end; a long clip matched near its
+    /// end still finishes inside the file.
     #[test]
     fn plan_leaves_out_a_clip_too_short_for_its_cut() {
         let short = hit(0.9, Some(0.05), Some(0.15));
