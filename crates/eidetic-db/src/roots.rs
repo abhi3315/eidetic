@@ -297,7 +297,6 @@ pub struct LinkedAsset {
     pub hash: Sha256,
     pub referenced: bool,
     pub storage_path: PathBuf,
-    pub file_size: u64,
     /// Its locations there not marked missing: relative path, size and
     /// mtime as hashed, by path.
     pub locations: Vec<(String, u64, i64)>,
@@ -797,9 +796,9 @@ impl RootsRepo {
     /// `under` (relative, '/'-separated; "" for the whole root) that is not
     /// marked missing, with those locations; ordered by their first path.
     pub async fn linked_under(&self, root: RootId, under: &str) -> crate::Result<Vec<LinkedAsset>> {
-        type Row = (String, String, String, String, i64, String, i64, i64);
+        type Row = (String, String, String, String, String, i64, i64);
         let rows: Vec<Row> = sqlx::query_as(
-            "SELECT a.id, a.hash, a.storage_mode, a.storage_path, a.file_size, \
+            "SELECT a.id, a.hash, a.storage_mode, a.storage_path, \
                     l.rel_path, l.size, l.mtime_ns \
              FROM asset_locations l JOIN assets a ON a.id = l.asset_id \
              WHERE l.root_id = ? AND l.missing_since IS NULL \
@@ -811,7 +810,7 @@ impl RootsRepo {
         .map_err(crate::Error::Query)?;
         let mut out: Vec<LinkedAsset> = Vec::new();
         // Filtered here, not with LIKE: '%' and '_' occur in file names.
-        for (id, hash, mode, storage_path, file_size, rel, size, mtime_ns) in rows {
+        for (id, hash, mode, storage_path, rel, size, mtime_ns) in rows {
             if !is_under(&rel, under) {
                 continue;
             }
@@ -822,7 +821,6 @@ impl RootsRepo {
                     hash: parse_hash(&hash),
                     referenced: mode == "reference",
                     storage_path: PathBuf::from(storage_path),
-                    file_size: file_size as u64,
                     locations: Vec::new(),
                 });
             }

@@ -2,7 +2,9 @@
 //! referenced in place, and rescanning it. Nothing here writes inside a
 //! root; derived files go to the library directory as for copies.
 
-use crate::import::{Identified, RefOutcome, identify_in_place, import_referenced};
+use crate::import::{
+    Identified, RefOutcome, identify_in_place, import_referenced, unchanged_since,
+};
 use crate::store::{cas_files, own_copy};
 use crate::{Error, Result};
 use eidetic_core::geocoder::Geocoder;
@@ -523,13 +525,20 @@ pub enum DropStep {
     },
     /// No location under the directory was confirmed to hold the asset's
     /// bytes, so `copies` stay. `got` is what `reference` holds now (that
-    /// location was dropped); None in a dry run, where its size or mtime
-    /// changed since it was linked.
+    /// location was dropped).
     Kept {
         asset: AssetId,
         reference: PathBuf,
         copies: Vec<PathBuf>,
-        got: Option<Sha256>,
+        got: Sha256,
+    },
+    /// A dry run: no location has the size and mtime it was linked at
+    /// (`reference` is the first), so a real run re-hashes them and may
+    /// keep `copies`.
+    WouldKeep {
+        asset: AssetId,
+        reference: PathBuf,
+        copies: Vec<PathBuf>,
     },
     /// A location could not be checked (the copy stays), or a copy could
     /// not be deleted after the switch (the asset is whole in reference
@@ -548,6 +557,8 @@ pub struct DropSummary {
     pub dropped: u32,
     /// Bytes deleted (in a dry run: that would be).
     pub freed: u64,
+    /// Assets whose copies stay (in a dry run: that might, by size and
+    /// mtime).
     pub kept: u32,
     pub failed: u32,
     pub outside: u32,
@@ -578,21 +589,17 @@ fn check_locations(locations: Vec<(String, PathBuf, PathBuf)>, hash: &Sha256) ->
             out.failed.get_or_insert(Error::NotRegularFile(path));
             continue;
         }
-        let stamped = || {
-            std::fs::symlink_metadata(&path)
-                .map(|md| eidetic_core::roots::stamp(&md))
-                .map_err(|source| Error::Io {
-                    path: path.clone(),
-                    source,
-                })
-        };
-        let read = stamped().and_then(|before| {
-            let got = crate::hash_file(&path)?;
-            if stamped()? != before {
-                return Err(Error::ChangedWhileReading(path.clone()));
-            }
-            Ok((got, before))
-        });
+        let read = std::fs::symlink_metadata(&path)
+            .map_err(|source| Error::Io {
+                path: path.clone(),
+                source,
+            })
+            .and_then(|md| {
+                let before = eidetic_core::roots::stamp(&md);
+                let got = crate::hash_file(&path)?;
+                unchanged_since(&path, before)?;
+                Ok((got, before))
+            });
         match read {
             Ok((got, stamp)) if got == *hash => {
                 out.verified = Some((rel, path, stamp));
@@ -643,7 +650,7 @@ pub async fn drop_copies(
                 summary.dropped += 1;
                 summary.freed += bytes;
             }
-            DropStep::Kept { .. } => summary.kept += 1,
+            DropStep::Kept { .. } | DropStep::WouldKeep { .. } => summary.kept += 1,
             DropStep::Failed { .. } => summary.failed += 1,
             DropStep::Outside { .. } => summary.outside += 1,
         }
@@ -683,8 +690,8 @@ async fn drop_one(
             Some(true) if !copies.contains(&asset.storage_path) => {
                 copies.push(asset.storage_path.clone());
             }
-            // Among the shard's files already, or gone: the switch then
-            // repairs the asset and frees nothing.
+            // Already listed among the shard's files; or gone, when the
+            // switch only repairs the asset and frees nothing.
             _ => {}
         }
     }
@@ -723,11 +730,10 @@ async fn drop_one(
                 copies,
                 bytes,
             },
-            None => DropStep::Kept {
+            None => DropStep::WouldKeep {
                 asset: asset.id,
                 reference: first,
                 copies,
-                got: None,
             },
         }));
     }
@@ -759,7 +765,7 @@ async fn drop_one(
                     asset: asset.id,
                     reference,
                     copies,
-                    got: Some(got),
+                    got,
                 }),
                 (None, Some(error)) => Some(DropStep::Failed {
                     asset: asset.id,
@@ -779,10 +785,21 @@ async fn drop_one(
     // The switch is committed: from here the asset is whole whatever
     // happens to its copies.
     let library = library_dir.to_path_buf();
+    let original = reference.clone();
     let removed = tokio::task::spawn_blocking(move || {
+        let original = file_id(&original).map_err(|source| Error::Io {
+            path: original.clone(),
+            source,
+        })?;
         let mut freed = 0u64;
         for copy in copies {
             if own_copy(&copy, &library) != Some(true) {
+                continue;
+            }
+            // The original itself reached through another path (a hard
+            // link, a bind mount, a case variant on a case-insensitive
+            // disk): deleting it would delete the bytes just switched to.
+            if file_id(&copy).is_ok_and(|id| id == original) {
                 continue;
             }
             let len = std::fs::symlink_metadata(&copy).map_or(0, |md| md.len());
@@ -807,6 +824,21 @@ async fn drop_one(
             error,
         },
     }))
+}
+
+/// What names the file at `path` whatever path reaches it: its device and
+/// inode.
+#[cfg(unix)]
+fn file_id(path: &Path) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).map(|md| (md.dev(), md.ino()))
+}
+
+/// What names the file at `path` whatever path reaches it: its canonical
+/// path.
+#[cfg(not(unix))]
+fn file_id(path: &Path) -> std::io::Result<PathBuf> {
+    std::fs::canonicalize(path)
 }
 
 fn join_error(e: tokio::task::JoinError) -> Error {

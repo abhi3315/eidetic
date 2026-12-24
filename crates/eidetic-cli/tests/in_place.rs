@@ -858,6 +858,51 @@ fn relink_switches_a_copy_library_and_projects_follow() {
     assert_eq!(offline_count(h), (3, 3));
 }
 
+/// `relink --drop-copies` exits 1 when an original holds other bytes and
+/// its copy is kept; the dry run before it only warns that the original's
+/// size or mtime changed.
+#[test]
+fn relink_exits_1_when_it_keeps_a_copy() {
+    let home = scratch();
+    let h = home.path();
+    let incoming = h.join("incoming");
+    jpeg(&incoming.join("a.jpg"), 5);
+    ok(h, &["import", incoming.to_str().unwrap()]);
+    let a = asset_of(h, &incoming.join("a.jpg"));
+    let originals = h.join("originals");
+    std::fs::create_dir_all(&originals).unwrap();
+    let file = originals.join("a.jpg");
+    std::fs::copy(incoming.join("a.jpg"), &file).unwrap();
+    let arg = originals.to_str().unwrap();
+    ok(h, &["relink", arg]);
+
+    let mut bytes = std::fs::read(&file).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0xff;
+    std::fs::write(&file, &bytes).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000))
+        .unwrap();
+
+    let (out, err) = ok(h, &["relink", arg, "--drop-copies", "--dry-run"]);
+    assert!(err.contains(&format!("WOULD KEEP  {}", a.id)), "{err}");
+    assert!(
+        out.contains("Would keep 1 (original changed since linked)"),
+        "{out}"
+    );
+
+    let out = eidetic(h, &["relink", arg, "--drop-copies"]);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains(&format!("KEPT    {}", a.id)), "{err}");
+    assert!(text(&out.stdout).contains("Kept 1 (original differs)"));
+    assert!(a.storage_path.is_file());
+    assert!(!fetch(h, a.id).unwrap().referenced);
+}
+
 /// `verify` names a copy left beside a referenced asset (a relink stopped
 /// between switching the asset and deleting its copy) as LEFTOVER, not an
 /// orphan, and the next `relink --drop-copies` removes it.

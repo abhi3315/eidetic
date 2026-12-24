@@ -2935,21 +2935,20 @@ async fn relink(dir: &std::path::Path, drop_copies: bool, dry_run: bool) -> anyh
                     asset,
                     reference,
                     copies,
-                    got: Some(got),
+                    got,
                 } => eprintln!(
                     "KEPT    {asset}  {}: {} holds other bytes ({got}); that location was \
                      dropped and the copy stays",
                     list(copies),
                     reference.display()
                 ),
-                DropStep::Kept {
+                DropStep::WouldKeep {
                     asset,
                     reference,
                     copies,
-                    got: None,
                 } => eprintln!(
-                    "KEPT    {asset}  {}: {} changed size or mtime since it was linked (a real \
-                     run re-hashes it)",
+                    "WOULD KEEP  {asset}  {}: {} changed size or mtime since it was linked (a \
+                     real run re-hashes it)",
                     list(copies),
                     reference.display()
                 ),
@@ -2981,15 +2980,21 @@ async fn relink(dir: &std::path::Path, drop_copies: bool, dry_run: bool) -> anyh
         );
     }
     if d.kept + d.failed + d.outside > 0 {
+        let kept = if dry_run {
+            format!("Would keep {} (original changed since linked)", d.kept)
+        } else {
+            format!("Kept {} (original differs)", d.kept)
+        };
         println!(
-            "Kept {} (original differs), failed {}, left {} outside the library directory",
-            d.kept, d.failed, d.outside
+            "{kept}, failed {}, left {} outside the library directory",
+            d.failed, d.outside
         );
     }
     if d.interrupted {
         println!("Interrupted (Ctrl-C); every asset is whole; re-run to continue.");
     }
-    failed |= d.kept > 0 || d.failed > 0 || d.interrupted;
+    // A dry run keeps nothing: its WOULD KEEP is a guess from size and mtime.
+    failed |= (d.kept > 0 && !dry_run) || d.failed > 0 || d.interrupted;
     if failed {
         std::process::exit(1);
     }

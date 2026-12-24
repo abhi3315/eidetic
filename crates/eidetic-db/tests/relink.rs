@@ -108,6 +108,7 @@ impl Copied {
                     DropStep::Dropped { asset, .. } => ("dropped", *asset),
                     DropStep::WouldDrop { asset, .. } => ("would drop", *asset),
                     DropStep::Kept { asset, .. } => ("kept", *asset),
+                    DropStep::WouldKeep { asset, .. } => ("would keep", *asset),
                     DropStep::Failed { asset, .. } => ("failed", *asset),
                     DropStep::Outside { asset, .. } => ("outside", *asset),
                 });
@@ -243,9 +244,10 @@ async fn relink_links_matching_files_and_imports_nothing() {
 
 #[tokio::test]
 async fn relink_inside_a_root_walks_only_that_part_and_overlaps_are_refused() {
-    let lib = copied(&["a.jpg", "b.jpg"]).await;
+    let lib = copied(&["a.jpg", "b.jpg", "c.jpg"]).await;
     lib.place("a.jpg", "x/a.jpg");
     lib.place("b.jpg", "y/b.jpg");
+    lib.place("c.jpg", "x2/c.jpg");
     let originals = lib.base.join("originals");
     // Registers the root without linking anything.
     lib.target(&originals).await;
@@ -261,6 +263,34 @@ async fn relink_inside_a_root_walks_only_that_part_and_overlaps_are_refused() {
         .collect();
     assert_eq!(rels, ["x/a.jpg"]);
 
+    // With every file linked, dropping under x switches only x's asset.
+    let whole = lib.target(&originals).await;
+    assert_eq!(relink(&whole, &lib.repo).await.unwrap().linked, 2);
+    let (s, steps) = lib.drop(&target, false, None).await;
+    assert_eq!(steps, [("dropped", lib.id("a.jpg"))]);
+    assert_eq!(s.dropped, 1);
+    for name in ["b.jpg", "c.jpg"] {
+        let d = lib.detail(name).await;
+        assert!(!d.referenced && d.storage_path.is_file(), "{name} switched");
+    }
+
+    // A folder the root's excludes leave out is refused.
+    eidetic_ingest::register_root(
+        &originals,
+        eidetic_db::ExcludeChange::Add(vec![eidetic_core::roots::Pattern::parse("y").unwrap()]),
+        &lib.config,
+        &lib.repo.roots(),
+    )
+    .await
+    .unwrap();
+    let err = relink_target(&originals.join("y"), &lib.config, &lib.repo.roots())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, eidetic_ingest::Error::Excluded { .. }),
+        "{err}"
+    );
+
     for dir in [lib.base.clone(), lib.config.paths.library_dir.clone()] {
         let err = relink_target(&dir, &lib.config, &lib.repo.roots())
             .await
@@ -272,6 +302,18 @@ async fn relink_inside_a_root_walks_only_that_part_and_overlaps_are_refused() {
         );
     }
     assert_eq!(lib.repo.roots().list_roots().await.unwrap().len(), 1);
+
+    // An empty root (an unmounted mount point) is refused.
+    for entry in std::fs::read_dir(&originals).unwrap() {
+        std::fs::remove_dir_all(entry.unwrap().path()).unwrap();
+    }
+    let err = relink_target(&originals, &lib.config, &lib.repo.roots())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, eidetic_ingest::Error::RootUnavailable { .. }),
+        "{err}"
+    );
 }
 
 /// Overwrite `path` with other bytes of the same length, keeping its mtime:
@@ -379,9 +421,120 @@ async fn drop_copies_deletes_a_copy_only_after_rehashing_its_original() {
     assert_eq!(derived(&lib.pool).await, derived_before);
     assert_whole(&lib).await;
 
-    // A second run has nothing left to drop; c still differs.
-    let (again, _) = lib.drop(&target, false, None).await;
-    assert_eq!((again.dropped, again.kept), (0, 0), "{again:?}");
+    // A second run has nothing left to drop: c lost its only location
+    // here, so it is not looked at again.
+    let (again, steps) = lib.drop(&target, false, None).await;
+    assert!(steps.is_empty(), "{steps:?}");
+    assert_eq!(
+        (again.dropped, again.kept, again.failed, again.outside),
+        (0, 0, 0, 0),
+        "{again:?}"
+    );
+}
+
+/// Set `path`'s mtime to `secs` after the epoch.
+fn set_mtime(path: &Path, secs: u64) {
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_second_relink_leaves_edited_paths_to_rescan() {
+    let lib = copied(&["a.jpg", "b.jpg", "c.jpg", "d.jpg"]).await;
+    for name in ["a.jpg", "b.jpg", "c.jpg", "d.jpg"] {
+        lib.place(name, name);
+    }
+    let originals = lib.base.join("originals");
+    let target = lib.target(&originals).await;
+    assert_eq!(relink(&target, &lib.repo).await.unwrap().linked, 4);
+
+    // a now holds b's bytes and b bytes the library does not hold; c is
+    // touched (same bytes, new mtime) and d's location is marked missing.
+    std::fs::copy(lib.base.join("incoming/b.jpg"), originals.join("a.jpg")).unwrap();
+    set_mtime(&originals.join("a.jpg"), 1_000_000);
+    jpeg(&originals.join("b.jpg"), 99);
+    set_mtime(&originals.join("b.jpg"), 1_000_000);
+    set_mtime(&originals.join("c.jpg"), 2_000_000);
+    sqlx::query("UPDATE asset_locations SET missing_since = 1 WHERE rel_path = 'd.jpg'")
+        .execute(&lib.pool)
+        .await
+        .unwrap();
+
+    let s = relink(&lib.target(&originals).await, &lib.repo)
+        .await
+        .unwrap();
+    let mut changed = s.changed.clone();
+    changed.sort();
+    assert_eq!(changed, ["a.jpg", "b.jpg"]);
+    assert_eq!((s.linked, s.already, s.skipped), (0, 2, 2), "{s:?}");
+    assert!(s.no_match.is_empty() && s.failed.is_empty(), "{s:?}");
+
+    // The edited paths still name their old assets, for rescan to follow;
+    // d is no longer missing; c's stamp is the new one.
+    let mut rels: Vec<String> = common::locations(&lib.pool)
+        .await
+        .into_iter()
+        .map(|(rel, asset, missing)| format!("{rel} {asset} {missing}"))
+        .collect();
+    rels.sort();
+    let want: Vec<String> = ["a.jpg", "b.jpg", "c.jpg", "d.jpg"]
+        .iter()
+        .map(|n| format!("{n} {} false", lib.id(n)))
+        .collect();
+    assert_eq!(rels, want);
+    let (mtime,): (i64,) =
+        sqlx::query_as("SELECT mtime_ns FROM asset_locations WHERE rel_path = 'c.jpg'")
+            .fetch_one(&lib.pool)
+            .await
+            .unwrap();
+    assert_eq!(mtime, 2_000_000 * 1_000_000_000);
+}
+
+/// A copy whose stored path is outside the library directory stays with
+/// its asset; a copy that is its original itself (a hard link) is not
+/// deleted after the switch.
+#[tokio::test]
+async fn drop_copies_never_deletes_an_original() {
+    let lib = copied(&["a.jpg", "b.jpg"]).await;
+    lib.place("a.jpg", "a.jpg");
+    let originals = lib.base.join("originals");
+    let a_copy = lib.detail("a.jpg").await.storage_path;
+    let outside = lib.base.join("incoming/a.jpg");
+    sqlx::query("UPDATE assets SET storage_path = ? WHERE storage_path = ?")
+        .bind(outside.to_string_lossy().as_ref())
+        .bind(a_copy.to_string_lossy().as_ref())
+        .execute(&lib.pool)
+        .await
+        .unwrap();
+    let b_copy = lib.detail("b.jpg").await.storage_path;
+    #[cfg(unix)]
+    std::fs::hard_link(&b_copy, originals.join("b.jpg")).unwrap();
+    let target = lib.target(&originals).await;
+    relink(&target, &lib.repo).await.unwrap();
+
+    let (s, steps) = lib.drop(&target, false, None).await;
+    let mut want = vec![("outside", lib.id("a.jpg"))];
+    if cfg!(unix) {
+        want.push(("dropped", lib.id("b.jpg")));
+    }
+    assert_eq!(steps, want);
+    assert_eq!(s.outside, 1);
+    assert!(!lib.detail("a.jpg").await.referenced);
+    assert!(outside.is_file() && a_copy.is_file());
+    if cfg!(unix) {
+        assert_eq!(s.freed, 0);
+        let b = lib.detail("b.jpg").await;
+        assert!(b.referenced);
+        assert!(b_copy.is_file(), "the original's other name was deleted");
+        assert_eq!(
+            eidetic_ingest::hash_file(&original(&lib.repo, b.id).await).unwrap(),
+            b.hash
+        );
+    }
 }
 
 /// Each asset's copy in the library, with its length.

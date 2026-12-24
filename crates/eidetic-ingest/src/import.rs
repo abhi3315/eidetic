@@ -443,7 +443,7 @@ fn hash_in_place(abs: &Path) -> Result<Option<Hashed>> {
 }
 
 /// Refuse `abs` when its size or mtime is no longer `before`.
-fn unchanged_since(abs: &Path, before: (u64, i64)) -> Result<()> {
+pub(crate) fn unchanged_since(abs: &Path, before: (u64, i64)) -> Result<()> {
     let md = std::fs::symlink_metadata(abs).map_err(|source| Error::Io {
         path: abs.to_path_buf(),
         source,
