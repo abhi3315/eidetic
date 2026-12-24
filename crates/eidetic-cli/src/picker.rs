@@ -421,6 +421,92 @@ mod tests {
         assert_eq!(without_modified(&lib.project), without_modified(&b));
     }
 
+    /// A photo slot whose project names a copy since dropped for its
+    /// original in a root (`eidetic relink --drop-copies`), with no
+    /// thumbnail to show, gets its frame from the original; with that root
+    /// unplugged the frame is offline (503), as `/raw` would be.
+    #[tokio::test]
+    async fn a_frame_of_a_dropped_copy_reads_its_original() {
+        let (_guard, root) = real_tempdir();
+        let config = config(&root);
+        let photo = root.join("incoming/a.jpg");
+        std::fs::create_dir_all(photo.parent().unwrap()).unwrap();
+        image::RgbImage::from_fn(96, 64, |x, y| image::Rgb([x as u8 * 2, y as u8 * 3, 90]))
+            .save(&photo)
+            .unwrap();
+        let pool = eidetic_db::connect(&config).await.unwrap();
+        let repo = eidetic_db::AssetsRepo::new(pool.clone());
+        eidetic_ingest::import_dir(photo.parent().unwrap(), &repo, &config.paths, None)
+            .await
+            .unwrap();
+        let hash = eidetic_ingest::hash_file(&photo).unwrap();
+        let id = repo.find_by_hash(&hash.to_string()).await.unwrap().unwrap();
+        let copy = repo.fetch_by_id(id).await.unwrap().unwrap().storage_path;
+
+        let originals = root.join("originals");
+        std::fs::create_dir_all(&originals).unwrap();
+        std::fs::copy(&photo, originals.join("a.jpg")).unwrap();
+        let target = eidetic_ingest::relink_target(&originals, &config, &repo.roots())
+            .await
+            .unwrap();
+        eidetic_ingest::relink(&target, &repo).await.unwrap();
+        let dropped =
+            eidetic_ingest::drop_copies(&target, &repo, &config.paths.library_dir, false, |_| {
+                std::ops::ControlFlow::Continue(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(dropped.dropped, 1);
+        assert!(!copy.exists());
+        std::fs::remove_file(eidetic_ingest::thumbnail::thumbnail_path(
+            &config.paths.library_dir,
+            &hash,
+            eidetic_ingest::thumbnail::ThumbSize::Medium,
+        ))
+        .unwrap();
+
+        let mut p = cut(vec![Slot {
+            source: copy.clone(),
+            ..photo_of(id)
+        }]);
+        p.output = root.join("trip.mp4");
+        let project = root.join("trip.eidetic.json");
+        p.save(&project).unwrap();
+        let router = eidetic_server::test_router_with_reel(
+            repo,
+            eidetic_db::FacesRepo::new(pool),
+            config.paths.library_dir.clone(),
+            "",
+            eidetic_server::ReelDeps {
+                project: project.clone(),
+                hooks: hooks(project, config.clone()),
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(eidetic_server::serve_test_router(listener, router));
+
+        let (status, _, page) = http(addr, "GET", "/reel", None).await;
+        assert_eq!(status, 200, "{page}");
+        let at = page
+            .find("/reel/slots/1/frame?")
+            .expect("the page shows slot 1");
+        let url = &page[at..at + page[at..].find('"').unwrap()];
+        let (status, head, body) = http(addr, "GET", &url.replace("&amp;", "&"), None).await;
+        assert_eq!(status, 200, "{body}");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("content-type: image/jpeg"),
+            "{head}"
+        );
+
+        std::fs::rename(&originals, root.join("unplugged")).unwrap();
+        let (status, _, body) = http(addr, "GET", &url.replace("&amp;", "&"), None).await;
+        assert_eq!(status, 503, "{body}");
+        assert!(body.starts_with("offline:"), "{body}");
+        server.abort();
+    }
+
     /// A project planned before ids existed gets no preview, and nothing
     /// is written for it.
     #[tokio::test]

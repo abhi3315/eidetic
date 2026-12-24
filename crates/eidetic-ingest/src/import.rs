@@ -349,21 +349,14 @@ pub async fn import_referenced(
     config: &Paths,
     geocoder: Option<&Geocoder>,
 ) -> Result<RefOutcome> {
-    let io = |source| Error::Io {
-        path: abs.to_path_buf(),
-        source,
+    let Some(Hashed {
+        hash,
+        mime: mime_type,
+        stamp: before,
+    }) = hash_in_place(abs)?
+    else {
+        return Ok(RefOutcome::Skipped);
     };
-    let md = std::fs::symlink_metadata(abs).map_err(io)?;
-    // The walk saw a regular file; a link swapped in since is not read.
-    if !md.file_type().is_file() {
-        return Err(Error::ChangedWhileReading(abs.to_path_buf()));
-    }
-    let before = eidetic_core::roots::stamp(&md);
-    let mime_type = match crate::meta::detect_mime(abs)? {
-        Some(mime) if is_media(&mime) => mime,
-        _ => return Ok(RefOutcome::Skipped),
-    };
-    let hash = hash_file(abs)?;
     let location = eidetic_db::NewLocation {
         root: root.id,
         rel: rel.to_string(),
@@ -373,10 +366,7 @@ pub async fn import_referenced(
     let roots = repo.roots();
     let hash_hex = hash.to_string();
     if let Some(id) = repo.find_by_hash(&hash_hex).await? {
-        let after = eidetic_core::roots::stamp(&std::fs::symlink_metadata(abs).map_err(io)?);
-        if after != before {
-            return Err(Error::ChangedWhileReading(abs.to_path_buf()));
-        }
+        unchanged_since(abs, before)?;
         roots.add_location(id, &location).await?;
         return Ok(RefOutcome::Linked(id));
     }
@@ -384,8 +374,7 @@ pub async fn import_referenced(
     let meta = read_metadata(abs, &mime_type, abs);
     let thumbnails_generated =
         make_thumbnails(abs, &hash, &mime_type, &meta, &config.library_dir, abs).await;
-    let after = eidetic_core::roots::stamp(&std::fs::symlink_metadata(abs).map_err(io)?);
-    if after != before {
+    if let Err(e) = unchanged_since(abs, before) {
         for size in [
             crate::thumbnail::ThumbSize::Small,
             crate::thumbnail::ThumbSize::Medium,
@@ -396,7 +385,7 @@ pub async fn import_referenced(
                 size,
             ));
         }
-        return Err(Error::ChangedWhileReading(abs.to_path_buf()));
+        return Err(e);
     }
 
     let original_filename = abs
@@ -422,6 +411,76 @@ pub async fn import_referenced(
         // its locations now.
         InsertOutcome::Existing(id) => Ok(RefOutcome::Linked(id)),
     }
+}
+
+/// A file hashed where it is.
+struct Hashed {
+    hash: eidetic_core::Sha256,
+    mime: String,
+    /// Its size and mtime before it was read.
+    stamp: (u64, i64),
+}
+
+/// Hash the regular file `abs` in place, read-only, with its type and its
+/// size and mtime from before the read; None when it is not a photo or
+/// video. A path that is no longer a regular file (a link swapped in since
+/// the walk saw it) is not read.
+fn hash_in_place(abs: &Path) -> Result<Option<Hashed>> {
+    let md = std::fs::symlink_metadata(abs).map_err(|source| Error::Io {
+        path: abs.to_path_buf(),
+        source,
+    })?;
+    if !md.file_type().is_file() {
+        return Err(Error::ChangedWhileReading(abs.to_path_buf()));
+    }
+    let stamp = eidetic_core::roots::stamp(&md);
+    let mime = match crate::meta::detect_mime(abs)? {
+        Some(mime) if is_media(&mime) => mime,
+        _ => return Ok(None),
+    };
+    let hash = hash_file(abs)?;
+    Ok(Some(Hashed { hash, mime, stamp }))
+}
+
+/// Refuse `abs` when its size or mtime is no longer `before`.
+fn unchanged_since(abs: &Path, before: (u64, i64)) -> Result<()> {
+    let md = std::fs::symlink_metadata(abs).map_err(|source| Error::Io {
+        path: abs.to_path_buf(),
+        source,
+    })?;
+    if eidetic_core::roots::stamp(&md) != before {
+        return Err(Error::ChangedWhileReading(abs.to_path_buf()));
+    }
+    Ok(())
+}
+
+/// What [`identify_in_place`] found a file to be.
+#[derive(Debug)]
+pub(crate) enum Identified {
+    /// Its bytes are this asset's; `stamp` is its size and mtime as hashed.
+    Known { id: AssetId, stamp: (u64, i64) },
+    /// Bytes the library does not hold.
+    Unknown,
+    /// Not a photo or video.
+    Skipped,
+}
+
+/// Which asset, if any, holds the bytes of the file `abs`, hashed in place
+/// read-only. Nothing is recorded or written; a file that changes while it
+/// is read is refused ([`Error::ChangedWhileReading`]).
+pub(crate) async fn identify_in_place(abs: &Path, repo: &AssetsRepo) -> Result<Identified> {
+    let Some(hashed) = hash_in_place(abs)? else {
+        return Ok(Identified::Skipped);
+    };
+    let found = repo.find_by_hash(&hashed.hash.to_string()).await?;
+    unchanged_since(abs, hashed.stamp)?;
+    Ok(match found {
+        Some(id) => Identified::Known {
+            id,
+            stamp: hashed.stamp,
+        },
+        None => Identified::Unknown,
+    })
 }
 
 /// Photos and videos only — `infer` recognises a great deal more than that,

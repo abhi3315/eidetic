@@ -80,6 +80,27 @@ enum Command {
         /// A root added with `eidetic import --in-place`.
         root: Option<PathBuf>,
     },
+    /// Switch copied assets to originals in place: every photo or video
+    /// under <dir> whose bytes are already in the library becomes a
+    /// location of that asset (nothing is imported; files that match
+    /// nothing are listed). <dir> becomes a library root, or is (or is
+    /// inside) one already. Walks like `eidetic rescan`; resumable, and a
+    /// second run changes nothing.
+    Relink {
+        /// The directory holding the originals.
+        dir: PathBuf,
+        /// Then switch each linked copy asset to its original and delete
+        /// its copy in the library, each only after re-hashing the original
+        /// and finding the asset's bytes; one that differs keeps its copy.
+        /// Thumbnails, playback copies, faces and embeddings stay.
+        #[arg(long)]
+        drop_copies: bool,
+        /// With --drop-copies: list what would be dropped and the bytes
+        /// freed, without hashing, switching or deleting anything (the link
+        /// step still runs).
+        #[arg(long, requires = "drop_copies")]
+        dry_run: bool,
+    },
     /// Show library statistics.
     Stats,
     /// Generate embeddings for all imported images that don't have one yet.
@@ -781,6 +802,14 @@ async fn main() -> anyhow::Result<()> {
             rescan(root.as_deref()).await?;
         }
 
+        Command::Relink {
+            dir,
+            drop_copies,
+            dry_run,
+        } => {
+            relink(&dir, drop_copies, dry_run).await?;
+        }
+
         Command::Stats => {
             let config = Config::from_env()?;
             let pool = eidetic_db::connect(&config)
@@ -839,7 +868,23 @@ async fn main() -> anyhow::Result<()> {
                     storage.no_location
                 );
             }
+            if storage.relinkable > 0 {
+                println!(
+                    "  relinkable {:>6}   copies whose original is in a root ({}): `eidetic \
+                     relink <root> --drop-copies` frees it",
+                    storage.relinkable,
+                    format_bytes(storage.relinkable_bytes as u64)
+                );
+            }
             println!("Size       {:>8}", format_bytes(s.total_bytes as u64));
+            println!(
+                "  copied   {:>8}   (in the library directory)",
+                format_bytes(storage.copied_bytes as u64)
+            );
+            println!(
+                "  referenced {:>6}   (in library roots)",
+                format_bytes(storage.referenced_bytes as u64)
+            );
             if let Some(earliest) = s.earliest {
                 println!("Earliest   {}", earliest.format("%Y-%m-%d"));
             }
@@ -2080,7 +2125,7 @@ async fn main() -> anyhow::Result<()> {
                 // root is the user's, whatever the asset's mode.
                 let mut paths = Vec::new();
                 if !m.referenced {
-                    match own_copy(&m.storage_path, lib) {
+                    match eidetic_ingest::own_copy(&m.storage_path, lib) {
                         Some(true) => paths.push(m.storage_path.clone()),
                         Some(false) => eprintln!(
                             "  warning: {} is outside the library directory; left in place",
@@ -2137,17 +2182,35 @@ async fn main() -> anyhow::Result<()> {
                 .await
                 .context("failed to list assets")?;
             let total = assets.len();
-            println!("Verifying {total} asset(s)…");
-
-            let mut known = std::collections::HashSet::new();
-            let (mut ok, mut corrupt, mut missing) = (0u32, 0u32, 0u32);
             let roots = repo.roots();
             let referenced = roots.reference_ids().await?;
             let (copies, _): (Vec<_>, Vec<_>) = assets
                 .into_iter()
                 .partition(|(id, _, _)| !referenced.contains(id));
+            println!(
+                "Verifying {total} asset(s) ({} copied, {} referenced)…",
+                copies.len(),
+                referenced.len()
+            );
+
+            let mut known = std::collections::HashSet::new();
+            let (mut ok, mut corrupt, mut missing) = (0u32, 0u32, 0u32);
             let checked = verify_referenced(&roots).await?;
-            ok += checked.ok;
+            // A shard file of a referenced asset is a copy a relink left
+            // behind (stopped between switching the asset and deleting it).
+            let leftover_of: std::collections::HashMap<String, (eidetic_core::AssetId, String)> =
+                roots
+                    .reference_assets()
+                    .await?
+                    .into_iter()
+                    .map(|a| {
+                        let root = a.locations.first().map_or_else(
+                            || "<root>".to_string(),
+                            |l| l.root_path.display().to_string(),
+                        );
+                        (a.hash.to_string(), (a.id, root))
+                    })
+                    .collect();
             for (id, expected, path) in copies {
                 known.insert(expected.clone());
                 let p = path.clone();
@@ -2173,7 +2236,8 @@ async fn main() -> anyhow::Result<()> {
             // Orphans: CAS files (two-level hash shards) whose stem no row
             // claims. Derived trees (.thumbs/.playback/.faces) are skipped —
             // they are regenerable and cleaned by rm.
-            let mut orphans = 0u32;
+            let copied_ok = ok;
+            let (mut orphans, mut leftovers) = (0u32, 0u32);
             let lib = &config.paths.library_dir;
             if lib.is_dir() {
                 for shard in std::fs::read_dir(lib).into_iter().flatten().flatten() {
@@ -2197,7 +2261,17 @@ async fn main() -> anyhow::Result<()> {
                                 .file_stem()
                                 .map(|s| s.to_string_lossy().into_owned())
                                 .unwrap_or_default();
-                            if !known.contains(&stem) {
+                            if known.contains(&stem) {
+                                continue;
+                            }
+                            if let Some((id, root)) = leftover_of.get(&stem) {
+                                eprintln!(
+                                    "LEFTOVER {} (copy of referenced asset {id}; `eidetic relink \
+                                     {root} --drop-copies` removes it after re-hashing)",
+                                    path.display()
+                                );
+                                leftovers += 1;
+                            } else {
                                 eprintln!("ORPHAN   {}", path.display());
                                 orphans += 1;
                             }
@@ -2206,6 +2280,19 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
 
+            println!(
+                "  copied     {copied_ok} ok, {corrupt} corrupt, {missing} missing{}",
+                if leftovers > 0 {
+                    format!(", {leftovers} leftover copy file(s) of referenced assets")
+                } else {
+                    String::new()
+                }
+            );
+            println!(
+                "  referenced {} ok, {} changed, {} offline, {} not checked (root unavailable)",
+                checked.ok, checked.changed, checked.offline, checked.unchecked
+            );
+            ok += checked.ok;
             println!(
                 "Done. {ok} ok, {corrupt} corrupt, {missing} missing, {} changed, {} offline \
                  ({OFFLINE_MEANING}), {} not checked (root unavailable), {orphans} orphan file(s).",
@@ -2750,6 +2837,165 @@ async fn rescan(only: Option<&std::path::Path>) -> anyhow::Result<()> {
 /// [`eidetic_db::RootsRepo::offline_ids`] gives.
 const OFFLINE_MEANING: &str = "referenced assets with no present location";
 
+/// `eidetic relink <dir> [--drop-copies [--dry-run]]` (ADR-0016 §8): link
+/// the files under `dir` to the assets that have their bytes, then, with
+/// `drop_copies`, switch the linked copy assets to those files and delete
+/// their copies. Exits 1 when a file failed to link or a copy was kept or
+/// could not be dropped, and after a Ctrl-C between assets.
+async fn relink(dir: &std::path::Path, drop_copies: bool, dry_run: bool) -> anyhow::Result<()> {
+    use std::ops::ControlFlow;
+    let config = Config::from_env()?;
+    let repo = eidetic_db::AssetsRepo::new(
+        eidetic_db::connect(&config)
+            .await
+            .context("failed to connect to database")?,
+    );
+    let target = eidetic_ingest::relink_target(dir, &config, &repo.roots()).await?;
+    let root = target.root.path.display().to_string();
+    match target.how {
+        eidetic_ingest::RootHow::New => println!("Root       {root} (new)"),
+        eidetic_ingest::RootHow::Existing => println!("Root       {root} (existing)"),
+        eidetic_ingest::RootHow::Inside => {
+            println!(
+                "Root       {root} (existing; relinking {} only)",
+                target.under
+            )
+        }
+    }
+    let s = eidetic_ingest::relink(&target, &repo).await?;
+    for (label, n, what) in [
+        (
+            "Linked",
+            s.linked,
+            "files (now a location of the asset with their bytes)",
+        ),
+        ("Already linked", s.already, "files"),
+        (
+            "No match",
+            s.no_match.len() as u32,
+            "files (their bytes are not in the library; nothing was imported)",
+        ),
+        ("Skipped", s.skipped, "files (not media, or CHANGED)"),
+        ("Failed", s.failed.len() as u32, "files"),
+    ] {
+        println!("{label:<14} {n:>6} {what}");
+    }
+    for rel in &s.no_match {
+        eprintln!("NO MATCH  {rel}");
+    }
+    for rel in &s.changed {
+        eprintln!(
+            "CHANGED   {rel} (its bytes are no longer its asset's; `eidetic rescan {root}` \
+             follows the edit)"
+        );
+    }
+    for (rel, e) in &s.failed {
+        eprintln!("FAILED    {rel}: {e}");
+    }
+    if !s.no_match.is_empty() {
+        println!(
+            "Files that match nothing stay where they are: `eidetic import --in-place {root}` \
+             imports them, and so does any later `eidetic rescan` of the root, unless excluded."
+        );
+    }
+    let mut failed = !s.failed.is_empty();
+    if !drop_copies {
+        if failed {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    // From here a Ctrl-C stops between two assets, each left whole.
+    watch_ctrl_c();
+    let d =
+        eidetic_ingest::drop_copies(&target, &repo, &config.paths.library_dir, dry_run, |step| {
+            use eidetic_ingest::DropStep;
+            let list = |copies: &[PathBuf]| {
+                copies
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            match step {
+                DropStep::Dropped { .. } => {}
+                DropStep::WouldDrop {
+                    asset,
+                    reference,
+                    copies,
+                    bytes,
+                } => println!(
+                    "WOULD DROP  {asset}  {} ({}); it would read {}",
+                    list(copies),
+                    format_bytes(*bytes),
+                    reference.display()
+                ),
+                DropStep::Kept {
+                    asset,
+                    reference,
+                    copies,
+                    got: Some(got),
+                } => eprintln!(
+                    "KEPT    {asset}  {}: {} holds other bytes ({got}); that location was \
+                     dropped and the copy stays",
+                    list(copies),
+                    reference.display()
+                ),
+                DropStep::Kept {
+                    asset,
+                    reference,
+                    copies,
+                    got: None,
+                } => eprintln!(
+                    "KEPT    {asset}  {}: {} changed size or mtime since it was linked (a real \
+                     run re-hashes it)",
+                    list(copies),
+                    reference.display()
+                ),
+                DropStep::Failed { asset, error } => eprintln!("FAILED  {asset}: {error}"),
+                DropStep::Outside { asset, copy } => eprintln!(
+                    "LEFT    {asset}  {} is outside the library directory; left in place",
+                    copy.display()
+                ),
+            }
+            if CTRL_C.load(Ordering::SeqCst) {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .await?;
+    if dry_run {
+        println!(
+            "Would drop {} copies, freeing {}; nothing was deleted (each original is re-hashed \
+             before its copy goes)",
+            d.dropped,
+            format_bytes(d.freed)
+        );
+    } else {
+        println!(
+            "Dropped {} copies, freed {}",
+            d.dropped,
+            format_bytes(d.freed)
+        );
+    }
+    if d.kept + d.failed + d.outside > 0 {
+        println!(
+            "Kept {} (original differs), failed {}, left {} outside the library directory",
+            d.kept, d.failed, d.outside
+        );
+    }
+    if d.interrupted {
+        println!("Interrupted (Ctrl-C); every asset is whole; re-run to continue.");
+    }
+    failed |= d.kept > 0 || d.failed > 0 || d.interrupted;
+    if failed {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 /// What `verify` found among the files referenced in place.
 #[derive(Default)]
 struct RefChecks {
@@ -2857,15 +3103,6 @@ async fn verify_referenced(roots: &eidetic_db::RootsRepo) -> anyhow::Result<RefC
     }
     checks.offline = roots.offline_ids(&snapshot).await?.len();
     Ok(checks)
-}
-
-/// Whether `path` is a file inside the library directory, compared
-/// canonically: the only original `rm` may delete. None when it is not
-/// there at all.
-fn own_copy(path: &std::path::Path, library_dir: &std::path::Path) -> Option<bool> {
-    let file = std::fs::canonicalize(path).ok()?;
-    let lib = std::fs::canonicalize(library_dir).unwrap_or_else(|_| library_dir.to_path_buf());
-    Some(file.starts_with(lib))
 }
 
 /// What `rm` says about the files inside library roots it left alone: where

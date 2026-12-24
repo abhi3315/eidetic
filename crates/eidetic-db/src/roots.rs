@@ -280,6 +280,27 @@ pub struct StorageStats {
     pub offline: i64,
     /// Of the offline assets, those with no location at all.
     pub no_location: i64,
+    /// Bytes of the copy assets' originals (in the library directory).
+    pub copied_bytes: i64,
+    /// Bytes of the referenced assets' originals (in roots).
+    pub referenced_bytes: i64,
+    /// Copy assets with a location seen by the last scan on a root that is
+    /// available now: what `eidetic relink --drop-copies` could free.
+    pub relinkable: i64,
+    pub relinkable_bytes: i64,
+}
+
+/// An asset with locations under part of one root, for relink.
+#[derive(Debug, Clone)]
+pub struct LinkedAsset {
+    pub id: AssetId,
+    pub hash: Sha256,
+    pub referenced: bool,
+    pub storage_path: PathBuf,
+    pub file_size: u64,
+    /// Its locations there not marked missing: relative path, size and
+    /// mtime as hashed, by path.
+    pub locations: Vec<(String, u64, i64)>,
 }
 
 /// What `verify` found at a location, for [`RootsRepo::settle_location`].
@@ -731,13 +752,31 @@ impl RootsRepo {
     }
 
     pub async fn storage_stats(&self, snapshot: &Snapshot) -> crate::Result<StorageStats> {
-        let (roots, referenced, no_location): (i64, i64, i64) = sqlx::query_as(
+        let (roots, referenced, no_location, copied_bytes, referenced_bytes): (
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = sqlx::query_as(
             "SELECT \
                (SELECT COUNT(*) FROM roots), \
                (SELECT COUNT(*) FROM assets WHERE storage_mode = 'reference'), \
                (SELECT COUNT(*) FROM assets a WHERE a.storage_mode = 'reference' \
-                  AND NOT EXISTS (SELECT 1 FROM asset_locations x WHERE x.asset_id = a.id))",
+                  AND NOT EXISTS (SELECT 1 FROM asset_locations x WHERE x.asset_id = a.id)), \
+               (SELECT COALESCE(SUM(file_size), 0) FROM assets WHERE storage_mode = 'copy'), \
+               (SELECT COALESCE(SUM(file_size), 0) FROM assets WHERE storage_mode = 'reference')",
         )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(crate::Error::Query)?;
+        let (relinkable, relinkable_bytes): (i64, i64) = sqlx::query_as(
+            "SELECT COUNT(*), COALESCE(SUM(a.file_size), 0) FROM assets a \
+             WHERE a.storage_mode = 'copy' AND EXISTS (SELECT 1 FROM asset_locations l \
+               WHERE l.asset_id = a.id AND l.missing_since IS NULL \
+                 AND l.root_id IN (SELECT value FROM json_each(?)))",
+        )
+        .bind(snapshot.available_json())
         .fetch_one(&self.pool)
         .await
         .map_err(crate::Error::Query)?;
@@ -747,7 +786,81 @@ impl RootsRepo {
             referenced,
             offline: self.offline_ids(snapshot).await?.len() as i64,
             no_location,
+            copied_bytes,
+            referenced_bytes,
+            relinkable,
+            relinkable_bytes,
         })
+    }
+
+    /// Every asset, copy or referenced, with a location in `root` under
+    /// `under` (relative, '/'-separated; "" for the whole root) that is not
+    /// marked missing, with those locations; ordered by their first path.
+    pub async fn linked_under(&self, root: RootId, under: &str) -> crate::Result<Vec<LinkedAsset>> {
+        type Row = (String, String, String, String, i64, String, i64, i64);
+        let rows: Vec<Row> = sqlx::query_as(
+            "SELECT a.id, a.hash, a.storage_mode, a.storage_path, a.file_size, \
+                    l.rel_path, l.size, l.mtime_ns \
+             FROM asset_locations l JOIN assets a ON a.id = l.asset_id \
+             WHERE l.root_id = ? AND l.missing_since IS NULL \
+             ORDER BY a.id, l.rel_path",
+        )
+        .bind(root_id_text(root))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(crate::Error::Query)?;
+        let mut out: Vec<LinkedAsset> = Vec::new();
+        // Filtered here, not with LIKE: '%' and '_' occur in file names.
+        for (id, hash, mode, storage_path, file_size, rel, size, mtime_ns) in rows {
+            if !is_under(&rel, under) {
+                continue;
+            }
+            let id = parse_id(&id);
+            if out.last().is_none_or(|a| a.id != id) {
+                out.push(LinkedAsset {
+                    id,
+                    hash: parse_hash(&hash),
+                    referenced: mode == "reference",
+                    storage_path: PathBuf::from(storage_path),
+                    file_size: file_size as u64,
+                    locations: Vec::new(),
+                });
+            }
+            out.last_mut()
+                .expect("pushed above")
+                .locations
+                .push((rel, size as u64, mtime_ns));
+        }
+        out.sort_by(|a, b| a.locations[0].0.cmp(&b.locations[0].0));
+        Ok(out)
+    }
+
+    /// Switch copy asset `asset` to reference mode reading `path`, the file
+    /// at `loc`, which the caller has just hashed: in one transaction the
+    /// location is recorded as seen now with its size and mtime, and the
+    /// asset's mode and `storage_path` change. False when the asset was not
+    /// in copy mode (nothing but the location changes then).
+    pub async fn switch_to_reference(
+        &self,
+        asset: AssetId,
+        loc: &NewLocation,
+        path: &Path,
+    ) -> crate::Result<bool> {
+        let mut tx = self.pool.begin().await.map_err(crate::Error::Query)?;
+        upsert_location(&mut tx, asset, loc).await?;
+        let switched = sqlx::query(
+            "UPDATE assets SET storage_mode = 'reference', storage_path = ? \
+             WHERE id = ? AND storage_mode = 'copy'",
+        )
+        .bind(path.to_string_lossy().as_ref())
+        .bind(id_text(asset))
+        .execute(&mut *tx)
+        .await
+        .map_err(crate::Error::Query)?
+        .rows_affected()
+            == 1;
+        tx.commit().await.map_err(crate::Error::Query)?;
+        Ok(switched)
     }
 
     /// Each of `ids` as the resolver sees it before any file is opened.
