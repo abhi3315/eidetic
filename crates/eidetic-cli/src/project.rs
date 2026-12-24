@@ -1376,6 +1376,10 @@ async fn plan_prompt(
             }
         }
     }
+    anyhow::ensure!(
+        total >= reel::MIN_SLOT_SECS,
+        "a {total:.1}s reel has no room for a shot"
+    );
 
     let mut focus = framing_focus(config, &repo, &results).await?;
     // Beat-synced plans frame slots by their faces; the unsynced plan does
@@ -1390,9 +1394,12 @@ async fn plan_prompt(
         grid.is_some().then_some(&focus),
     );
 
-    // Voiceover: each spoken span becomes a search; its best
-    // un-recently-used hit becomes the shot for exactly that span.
+    // Voiceover: each spoken span becomes a search, and its best
+    // un-recently-used hit long enough for it becomes the span's shot. A
+    // span with none is held by the shot before or carried into the next
+    // (reel::place_span), so one shot may cover several spans.
     let mut voiceover_pairs: Option<Vec<(f64, SearchResult)>> = None;
+    let mut voiceover_short = 0;
     if let Some(segments) = &voiceover_segments {
         let spans = reel::speech_spans(segments, 2.5, 8.0, total);
         let texts: Vec<String> = spans.iter().map(|s| s.2.clone()).collect();
@@ -1405,6 +1412,9 @@ async fn plan_prompt(
         let mut prev: Option<eidetic_core::AssetId> = None;
         let mut span_signals = reel::Signals::for_model(model_id);
         let mut placed: Vec<reel::MomentRef> = Vec::new();
+        let mut passed_over = std::collections::HashSet::new();
+        // Seconds of narration no shot has covered yet (see reel::place_span).
+        let mut carry = 0.0;
         for ((start, end, text), emb) in spans.iter().zip(&embs) {
             let hits = gate
                 .search(&repo, text, emb, model_id, 5, &filters)
@@ -1412,14 +1422,33 @@ async fn plan_prompt(
                 .context("voiceover search failed")?;
             // Only this span's hits are new; placed moments are loaded.
             extend_signals(&repo, model_id, &mut span_signals, &result_keys(&hits)).await?;
-            if let Some(hit) = choose_voiceover(&hits, prev, &placed, &span_signals) {
+            let need = carry + (end - start);
+            let hit = choose_voiceover(&hits, prev, &placed, &span_signals, need);
+            // The shot length aside, this one would have been chosen.
+            if let Some(h) = choose_voiceover(&hits, prev, &placed, &span_signals, 0.0)
+                && !reel::long_enough(h, need)
+            {
+                passed_over.insert(h.id);
+            }
+            if let Some(hit) = hit {
                 prev = Some(hit.id);
                 placed.push(reel::MomentRef::of_hit(hit));
-                pairs.push((end - start, hit.clone()));
             }
+            carry = reel::place_span(&mut pairs, need, hit);
         }
+        voiceover_short = passed_over
+            .iter()
+            .filter(|&&id| !pairs.iter().any(|(_, r)| r.id == id))
+            .count();
         voiceover_pairs = Some(pairs);
     }
+
+    // What a clip too short to use was too short for.
+    let rule = if grid.is_some() || voiceover_pairs.is_some() {
+        reel::FILLS_ITS_SLOT
+    } else {
+        reel::UNSYNCED_CUT
+    };
 
     // --variations: N candidate cut lists — the shot pool rotated so each
     // opens differently, the joint style cycled. The human (or agent) picks;
@@ -1438,17 +1467,23 @@ async fn plan_prompt(
                 let k = reel::variation_offset(pool.len(), v - 1, spec.variations as usize);
                 pool.rotate_left(k);
             }
-            let mut slots = match &grid {
+            let cut = match &grid {
                 Some(g) => reel::plan_synced(&pool, g, total, &scenes, &focus, &signals),
                 None => reel::plan(&pool, total, &scenes, &signals),
             };
+            let mut slots = cut.slots;
             reel::restyle(&mut slots, v - 1);
             finish_slots(&repo, model_id, &mut slots, &within).await?;
             if slots.is_empty() {
-                return Err(gate.short(format!(
-                    "nothing in the library matches {:?}{within} confidently enough for a reel",
-                    spec.prompt
-                )));
+                return Err(empty_plan(
+                    gate,
+                    format!(
+                        "nothing in the library matches {:?}{within} confidently enough for a reel",
+                        spec.prompt
+                    ),
+                    cut.short_clips,
+                    rule,
+                ));
             }
             let mut project = ReelProject::new(
                 spec.prompt.clone(),
@@ -1466,12 +1501,21 @@ async fn plan_prompt(
                 .into_iter()
                 .collect();
             notes.extend(reel::deferral_note(&project.slots));
+            notes.extend(cut_notes(
+                &project.slots,
+                cut.short_clips,
+                rule,
+                cut.spans_end,
+                &within,
+            ));
             projects.push((project, notes));
         }
         return Ok(projects);
     }
 
-    let mut slots = match (&voiceover_pairs, &grid) {
+    // Voiceover and beat-synced reels are cut to spans; the silent plan
+    // runs until the next shot would pass its target.
+    let (mut slots, short_clips, spans_end) = match (&voiceover_pairs, &grid) {
         (Some(pairs), _) => {
             // Framing and scene data for the chosen shots (they may not
             // overlap the prompt's search results).
@@ -1480,19 +1524,29 @@ async fn plan_prompt(
             scenes.extend(fetch_scenes(&repo, &chosen).await?);
             let mut slots = reel::plan_assigned(pairs, &scenes, &focus);
             finish_slots(&repo, model_id, &mut slots, &within).await?;
-            slots
+            (slots, voiceover_short, Some(total))
         }
-        (None, Some(g)) => reel::plan_synced(&results, g, total, &scenes, &focus, &signals),
-        (None, None) => reel::plan(&results, total, &scenes, &signals),
+        (None, _) => {
+            let cut = match &grid {
+                Some(g) => reel::plan_synced(&results, g, total, &scenes, &focus, &signals),
+                None => reel::plan(&results, total, &scenes, &signals),
+            };
+            (cut.slots, cut.short_clips, cut.spans_end)
+        }
     };
     if voiceover_pairs.is_none() {
         finish_slots(&repo, model_id, &mut slots, &within).await?;
     }
     if slots.is_empty() {
-        return Err(gate.short(format!(
-            "nothing in the library matches {:?}{within} confidently enough for a reel",
-            spec.prompt
-        )));
+        return Err(empty_plan(
+            gate,
+            format!(
+                "nothing in the library matches {:?}{within} confidently enough for a reel",
+                spec.prompt
+            ),
+            short_clips,
+            rule,
+        ));
     }
 
     let mut project = ReelProject::new(
@@ -1509,14 +1563,51 @@ async fn plan_prompt(
     project.scope = spec.scope.clone();
     // Only the choosers that defer misfits, received footage and clipped
     // frames can say none was left to use.
-    let notes = match voiceover_pairs {
+    let mut notes = match voiceover_pairs {
         Some(_) => Vec::new(),
         None => reel::fill_note(&project.slots, fit, size)
             .into_iter()
             .chain(reel::deferral_note(&project.slots))
             .collect(),
     };
+    notes.extend(cut_notes(
+        &project.slots,
+        short_clips,
+        rule,
+        spans_end,
+        &within,
+    ));
     Ok(vec![(project, notes)])
+}
+
+/// The notes a planned cut list adds: the clips left out for being too
+/// short under `rule` ([`reel::short_clip_note`]), and for a reel cut to
+/// spans ending at `spans_end`, how far short of them it ends.
+fn cut_notes(
+    slots: &[Slot],
+    short_clips: usize,
+    rule: &str,
+    spans_end: Option<f64>,
+    within: &str,
+) -> Vec<String> {
+    reel::short_clip_note(short_clips, rule)
+        .into_iter()
+        .chain(spans_end.and_then(|t| reel::short_reel_note(reel::total_secs(slots), t, within)))
+        .collect()
+}
+
+/// The error for a plan that came up empty: `message`, with the clips left
+/// out for being too short and the offline assets the gate held back.
+fn empty_plan(
+    gate: &OfflineGate,
+    message: String,
+    short_clips: usize,
+    rule: &str,
+) -> anyhow::Error {
+    gate.short(match reel::short_clip_note(short_clips, rule) {
+        Some(note) => format!("{message}; {note}"),
+        None => message,
+    })
 }
 
 /// Why a plan for `engine` places no effects, or None when it may: the
@@ -1839,7 +1930,7 @@ async fn plan_recipe(
         None => reel::fixed_spans(total, reel::UNSYNCED_SHOT_SECS),
     };
     anyhow::ensure!(
-        !spans.is_empty(),
+        !spans.is_empty() && total >= reel::MIN_SLOT_SECS,
         "a {total:.1}s reel has no room for a shot"
     );
     // Which spans are hot, and which section fills each one.
@@ -1964,7 +2055,8 @@ async fn plan_recipe(
     // span boundaries, so the sections are assigned again.
     let (spans, hot, section_of) = match &grid {
         Some(g) => {
-            let clips = reel::distinct_clips(pools.iter().map(Vec::as_slice));
+            let clips =
+                reel::distinct_clips(pools.iter().map(Vec::as_slice), reel::shortest_span(&spans));
             let spans = reel::fit_supply(spans, g, clips);
             let (hot, section_of) = place(&spans);
             (spans, hot, section_of)
@@ -2018,7 +2110,7 @@ async fn plan_recipe(
         } else {
             rotated.iter().map(Vec::as_slice).collect()
         };
-        let mut slots = reel::plan_sections(&reel::SectionPlan {
+        let cut = reel::plan_sections(&reel::SectionPlan {
             spans: &spans,
             section: &section_of,
             pools: &pool_refs,
@@ -2029,6 +2121,10 @@ async fn plan_recipe(
             signals: &signals,
             by_time: use_.recipe.order == crate::recipe::Order::Time,
         });
+        let mut slots = cut.slots;
+        // Each slot's section: the section of the span it starts on (a slot
+        // that holds on through an empty span covers more than one).
+        let section_of: Vec<usize> = cut.first_span.iter().map(|&i| section_of[i]).collect();
         if v > 0 {
             reel::restyle(&mut slots, v);
         }
@@ -2047,18 +2143,16 @@ async fn plan_recipe(
         }
         finish_slots(&repo, model_id, &mut slots, &within).await?;
         if slots.is_empty() {
-            return Err(gate.short(format!(
-                "nothing in the library matches the recipe {:?}{within} confidently enough for a reel",
-                use_.recipe.name
-            )));
-        }
-        if slots.len() < spans.len() {
-            eprintln!(
-                "The library had {} distinct shot(s){within} for {} span(s); the reel runs {:.1}s.",
-                slots.len(),
-                spans.len(),
-                reel::total_secs(&slots)
-            );
+            return Err(empty_plan(
+                gate,
+                format!(
+                    "nothing in the library matches the recipe {:?}{within} confidently enough \
+                     for a reel",
+                    use_.recipe.name
+                ),
+                cut.short_clips,
+                reel::FILLS_ITS_SLOT,
+            ));
         }
         let mut t = 0.0;
         let mut summary: Vec<String> = Vec::new();
@@ -2100,6 +2194,13 @@ async fn plan_recipe(
         let mut notes: Vec<String> = size_note.iter().cloned().collect();
         notes.extend(reel::fill_note(&project.slots, fit, size));
         notes.extend(reel::deferral_note(&project.slots));
+        notes.extend(cut_notes(
+            &project.slots,
+            cut.short_clips,
+            reel::FILLS_ITS_SLOT,
+            cut.spans_end,
+            &within,
+        ));
         if asks_effects {
             // Place names only for the slots whose text shows one, and only
             // when effects can be placed.
@@ -2916,9 +3017,11 @@ pub enum EditOp {
     Unpin {
         slot: usize,
     },
-    /// Set a slot's length in seconds (videos clamp to real media, except
-    /// a slot an exact swap or slip in the same edit moves: that swap
-    /// checks the new length against its clip instead).
+    /// Set a slot's length in seconds, at least 0.3. A video slot must hold
+    /// the new length from its in-point; a retime past the end of its clip
+    /// is refused, naming the clip's length and the longest retime that
+    /// fits. A slot any swap in the same edit replaces is checked by that
+    /// swap against its new clip instead.
     Retime {
         slot: usize,
         secs: f64,
@@ -2949,9 +3052,11 @@ pub enum EditOp {
     /// and/or a start, not both. Score 0 marks a clip placed by hand.
     Swap {
         slot: usize,
-        /// A fresh search within the project's scope. It prefers shots that
-        /// repeat nothing already in the reel and falls back to a repeat,
-        /// which the cut list's similar_to then shows.
+        /// A fresh search within the project's scope. It takes only a clip
+        /// long enough to fill the slot, prefers shots that repeat nothing
+        /// already in the reel and falls back to a repeat, which the cut
+        /// list's similar_to then shows; when every match is shorter than
+        /// the slot, the swap is refused.
         query: Option<String>,
         /// An exact clip: its asset id, a hash prefix of 8+ hex digits, its
         /// storage path, or its original filename (any case, extension
@@ -3064,7 +3169,7 @@ pub(crate) fn anchor_effects(
 ///    a used video) — still no repeat on screen, and never the footage
 ///    `replaced` is showing now;
 /// 3. an unused asset that repeats a scene already placed;
-/// 4. any positive hit.
+/// 4. any positive hit long enough for the slot.
 ///
 /// "Distinct" = not the same footage and not a near-duplicate by stored
 /// embedding; a hit with no comparable embedding counts as distinct
@@ -3074,15 +3179,18 @@ pub(crate) fn anchor_effects(
 /// `sharp` is called lazily: it decodes pixels. Footage source and
 /// exposure are left out on purpose: a swap is a request for this query's
 /// best shot, and a received or dark one is what the editor may want.
+/// Every tier takes only a hit [`reel::long_enough`] to fill the slot's
+/// `secs`, since a swap keeps the slot's length.
 pub(crate) fn choose_swap<'a>(
     hits: &'a [SearchResult],
     used: &std::collections::HashSet<eidetic_core::AssetId>,
     others: &[reel::MomentRef],
     replaced: reel::MomentRef,
+    secs: f64,
     signals: &reel::Signals,
     sharp: impl Fn(&SearchResult) -> bool,
 ) -> Option<&'a SearchResult> {
-    let positive = |h: &SearchResult| h.score > 0.0;
+    let positive = |h: &SearchResult| h.score > 0.0 && reel::long_enough(h, secs);
     let fresh = |h: &SearchResult| positive(h) && !used.contains(&h.id);
     // Moment-aware: the same footage as another slot is a repeat even when
     // nothing about it is embedded.
@@ -3113,15 +3221,19 @@ pub(crate) fn choose_swap<'a>(
 /// embedding; unknown embeddings count as distinct. Scarcity falls through
 /// to a repeat, which the finished cut list's similar_to then shows. Like
 /// swaps, it does not look at footage source or exposure: each span's few
-/// hits are chosen for what is being said.
+/// hits are chosen for what is being said. Every tier, the best-hit
+/// fallback included, takes only a hit [`reel::long_enough`] to fill the
+/// span's `secs`.
 pub(crate) fn choose_voiceover<'a>(
     hits: &'a [SearchResult],
     prev: Option<eidetic_core::AssetId>,
     placed: &[reel::MomentRef],
     signals: &reel::Signals,
+    secs: f64,
 ) -> Option<&'a SearchResult> {
     let eligible = reel::strong_prefix(hits);
-    let not_prev = |h: &SearchResult| Some(h.id) != prev;
+    let fits = |h: &SearchResult| reel::long_enough(h, secs);
+    let not_prev = |h: &SearchResult| fits(h) && Some(h.id) != prev;
     let distinct = |h: &SearchResult| !signals.repeats_any(reel::MomentRef::of_hit(h), placed);
     // Sure orientation first: a doubtful shot may render on its side.
     eligible
@@ -3129,7 +3241,7 @@ pub(crate) fn choose_voiceover<'a>(
         .find(|h| not_prev(h) && distinct(h) && !signals.is_doubtful(h.id))
         .or_else(|| eligible.iter().find(|h| not_prev(h) && distinct(h)))
         .or_else(|| eligible.iter().find(|h| not_prev(h)))
-        .or_else(|| hits.first())
+        .or_else(|| hits.iter().find(|h| fits(h)))
 }
 
 /// The swap `reel edit --swap SLOT VALUE` asks for, by the first rule that
@@ -3225,6 +3337,27 @@ fn check_fit(n: usize, name: &str, media: Option<f64>, span: f64, start: f64) ->
          ({media:.1} s); the latest in-point is {latest:.1} s"
     );
     Ok(media)
+}
+
+/// Refuse a retime of video slot `n` to `secs` that runs past the end of
+/// its clip `name` (`media` seconds long, the slot starting `start` into
+/// it), naming both lengths and the longest retime the clip holds.
+fn check_retime(n: usize, name: &str, media: f64, start: f64, secs: f64) -> Result<()> {
+    if start + secs <= media + 1e-6 {
+        return Ok(());
+    }
+    // Floored to a tenth, so the value printed is itself a valid length.
+    let room = ((media - start) * 10.0 + 1e-6).floor() / 10.0;
+    let fix = if room >= reel::MIN_SLOT_SECS {
+        format!("retime it to {room:.1} s or less")
+    } else {
+        format!("move its in-point earlier (--swap {n} @TIME)")
+    };
+    anyhow::bail!(
+        "retime {n} to {secs} s: {name} is {media:.1} s long and slot {n} starts {start:.1} s \
+         in, so it holds at most {:.1} s; {fix}, or swap in a longer clip; nothing was changed",
+        room.max(0.0)
+    )
 }
 
 /// A video's length in seconds: the library's stored value, else probed
@@ -3495,15 +3628,17 @@ pub(crate) async fn edit_for_save(
 /// error leaves `proj` partly
 /// mutated in memory; callers save only on success. Progress and swap
 /// decisions go to stderr; what the caller should report about the edit
-/// (an effect removed or shrunk, a clamped retime, an ignored transition)
-/// is returned as notes, and the caller prints (or returns) the new cut
-/// list. Query swaps search within the project's scope, their queries
-/// embedded by `embed`, and are screened for repeats ([`choose_swap`]). An
+/// (an effect removed or shrunk, an ignored transition) is returned as
+/// notes, and the caller prints (or returns) the new cut list. A retime of
+/// a video past the end of its clip (its stored length, else probed) is
+/// refused ([`check_retime`]). Query swaps search within the project's
+/// scope, their queries embedded by `embed`, take only clips long enough
+/// for the slot and are screened for repeats ([`choose_swap`]). An
 /// exact swap places the clip it names ([`resolve_clip`]) and a slip moves
 /// a slot's in-point; neither loads a model or is screened, and each is
 /// refused when the slot's length does not fit in its clip. A retime of a
-/// slot one of them moves skips the media clamp: the swap checks the new
-/// length against its own clip. Every swap, in listed order, sees the
+/// slot any swap replaces is checked by that swap, against its new clip.
+/// Every swap, in listed order, sees the
 /// swaps before it. Every edit, even one with no ops, also points a photo slot
 /// that names its medium thumbnail (a project saved before renders read
 /// originals) back at its original, looked up by its asset, with a note;
@@ -3601,8 +3736,9 @@ pub async fn apply_ops(
             EditOp::Unpin { slot } => unpins.push(idx(*slot)?),
             EditOp::Retime { slot, secs } => {
                 anyhow::ensure!(
-                    *secs >= 0.3,
-                    "retime {slot} to {secs}s: slots shorter than 0.3s read as glitches"
+                    *secs >= reel::MIN_SLOT_SECS,
+                    "retime {slot} to {secs}s: slots shorter than {}s read as glitches",
+                    reel::MIN_SLOT_SECS
                 );
                 retimes.push((idx(*slot)?, *secs));
             }
@@ -3783,20 +3919,21 @@ pub async fn apply_ops(
         .chain(swaps.iter().map(|(i, _)| (*i, format!("swap {}", i + 1))))
         .collect();
 
-    // Media length of every retimed video, probed off the async executor
-    // because ffprobe blocks. A slot an exact swap or a slip moves is left
-    // out: its swap checks the new length against the clip it ends on. An
-    // offline video cannot be measured.
-    let placed: HashSet<usize> = swaps
+    // Before the retimes and swaps, so every message about a slot's clip
+    // names it by its filename rather than its storage path.
+    name_slots(&repo, &mut proj.slots).await?;
+
+    // A retimed video must hold its new length from its in-point. A swapped
+    // slot is left out: its swap checks the new length against the clip it
+    // ends on. An offline video cannot be measured.
+    let reswapped: HashSet<usize> = swaps.iter().map(|(i, _)| *i).collect();
+    let measured: Vec<(usize, f64)> = retimes
         .iter()
-        .filter(|(_, to)| !matches!(to, SwapTo::Query(_)))
-        .map(|(i, _)| *i)
+        .copied()
+        .filter(|(i, _)| proj.slots[*i].kind == reel::SlotKind::Video && !reswapped.contains(i))
         .collect();
-    for (i, _) in &retimes {
-        if proj.slots[*i].kind == reel::SlotKind::Video
-            && !placed.contains(i)
-            && let Some(o) = offline.get(i)
-        {
+    for (i, _) in &measured {
+        if let Some(o) = offline.get(i) {
             anyhow::bail!(
                 "retime {}: {}; nothing was changed",
                 i + 1,
@@ -3804,41 +3941,23 @@ pub async fn apply_ops(
             );
         }
     }
-    let to_probe: Vec<(usize, PathBuf)> = retimes
-        .iter()
-        .filter(|(i, _)| proj.slots[*i].kind == reel::SlotKind::Video && !placed.contains(i))
-        .map(|(i, _)| (*i, proj.slots[*i].source.clone()))
-        .collect();
-    let media_secs: std::collections::HashMap<usize, f64> =
-        tokio::task::spawn_blocking(move || {
-            to_probe
-                .into_iter()
-                .filter_map(|(i, source)| {
-                    let probe = eidetic_ingest::video::probe(&source).ok()??;
-                    Some((i, probe.duration_secs?))
-                })
-                .collect()
-        })
-        .await
-        .context("probe thread panicked")?;
+    for (i, secs) in measured {
+        let slot = &proj.slots[i];
+        let stored = repo
+            .fetch_by_id(slot.asset)
+            .await
+            .context("failed to look up the slot's clip")?
+            .and_then(|d| d.duration_secs);
+        // An unknown length cannot be checked, and is taken as long enough.
+        if let Some(media) = media_length(stored, &slot.source).await? {
+            check_retime(i + 1, &clip_name(slot), media, slot.start, secs)?;
+        }
+    }
 
     let mut retimed_video = false;
     for (i, secs) in retimes {
         let slot = &mut proj.slots[i];
         retimed_video |= slot.kind == reel::SlotKind::Video;
-        let mut secs = secs;
-        // Clamp a video to the media past its in-point; a shortened file
-        // would silently desync everything after it.
-        if let Some(&d) = media_secs.get(&i) {
-            let avail = (d - slot.start).max(0.3);
-            if secs > avail {
-                notes.push(format!(
-                    "slot {}: only {avail:.1}s of media past the in-point; clamped to that",
-                    i + 1
-                ));
-                secs = avail;
-            }
-        }
         slot.duration = secs;
     }
 
@@ -3853,8 +3972,8 @@ pub async fn apply_ops(
     // the reorder. They are checked against the edited cut list before a
     // swap loads anything: the ranges first, which is all the carrying
     // needs, then the limits on the result, so a drop in the same batch can
-    // bring a range back inside them. A swap to a shorter clip shortens its
-    // slot, so the final cut list is checked again below.
+    // bring a range back inside them. A swap keeps its slot's length; the
+    // final cut list is checked again below, beats included.
     // Each effect with the op that set or added it in this edit: those
     // uses keep their params where anchoring would fit them, and their
     // footage is sampled below.
@@ -3909,9 +4028,6 @@ pub async fn apply_ops(
     // a photo's original needs the library too, as does naming a slot saved
     // without its filename, when there is a library to ask.
     let reannotate = retimed_video || !swaps.is_empty();
-    // Before the swaps, so every message about a slot's clip names it by
-    // its filename rather than its storage path.
-    name_slots(&repo, &mut proj.slots).await?;
 
     if !swaps.is_empty() {
         let repo = &repo;
@@ -3992,15 +4108,35 @@ pub async fn apply_ops(
             // Each candidate's frame is decoded once; the chosen hit's
             // exposure marks its slot.
             let screened = std::cell::RefCell::new(std::collections::HashMap::new());
-            let hit = choose_swap(&hits, &used, &other_moments, replaced, &signals, |h| {
-                screened
-                    .borrow_mut()
-                    .entry(reel::MomentRef::of_hit(h).key())
-                    .or_insert_with(|| reel::screen_hit(h, &lib, reel::MIN_SHARPNESS))
-                    .0
-            })
+            let secs = proj.slots[*i].duration;
+            let hit = choose_swap(
+                &hits,
+                &used,
+                &other_moments,
+                replaced,
+                secs,
+                &signals,
+                |h| {
+                    screened
+                        .borrow_mut()
+                        .entry(reel::MomentRef::of_hit(h).key())
+                        .or_insert_with(|| reel::screen_hit(h, &lib, reel::MIN_SHARPNESS))
+                        .0
+                },
+            )
             .ok_or_else(|| {
-                gate.short(format!("nothing in the library matches {query:?}{within}"))
+                let positive = hits.iter().filter(|h| h.score > 0.0).count();
+                gate.short(if positive == 0 {
+                    format!("nothing in the library matches {query:?}{within}")
+                } else {
+                    format!(
+                        "swap {n}: every match for {query:?}{within} ({positive} clip(s)) is \
+                         shorter than slot {n}'s {secs:.1} s, and a swap keeps the slot's \
+                         length; retime the slot or search for something else; nothing was \
+                         changed",
+                        n = i + 1
+                    )
+                })
             })?;
             hashes.insert(hit.id, hit.hash.clone());
             let scenes = fetch_scenes(repo, std::slice::from_ref(hit)).await?;
@@ -4012,8 +4148,7 @@ pub async fn apply_ops(
                 .get(&reel::MomentRef::of_hit(hit).key())
                 .and_then(|&(_, clipped)| clipped);
             // A swap replaces the footage, not the edit decision: the
-            // slot keeps its joint (and its length, above, unless the clip
-            // is shorter).
+            // slot keeps its joint, and its length (the hit is long enough).
             slot.transition_in = old.transition_in;
             probe_geometry(std::slice::from_mut(&mut slot)).await?;
             stand_upright(std::slice::from_mut(&mut slot), &signals);
@@ -4114,9 +4249,8 @@ pub async fn apply_ops(
     if let Some(look) = look {
         proj.look = look;
     }
-    // On the final cut list, every edit: a swap to a shorter clip shortens
-    // its slot, and a retime anywhere moves the later slots against the
-    // beats.
+    // On the final cut list, every edit: a retime anywhere moves the later
+    // slots against the beats.
     let spans = reel::effect_spans(&proj.slots);
     effects::check(&proj.effects, &spans).map_err(refused)?;
     effects::check_beats(
@@ -7301,8 +7435,8 @@ pub(crate) mod tests {
 
         let mut p = four();
         p.slots.truncate(2);
-        // Slot 1: V from 1s for 2s (midpoint 2s, the beach). The source
-        // does not exist, so the retime clamp cannot probe it.
+        // Slot 1: V from 1s for 2s (midpoint 2s, the beach); the 60 s
+        // stored length holds every retime below.
         p.slots[0] = Slot {
             asset: video,
             source: dir.path().join("missing.mp4"),
@@ -7406,11 +7540,11 @@ pub(crate) mod tests {
         let replaced = photo_ref(AssetId::new());
         let used = std::collections::HashSet::from([on_screen.asset, replaced.asset]);
         let others = [on_screen];
-        let pick = choose_swap(&hits, &used, &others, replaced, &sig, |_| true).unwrap();
+        let pick = choose_swap(&hits, &used, &others, replaced, 2.0, &sig, |_| true).unwrap();
         assert_eq!(pick.id, hits[1].id);
 
         // Sharpness still ranks within the distinct tier.
-        let pick = choose_swap(&hits, &used, &others, replaced, &sig, |h| {
+        let pick = choose_swap(&hits, &used, &others, replaced, 2.0, &sig, |h| {
             h.id != hits[1].id
         })
         .unwrap();
@@ -7418,9 +7552,9 @@ pub(crate) mod tests {
 
         // Scarcity: only the repeat is left, so it is used rather than
         // failing the swap.
-        let pick = choose_swap(&hits[..1], &used, &others, replaced, &sig, |_| true).unwrap();
+        let pick = choose_swap(&hits[..1], &used, &others, replaced, 2.0, &sig, |_| true).unwrap();
         assert_eq!(pick.id, hits[0].id);
-        assert!(choose_swap(&[result(0.0)], &used, &[], replaced, &sig, |_| true).is_none());
+        assert!(choose_swap(&[result(0.0)], &used, &[], replaced, 2.0, &sig, |_| true).is_none());
     }
 
     /// Swaps and narration take a shot of doubtful orientation last, like
@@ -7439,14 +7573,14 @@ pub(crate) mod tests {
         );
         let replaced = photo_ref(AssetId::new());
         let used = std::collections::HashSet::from([replaced.asset]);
-        let pick = choose_swap(&hits, &used, &[], replaced, &sig, |_| true).unwrap();
+        let pick = choose_swap(&hits, &used, &[], replaced, 2.0, &sig, |_| true).unwrap();
         assert_eq!(pick.id, hits[1].id);
         assert_eq!(
-            choose_voiceover(&hits, None, &[], &sig).unwrap().id,
+            choose_voiceover(&hits, None, &[], &sig, 2.0).unwrap().id,
             hits[1].id
         );
         // Only the doubtful one left: it is still used.
-        let pick = choose_swap(&hits[..1], &used, &[], replaced, &sig, |_| true).unwrap();
+        let pick = choose_swap(&hits[..1], &used, &[], replaced, 2.0, &sig, |_| true).unwrap();
         assert_eq!(pick.id, hits[0].id);
     }
 
@@ -7480,7 +7614,7 @@ pub(crate) mod tests {
         assert!(sig.repeats(photo_ref(beach_again.id), a_slot));
         let replaced = photo_ref(AssetId::new());
         let used = std::collections::HashSet::from([a, replaced.asset]);
-        let pick = choose_swap(&hits, &used, &[a_slot], replaced, &sig, |_| true).unwrap();
+        let pick = choose_swap(&hits, &used, &[a_slot], replaced, 2.0, &sig, |_| true).unwrap();
         assert_eq!(pick.id, city.id);
     }
 
@@ -7512,7 +7646,7 @@ pub(crate) mod tests {
         let replaced = photo_ref(AssetId::new());
         let used = std::collections::HashSet::from([a, replaced.asset]);
         let hits = vec![beach_again.clone(), a20.clone(), a30.clone()];
-        let pick = choose_swap(&hits, &used, &[a_slot], replaced, &sig, |_| true).unwrap();
+        let pick = choose_swap(&hits, &used, &[a_slot], replaced, 2.0, &sig, |_| true).unwrap();
         assert_eq!(
             (pick.id, pick.frame_ts),
             (a, Some(20.0)),
@@ -7521,7 +7655,7 @@ pub(crate) mod tests {
 
         // Sharp before soft inside the distinct-moment tier, and still
         // ahead of the sharp fresh repeat.
-        let pick = choose_swap(&hits, &used, &[a_slot], replaced, &sig, |h| {
+        let pick = choose_swap(&hits, &used, &[a_slot], replaced, 2.0, &sig, |h| {
             h.frame_ts != Some(20.0)
         })
         .unwrap();
@@ -7533,7 +7667,8 @@ pub(crate) mod tests {
             asset: a,
             at: Some(20.0),
         };
-        let pick = choose_swap(&hits[..2], &used, &[a_slot], replaced, &sig, |_| true).unwrap();
+        let pick =
+            choose_swap(&hits[..2], &used, &[a_slot], replaced, 2.0, &sig, |_| true).unwrap();
         assert_eq!(pick.id, beach_again.id);
     }
 
@@ -7555,6 +7690,7 @@ pub(crate) mod tests {
             &used,
             &others,
             replaced,
+            2.0,
             &sig,
             |_| true,
         )
@@ -7582,16 +7718,16 @@ pub(crate) mod tests {
         ]);
         let placed = [photo_ref(placed_beach.id)];
         let hits = vec![beach_again.clone(), forest.clone()];
-        let pick = choose_voiceover(&hits, Some(placed_beach.id), &placed, &sig).unwrap();
+        let pick = choose_voiceover(&hits, Some(placed_beach.id), &placed, &sig, 2.0).unwrap();
         assert_eq!(pick.id, forest.id, "another file of the beach loses");
 
         // Scarcity: only the repeat matches this span, so it is used.
         let hits = vec![beach_again.clone()];
-        let pick = choose_voiceover(&hits, Some(placed_beach.id), &placed, &sig).unwrap();
+        let pick = choose_voiceover(&hits, Some(placed_beach.id), &placed, &sig, 2.0).unwrap();
         assert_eq!(pick.id, beach_again.id);
         // Never the previous shot while anything else exists.
         let hits = vec![placed_beach.clone(), beach_again.clone()];
-        let pick = choose_voiceover(&hits, Some(placed_beach.id), &placed, &sig).unwrap();
+        let pick = choose_voiceover(&hits, Some(placed_beach.id), &placed, &sig, 2.0).unwrap();
         assert_eq!(pick.id, beach_again.id);
     }
 
@@ -7611,7 +7747,7 @@ pub(crate) mod tests {
                 (photo_ref(unrelated.id), None, Some([0.0, 1.0])),
             ]);
             let hits = vec![beach_again.clone(), unrelated.clone()];
-            let pick = choose_voiceover(&hits, Some(placed_beach.id), &placed, &sig).unwrap();
+            let pick = choose_voiceover(&hits, Some(placed_beach.id), &placed, &sig, 2.0).unwrap();
             assert_eq!(
                 pick.id, beach_again.id,
                 "a {unrelated_score} alternative must not beat the relevant repeat"
@@ -7619,7 +7755,7 @@ pub(crate) mod tests {
 
             // Even the previous shot itself beats an ineligible alternative.
             let hits = vec![placed_beach.clone(), unrelated.clone()];
-            let pick = choose_voiceover(&hits, Some(placed_beach.id), &placed, &sig).unwrap();
+            let pick = choose_voiceover(&hits, Some(placed_beach.id), &placed, &sig, 2.0).unwrap();
             assert_eq!(pick.id, placed_beach.id, "{unrelated_score}");
         }
 
@@ -7632,8 +7768,29 @@ pub(crate) mod tests {
             (photo_ref(forest.id), None, Some([0.0, 1.0])),
         ]);
         let hits = vec![beach_again, forest.clone()];
-        let pick = choose_voiceover(&hits, Some(placed_beach.id), &placed, &sig).unwrap();
+        let pick = choose_voiceover(&hits, Some(placed_beach.id), &placed, &sig, 2.0).unwrap();
         assert_eq!(pick.id, forest.id);
+    }
+
+    /// Every voiceover tier takes only a hit long enough for the span, the
+    /// best-hit fallback included: a 0.15 s clip loses to a photo for a 2 s
+    /// span, below the weak-tail floor too, and alone it leaves the span
+    /// empty; for a span it fills, it is chosen.
+    #[test]
+    fn voiceover_takes_only_a_hit_long_enough_for_its_span() {
+        let short = SearchResult {
+            frame_ts: Some(0.05),
+            duration_secs: Some(0.15),
+            ..result(0.5)
+        };
+        let weak_photo = result(0.1);
+        let sig = reel::Signals::default();
+        let hits = vec![short.clone(), weak_photo.clone()];
+        let pick = choose_voiceover(&hits, None, &[], &sig, 2.0).unwrap();
+        assert_eq!(pick.id, weak_photo.id, "the fallback skips the short clip");
+        assert!(choose_voiceover(&hits[..1], None, &[], &sig, 2.0).is_none());
+        let pick = choose_voiceover(&hits, None, &[], &sig, 0.1).unwrap();
+        assert_eq!(pick.id, short.id);
     }
 
     #[test]
@@ -8159,7 +8316,8 @@ pub(crate) mod tests {
     /// probes see nothing.
     struct Fixture<'a> {
         name: &'a str,
-        video: bool,
+        /// A video's stored length; None for a photo.
+        video: Option<f64>,
         taken: &'a str,
         place: &'a str,
         vector: [f32; 2],
@@ -8173,11 +8331,15 @@ pub(crate) mod tests {
         let mut ids = Vec::new();
         for (n, f) in items.iter().enumerate() {
             let taken = day(f.taken).and_hms_opt(12, 0, 0).unwrap().and_utc();
-            let mime = if f.video { "video/mp4" } else { "image/jpeg" };
+            let mime = if f.video.is_some() {
+                "video/mp4"
+            } else {
+                "image/jpeg"
+            };
             let asset = eidetic_db::NewAsset {
                 date_taken: Some(taken),
                 place: Some(f.place.into()),
-                duration_secs: f.video.then_some(20.0),
+                duration_secs: f.video,
                 ..new_asset(
                     format!("{n:064x}"),
                     config.paths.library_dir.join(f.name),
@@ -8185,9 +8347,9 @@ pub(crate) mod tests {
                 )
             };
             let id = insert_new(&repo, asset).await;
-            if f.video {
+            if let Some(secs) = f.video {
                 let frame = eidetic_db::NewFrame {
-                    ts_secs: 5.0,
+                    ts_secs: (secs / 2.0).min(5.0),
                     vector: f.vector.to_vec(),
                     motion: None,
                     sideways: None,
@@ -8211,7 +8373,7 @@ pub(crate) mod tests {
     ) -> Fixture<'a> {
         Fixture {
             name,
-            video: false,
+            video: None,
             taken,
             place,
             vector,
@@ -8314,7 +8476,7 @@ pub(crate) mod tests {
             &[
                 Fixture {
                     name: "clip.mp4",
-                    video: true,
+                    video: Some(20.0),
                     taken: "2025-03-05",
                     place: "Goa",
                     vector: [1.0, 0.0],
@@ -8386,10 +8548,93 @@ pub(crate) mod tests {
         assert_eq!(projects[0].0.scope, goa_march());
     }
 
+    /// The query's best match is a 0.15 s clip, shorter than any slot a
+    /// plan makes; a 20 s clip and three photos follow it. Returns the
+    /// short clip's id.
+    async fn short_clip_library(config: &Config) -> AssetId {
+        let ids = library(
+            config,
+            &[
+                Fixture {
+                    video: Some(0.15),
+                    ..clip_named("blink.mp4", [1.0, 0.0])
+                },
+                clip_named("long.mp4", [0.95, 0.312]),
+                photo_at("in1.jpg", "2025-03-02", "Goa", [0.9, 0.436]),
+                photo_at("in2.jpg", "2025-03-15", "Goa", [0.8, 0.6]),
+                photo_at("in3.jpg", "2025-03-28", "Goa", [0.6, 0.8]),
+            ],
+        )
+        .await;
+        ids[0]
+    }
+
+    /// Every planned project leaves `short` out, keeps every slot at or
+    /// above the floor, and says one clip was too short.
+    fn assert_short_clip_left_out(projects: &[(ReelProject, Vec<String>)], short: AssetId) {
+        assert!(!projects.is_empty());
+        for (p, notes) in projects {
+            let slots = &p.slots;
+            assert!(!slots.is_empty());
+            assert!(slots.iter().all(|s| s.asset != short), "{slots:?}");
+            assert!(
+                slots.iter().all(|s| s.duration >= reel::MIN_SLOT_SECS),
+                "{slots:?}"
+            );
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n.contains("1 clip(s) shorter than their slot")),
+                "{notes:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_prompt_plan_leaves_out_a_clip_shorter_than_its_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let short = short_clip_library(&config).await;
+        let embed = fixed_embedder([1.0, 0.0]);
+        // Long enough that every variation reaches the short clip.
+        for variations in [1, 2] {
+            let mut s = spec(dir.path(), Scope::default(), None, 30.0);
+            s.variations = variations;
+            let projects = plan_projects(&s, &config, &embed).await.unwrap();
+            assert_short_clip_left_out(&projects, short);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recipe_plan_leaves_out_a_clip_shorter_than_its_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let short = short_clip_library(&config).await;
+        let recipe = crate::recipe::parse(
+            serde_json::json!({
+                "recipe": 1,
+                "name": "Beach",
+                "sections": [{"role": "calm", "queries": ["the beach"]}],
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .unwrap();
+        let use_ = RecipeUse {
+            recipe,
+            params: Default::default(),
+        };
+        let s = spec(dir.path(), Scope::default(), Some(use_), 9.0);
+        let projects = plan_projects(&s, &config, &fixed_embedder([1.0, 0.0]))
+            .await
+            .unwrap();
+        assert_short_clip_left_out(&projects, short);
+    }
+
     fn clip_named(name: &str, vector: [f32; 2]) -> Fixture<'_> {
         Fixture {
             name,
-            video: true,
+            video: Some(20.0),
             taken: "2025-03-05",
             place: "Goa",
             vector,
@@ -8558,9 +8803,9 @@ pub(crate) mod tests {
         sig.set_clipped(reel::MomentRef::of_hit(&hits[0]), reel::Clipped::Dark);
         let replaced = photo_ref(AssetId::new());
         let used = std::collections::HashSet::from([replaced.asset]);
-        let pick = choose_swap(&hits, &used, &[], replaced, &sig, |_| true).unwrap();
+        let pick = choose_swap(&hits, &used, &[], replaced, 2.0, &sig, |_| true).unwrap();
         assert_eq!(pick.id, hits[0].id);
-        let pick = choose_voiceover(&hits, None, &[], &sig).unwrap();
+        let pick = choose_voiceover(&hits, None, &[], &sig, 2.0).unwrap();
         assert_eq!(pick.id, hits[0].id);
     }
 
@@ -9658,7 +9903,7 @@ pub(crate) mod tests {
     }
 
     /// A retime of the slot an exact swap moves is checked against the new
-    /// clip, not clamped to the old one.
+    /// clip, not refused for the old one.
     #[tokio::test]
     async fn a_retime_and_an_exact_swap_check_the_new_length_on_the_new_clip() {
         let dir = tempfile::tempdir().unwrap();
@@ -9687,7 +9932,7 @@ pub(crate) mod tests {
             (p.slots[0].asset, p.slots[0].start, p.slots[0].duration),
             (ids[1], 3.0, 6.0)
         );
-        assert!(notes.is_empty(), "nothing clamped: {notes:?}");
+        assert!(notes.is_empty(), "{notes:?}");
 
         let mut p = cut(vec![turned_video(ids[0], 4.0)]);
         let err = edit(
@@ -9704,6 +9949,125 @@ pub(crate) mod tests {
             err.to_string()
                 .contains("FIVE.MOV is 5.0 s long, shorter than slot 1's 6.0 s"),
             "{err:#}"
+        );
+    }
+
+    /// A retime is checked against the clip's stored length (no probe):
+    /// one past its end is refused with both lengths and the longest that
+    /// fits, and changes nothing; one that fits is taken as asked.
+    #[tokio::test]
+    async fn a_retime_past_the_end_of_its_clip_is_refused_with_both_lengths() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let ids = clips(&config, &[clip("0dd", "a/OLD.MOV", 5.0)]).await;
+        // The slot starts 1 s into the 5 s clip, so it holds at most 4 s.
+        let mut p = cut(vec![turned_video(ids[0], 2.0)]);
+        let err = edit(
+            &mut p,
+            &config,
+            serde_json::json!([{"op": "retime", "slot": 1, "secs": 6.0}]),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains(
+                "retime 1 to 6 s: OLD.MOV is 5.0 s long and slot 1 starts 1.0 s in, so it holds \
+                 at most 4.0 s; retime it to 4.0 s or less"
+            ),
+            "{err}"
+        );
+        assert_eq!(p.slots[0].duration, 2.0, "a refused retime changes nothing");
+
+        let notes = edit(
+            &mut p,
+            &config,
+            serde_json::json!([{"op": "retime", "slot": 1, "secs": 4.0}]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(p.slots[0].duration, 4.0);
+        assert!(notes.is_empty(), "{notes:?}");
+
+        // Less than the floor left past the in-point: the advice is to move
+        // the in-point, not a retime the floor would refuse.
+        p.slots[0].start = 4.8;
+        p.slots[0].duration = 0.2;
+        let err = edit(
+            &mut p,
+            &config,
+            serde_json::json!([{"op": "retime", "slot": 1, "secs": 1.0}]),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("holds at most 0.2 s; move its in-point earlier (--swap 1 @TIME)"),
+            "{err}"
+        );
+    }
+
+    /// A query swap takes only a clip long enough for its slot. BLINK, a
+    /// 0.15 s clip, tops the search: it is passed over for a slot retimed
+    /// to 6 s in the same edit (checked on the new clip, though OLD could
+    /// not hold 6 s from the slot's in-point), and taken for a slot it
+    /// fills. With nothing long enough the swap is refused, naming the
+    /// slot's length.
+    #[tokio::test]
+    async fn a_query_swap_brings_in_only_a_clip_long_enough_for_its_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let ids = clips(
+            &config,
+            &[
+                Clip {
+                    vector: [0.0, 1.0],
+                    ..clip("0dd", "a/OLD.MOV", 5.0)
+                },
+                clip("b1", "b/BLINK.MOV", 0.15),
+                Clip {
+                    vector: [0.9, 0.436],
+                    ..clip("10", "c/TEN.MOV", 10.0)
+                },
+            ],
+        )
+        .await;
+        let (old, blink, ten) = (ids[0], ids[1], ids[2]);
+        let embed = fixed_embedder([1.0, 0.0]);
+        let swap = |secs: f64, ops: serde_json::Value| {
+            let ops: Vec<EditOp> = serde_json::from_value(ops).unwrap();
+            let (config, embed) = (&config, &embed);
+            async move {
+                let mut p = cut(vec![turned_video(old, secs)]);
+                apply_ops(&mut p, &ops, config, embed).await.map(|_| p)
+            }
+        };
+        let query = serde_json::json!({"op": "swap", "slot": 1, "query": "x"});
+
+        let p = swap(
+            2.0,
+            serde_json::json!([{"op": "retime", "slot": 1, "secs": 6.0}, query]),
+        )
+        .await
+        .unwrap();
+        assert_eq!((p.slots[0].asset, p.slots[0].duration), (ten, 6.0));
+        assert!(p.slots[0].start + 6.0 <= 10.0 + 1e-9);
+
+        let p = swap(0.1, serde_json::json!([query])).await.unwrap();
+        assert_eq!((p.slots[0].asset, p.slots[0].duration), (blink, 0.1));
+
+        let err = swap(
+            2.0,
+            serde_json::json!([{"op": "retime", "slot": 1, "secs": 12.0}, query]),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains(
+                "swap 1: every match for \"x\" (2 clip(s)) is shorter than slot 1's 12.0 s"
+            ),
+            "{err}"
         );
     }
 

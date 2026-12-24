@@ -86,6 +86,14 @@ not invented.
      one. The pick is placed as asked: it is not screened for repeats and
      may come from outside the scope (the notes say both), it scores 0,
      and it is stood upright and framed like a planned shot.
+   - **Lengths hold.** A query swap only brings in a clip long enough to
+     fill the slot, and is refused (naming the slot's length) when every
+     match is shorter: retime the slot or try another query. A `retime` of
+     a video slot past the end of its clip is refused with the clip's
+     length and the longest retime that fits; when less than 0.3 s is
+     left past the in-point, slip the slot earlier or swap in a longer
+     clip. A plan never places a clip shorter than its slot, and its notes
+     count the ones it left out.
    - A transition belongs to its shot and moves with it on reorder. To
      put a joint into a position the reorder *creates*, use two calls:
      `reorder [3, 1, 2]`, then `transition` slot 2 against the cut list
@@ -312,7 +320,8 @@ slot's accent, so hits land on the beats after it.
 - **Edits move the hits.** Nothing about them is stored: a retime or a
   drop moves the slots after it against the beats, a reorder puts slots on
   other beats, and the next render follows. A swap keeps its slot's length
-  and so its hits (unless the new clip is shorter). An edit that would
+  and so its hits (it never brings in a clip shorter than the slot). An
+  edit that would
   leave the range with no hit is refused.
 - **Joints are untouched.** Transitions into, out of and inside the range
   play as without it; a `punch` that ends a slot zoomed in stays zoomed
@@ -612,10 +621,13 @@ edges matter.
   measure it.
   Voiceover shots get the same treatment per narration span, but only
   among that span's relevant hits (the usual weak-tail floor): a repeat
-  of the right scene beats a fresh but unrelated shot. `--variations`
+  of the right scene beats a fresh but unrelated shot; a span no relevant
+  hit is long enough for is held by the shot before it, or starts the
+  next span's shot early, so later shots stay on their words. `--variations`
   keep their rotated shot order. Query swaps try, in order: a new asset that
   repeats nothing, another scene of a video already in the reel, then a
-  new file of a scene already placed. A retime moves a video slot's
+  new file of a scene already placed, each long enough for the slot. A
+  retime moves a video slot's
   midpoint, so `motion` and `similar_to` are re-read for the new moment.
   `width`/`height`/`rotation_cw` are file metadata: `may_render_sideways`
   warns about a rotation the render will skip, but rotation 0 proves

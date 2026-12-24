@@ -993,8 +993,9 @@ pub fn assign(sections: &[Planned], starts: &[f64], hot: &[bool], total: f64) ->
 // ---------------------------------------------------------------------------
 // Placing a section's effect
 //
-// Pure rules over a planned cut list: `section_of[i]` is slot i's section
-// (it may run past the slots when the library had fewer shots than spans).
+// Pure rules over a planned cut list: `section_of[i]` is slot i's section,
+// the section of the span the slot starts on (a list that runs past the
+// slots is accepted; the entries past them are ignored).
 // Each rule returns the use it placed, if any, and its one note, which
 // `place_effects` puts after the section's label.
 // ---------------------------------------------------------------------------
@@ -2519,7 +2520,8 @@ mod tests {
             "shape-split not placed: the drop's first stretch (slots 1-4) has no 3 slots \
              in a row of 0.25-3 s each within 10 s in all (its slots run 4.0-4.1 s)"
         );
-        // section_of covers every span, the slots only the filled ones.
+        // A section_of longer than the slots is tolerated: its extra
+        // entries are ignored.
         let mut s = slots(&[1.0; 2]);
         let (u, note) = place_shape_split(&mut s, &[0, 0, 1, 1, 1], 1, "drop", &split());
         assert!(u.is_none());

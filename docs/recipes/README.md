@@ -54,7 +54,7 @@ that is the whole customisation story.
 | `transition` | Joint between shots inside a section unless the section sets its own: `cut` (default), `crossfade`, `dip`, `slide`, `whip`, optionally `:secs`, or `flash`, a hard cut under a white flash that peaks on the cut and fades out, optionally `:FADE` or `:FADE:STRENGTH` (fade 0.1-0.6 s, default 0.3; strength 0.1-1.0, default 0.6; `flash:0.25`, `flash:0.3:1`). A flash takes no overlap and both engines draw it. Joints between sections are always a short crossfade, so a flash only ever lands inside a section. |
 | `look` | One colour grade over the whole reel: `natural` (default), `vivid`, `warm`, `cool`, `film`, `mono`. A `--look` (or MCP `look`) given when planning wins. |
 | `orientation` | Which way up the reel is: `portrait` (1080x1920) or `landscape` (1920x1080). Optional, in any format version; absent, the reel is 1920x1080 unless the planner is given a size. A size given when planning wins (`--portrait` or `--size`, MCP `portrait`), then the recipe's `orientation`, then 1920x1080. When the size given is not the recipe's orientation (a square one counts), the plan gets one `orientation: …` note saying so. Framing follows the size actually used, so `--frame auto` (the default) on a portrait recipe follows faces with a cover crop, as `--portrait` does. The postcard starter is portrait. |
-| `order` | `score` (default): shots stay where the planner put them. `time`: the reel runs in the order the shots were taken, a story from first to last. The opening shot, each drop's hero and the last shot keep their places. Every span keeps its own length, so the beat sync holds; shots trade only between spans whose lengths are within a frame of each other, so each clip's footage stays close to what it was chosen for. Shots of one section can land in another's spans, so pick it for stories, not for a reel whose sections must keep their own kind of shot (day-to-night, whose sections already encode the time of day, leaves it off). Photo times are camera-local, video times UTC ([#99](https://github.com/abhi3315/eidetic/issues/99)), so away from UTC photos and videos interleave a few hours off. The trip-montage and family-moments starters use it. |
+| `order` | `score` (default): shots stay where the planner put them. `time`: the reel runs in the order the shots were taken, a story from first to last. The opening shot, each drop's hero and the last shot keep their places. Every span keeps its own length, so the beat sync holds; shots trade only between spans whose lengths are within a frame of each other, so each clip's footage stays close to what it was chosen for, and only when the clip is long enough for every span it could move to. Shots of one section can land in another's spans, so pick it for stories, not for a reel whose sections must keep their own kind of shot (day-to-night, whose sections already encode the time of day, leaves it off). Photo times are camera-local, video times UTC ([#99](https://github.com/abhi3315/eidetic/issues/99)), so away from UTC photos and videos interleave a few hours off. The trip-montage and family-moments starters use it. |
 | `sections` | One to four, one per role. |
 | `sections[].role` | `opening` (about the first 15% of the reel), `closing` (about the last 15%), `drop` (the music's high-energy sections in between; none without music), `calm` (the rest). A role the recipe leaves out is filled by its calm section, or else its first section. |
 | `sections[].queries` | One to six search templates. The section's shots are the best hits of all of them together. |
@@ -89,7 +89,13 @@ code and checked by a test so the two cannot drift.
    section whose pool runs dry borrows the best
    unused shot of any pool; the planner reports how many shots were borrowed
    (not with `"order": "time"`, which trades shots across sections on purpose).
-   With `"order": "time"`, the chosen shots are then put in capture order
+   A video fills a span only when it has that much footage from its
+   in-point; one too short for every span it was considered for is left out,
+   and the plan notes count it. A span no remaining shot is long enough for
+   is held by the shot before it when that shot can cover both (a photo
+   always can), so cuts stay on the grid; otherwise the reel ends there, the
+   shots chosen for later spans with it, and the notes say how far short it
+   runs. With `"order": "time"`, the chosen shots are then put in capture order
    before any clip is cut, so each moved clip is cut for its new span.
 5. Sideways detection, motion, geometry, repeat, footage-source and exposure
    annotations are added exactly as for a prompt-planned reel.

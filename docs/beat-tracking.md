@@ -116,7 +116,19 @@ more spans than distinct clips in the reel's strong pools, split bars (on
 Ellis grids, pairs of 2-beat spans that start in a drop) merge back into
 one shot, spread evenly so the drops keep some fast cuts. It counts clips,
 not moments, so a library of a few long videos cuts slower than its scenes
-would allow.
+would allow. Only clips long enough for the shortest span count.
+
+A video fills a span only when it has that much footage from its in-point;
+a shorter clip is passed over, and one placed nowhere is counted in the
+plan notes. A span no remaining shot is long enough for is held by the shot
+before it when that shot can cover both (a photo always can), so every cut
+still lands on a span boundary; otherwise the reel ends there and the notes
+say how far short it runs. No planned or retimed slot is shorter than
+`reel::MIN_SLOT_SECS`, 0.3 s. The 0.6 s span floor already keeps beat
+slots well above it at any tempo, Beat This grids included (they have no
+tempo ceiling, so the span floor is what absorbs fast tracks), and one beat
+at the Ellis tracker's 180 BPM ceiling (0.33 s) still clears it, so a
+one-beat retime is allowed. Shorter slots read as glitches.
 
 ## Limits and costs
 
