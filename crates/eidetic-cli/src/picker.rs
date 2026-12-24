@@ -55,7 +55,6 @@ fn view(proj: &ReelProject) -> ReelView {
             let reel_at = reel::total_secs(&proj.slots[..i]);
             SlotView {
                 asset: s.asset,
-                source: s.source.clone(),
                 filename: s.filename.clone(),
                 video: s.kind == reel::SlotKind::Video,
                 start: s.start,

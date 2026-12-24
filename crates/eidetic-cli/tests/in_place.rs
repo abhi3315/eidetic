@@ -483,7 +483,13 @@ fn verify_reports_changed_offline_and_unavailable_files() {
         )),
         "{err}"
     );
-    assert!(text(&out.stdout).contains("1 ok, 0 corrupt, 0 missing, 1 changed, 1 offline"));
+    // Per asset: `a` lost its only location, `b`'s is now marked missing.
+    let stdout = text(&out.stdout);
+    assert!(
+        stdout.contains("1 ok, 0 corrupt, 0 missing, 1 changed, 2 offline"),
+        "{stdout}"
+    );
+    assert_eq!(offline_count(h), (2, 2));
     assert_eq!(tree(&root), before, "verify wrote inside the root");
     let manifest = with_db(h, |repo, _| async move {
         repo.fetch_removal_manifest(a.id).await.unwrap().unwrap()
@@ -505,6 +511,86 @@ fn verify_reports_changed_offline_and_unavailable_files() {
         err.contains(&format!("OFFLINE  {}  (no known location", a.id)),
         "{err}"
     );
+    assert_eq!(offline_count(h), (3, 3));
+
+    // Back, with `b` restored: verify says so but never clears the mark;
+    // a rescan does.
+    std::fs::rename(h.join("unplugged"), &root).unwrap();
+    jpeg(&root.join("b.jpg"), 2);
+    let out = eidetic(h, &["verify"]);
+    let err = text(&out.stderr);
+    assert!(
+        err.contains(&format!(
+            "OFFLINE  {}  {} (marked missing, though the file is back",
+            b.id,
+            root.join("b.jpg").display()
+        )),
+        "{err}"
+    );
+    assert_eq!(offline_count(h), (2, 2), "the old `a` and the marked `b`");
+    ok(h, &["rescan", arg]);
+    assert_eq!(offline_count(h), (1, 1), "only the old `a`");
+}
+
+/// What `stats` and `verify` say means offline.
+const OFFLINE_MEANING: &str = "referenced assets with no present location";
+
+/// The offline counts `stats` and `verify` print, each checked to carry
+/// [`OFFLINE_MEANING`].
+fn offline_count(home: &Path) -> (u64, u64) {
+    let (stats, _) = ok(home, &["stats"]);
+    let line = stats
+        .lines()
+        .find(|l| l.trim_start().starts_with("offline "))
+        .unwrap_or_else(|| panic!("no offline line: {stats}"));
+    assert!(line.contains(OFFLINE_MEANING), "{line}");
+    let from_stats = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let out = eidetic(home, &["verify"]);
+    let verify = text(&out.stdout);
+    let label = format!(" offline ({OFFLINE_MEANING})");
+    let before = verify
+        .split(&label)
+        .next()
+        .filter(|b| b.len() < verify.len())
+        .unwrap_or_else(|| panic!("no offline count: {verify}"));
+    let from_verify = before
+        .rsplit(' ')
+        .next()
+        .unwrap()
+        .parse()
+        .unwrap_or_else(|e| panic!("{e}: {verify}"));
+    (from_stats, from_verify)
+}
+
+/// A file edited in place is a new asset, and the old one has no known file:
+/// the rescan, `stats` and `verify` all count it offline, by the one rule.
+#[test]
+fn stats_and_verify_count_an_edited_away_asset_offline_alike() {
+    let home = scratch();
+    let h = home.path();
+    let root = h.join("photos");
+    jpeg(&root.join("a.jpg"), 1);
+    jpeg(&root.join("b.jpg"), 2);
+    let arg = root.to_str().unwrap();
+    ok(h, &["import", "--in-place", arg]);
+    assert_eq!(offline_count(h), (0, 0));
+
+    jpeg(&root.join("a.jpg"), 9);
+    let later = SystemTime::now() + Duration::from_secs(5);
+    std::fs::File::options()
+        .write(true)
+        .open(root.join("a.jpg"))
+        .unwrap()
+        .set_modified(later)
+        .unwrap();
+    let (out, _) = ok(h, &["rescan", arg]);
+    assert!(out.contains("1 edited"), "{out}");
+    assert!(out.contains("1 offline"), "{out}");
+
+    let (from_stats, from_verify) = offline_count(h);
+    assert_eq!((from_stats, from_verify), (1, 1));
+    let (stats, _) = ok(h, &["stats"]);
+    assert!(stats.contains("no location     1"), "{stats}");
 }
 
 /// `--exclude` adds to a root's stored patterns; `--replace-excludes`

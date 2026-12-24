@@ -302,12 +302,16 @@ async fn an_edit_in_place_is_a_new_asset_and_the_old_one_loses_the_location() {
     assert!(
         matches!(original(&repo, new).await, Original::Path(p) if p == root.path.join("a.jpg"))
     );
+    // The old asset is offline by the one rule, for the rescan's count and
+    // stats alike.
+    assert_eq!(s.offline, 1, "{s:?}");
     let roots = repo.roots();
-    let stats = roots
-        .storage_stats(&roots.snapshot().await.unwrap())
-        .await
-        .unwrap();
+    let snapshot = roots.snapshot().await.unwrap();
+    let stats = roots.storage_stats(&snapshot).await.unwrap();
+    let offline = roots.offline_ids(&snapshot).await.unwrap();
     assert_eq!((stats.referenced, stats.no_location), (2, 1));
+    assert_eq!((stats.offline, offline.len()), (1, 1));
+    assert!(offline.contains(&old));
 }
 
 #[tokio::test]

@@ -2304,7 +2304,7 @@ pub async fn render_project(
 /// Why slot `i` cannot be rendered or checked: its original is offline.
 fn offline_slot(i: usize, offline: &eidetic_db::Offline) -> String {
     format!(
-        "slot {}: {offline} (asset {}); mount the root and run `eidetic rescan`, or swap the slot",
+        "slot {}: {offline}; or swap the slot (asset {})",
         i + 1,
         offline.asset
     )
@@ -3392,8 +3392,7 @@ async fn exact_slot(
         match roots.originals(&[d.id], &snapshot).await?.remove(&d.id) {
             Some(eidetic_db::Original::Path(path)) => d.storage_path = path,
             Some(eidetic_db::Original::Offline(offline)) => anyhow::bail!(
-                "swap {n}: {} {offline}; mount the root and run `eidetic rescan`, or name \
-                 another clip; nothing was changed",
+                "swap {n}: {} {offline}; or name another clip; nothing was changed",
                 d.original_filename
             ),
             None => {}
@@ -3757,9 +3756,11 @@ pub async fn apply_ops(
     // Photo slots of a project saved before renders read originals, which
     // name the photo's medium thumbnail: each is pointed back at its
     // original below, which changes the footage its effects are checked on.
+    // An offline one keeps its thumbnail: its stored path cannot be read.
     let mut legacy: Vec<usize> = (0..n)
         .filter(|&i| {
             proj.slots[i].kind != reel::SlotKind::Video
+                && !offline.contains_key(&i)
                 && reel::legacy_thumbnail(&proj.slots[i].source).is_some()
         })
         .collect();
@@ -10130,6 +10131,35 @@ pub(crate) mod tests {
             "{notes:?}"
         );
         assert_eq!(cut.slots[0].asset, clip);
+
+        // An offline photo slot that still names its medium thumbnail keeps
+        // it: its stored path cannot be read.
+        let hash =
+            eidetic_ingest::hash_file(&dir.path().join("unplugged").join("best.jpg")).unwrap();
+        let thumb = eidetic_ingest::thumbnail::thumbnail_path(
+            &config.paths.library_dir,
+            &hash,
+            eidetic_ingest::thumbnail::ThumbSize::Medium,
+        );
+        let mut old = four();
+        old.slots.truncate(2);
+        old.slots[0].asset = best;
+        old.slots[0].source = thumb.clone();
+        old.slots[1].asset = ids[1];
+        let notes = apply_ops(&mut old, &ops, &config, &no_model())
+            .await
+            .unwrap();
+        assert_eq!(old.slots[0].source, thumb, "{notes:?}");
+        assert!(
+            notes.iter().any(|n| n.contains("slot 1: offline:")),
+            "{notes:?}"
+        );
+        assert!(
+            notes
+                .iter()
+                .all(|n| !n.contains("renders from its original")),
+            "{notes:?}"
+        );
 
         // An exact swap that names an offline clip is refused, unchanged.
         let ops: Vec<EditOp> = serde_json::from_value(serde_json::json!([

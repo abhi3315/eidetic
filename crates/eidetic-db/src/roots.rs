@@ -189,11 +189,14 @@ impl std::fmt::Display for Offline {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let root = self.root.as_deref().unwrap_or(Path::new("?")).display();
         match self.why {
-            Why::RootUnavailable => write!(f, "offline: {root} is not available (not mounted?)"),
+            Why::RootUnavailable => write!(
+                f,
+                "offline: {root} is not available (not mounted?); mount it and run eidetic rescan"
+            ),
             Why::NotInRoot => write!(
                 f,
-                "offline: {} was not found, or could not be read, by the last rescan of {root}; \
-                 run eidetic rescan",
+                "offline: {} was not found, or could not be read, by the last rescan or verify \
+                 of {root}; run eidetic rescan",
                 self.path.display()
             ),
             Why::Changed => write!(
@@ -241,7 +244,9 @@ pub struct FinishCounts {
     pub dropped: u32,
     /// Paths newly marked missing.
     pub missing: u32,
-    /// Referenced assets of the root with no present location now.
+    /// Referenced assets with no present location now, among those with a
+    /// location in the root or whose locations this pass changed (such as
+    /// the old asset of a file edited in place).
     pub offline: u32,
 }
 
@@ -270,11 +275,21 @@ pub struct StorageStats {
     pub roots: i64,
     pub roots_unavailable: i64,
     pub referenced: i64,
-    /// Referenced assets whose locations are all missing or on unavailable
-    /// roots.
+    /// Referenced assets with no present location
+    /// ([`RootsRepo::offline_ids`]), including those with no location at all.
     pub offline: i64,
-    /// Referenced assets with no location at all.
+    /// Of the offline assets, those with no location at all.
     pub no_location: i64,
+}
+
+/// What `verify` found at a location, for [`RootsRepo::settle_location`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fate {
+    /// The file holds other bytes: the location is forgotten.
+    Changed,
+    /// The file is not there or cannot be read: the location is marked
+    /// missing until a rescan sees it again.
+    Missing,
 }
 
 /// A present location of a referenced asset, checked before it is read.
@@ -456,24 +471,33 @@ impl RootsRepo {
         upsert_location(&mut conn, asset, loc).await
     }
 
-    /// Forget one location (verify, when its file no longer holds the
-    /// asset's bytes), then point the asset's `storage_path` at another
-    /// present location if it named this one.
-    pub async fn drop_location(
+    /// Record what `verify` found at one location: forget it
+    /// ([`Fate::Changed`]) or mark it missing ([`Fate::Missing`]), then
+    /// point the asset's `storage_path` at another present location if it
+    /// named this one.
+    pub async fn settle_location(
         &self,
         root: RootId,
         rel: &str,
+        fate: Fate,
         snapshot: &Snapshot,
     ) -> crate::Result<()> {
+        let sql = match fate {
+            Fate::Changed => "DELETE FROM asset_locations WHERE root_id = ? AND rel_path = ? \
+                              RETURNING asset_id"
+                .to_string(),
+            Fate::Missing => format!(
+                "UPDATE asset_locations SET missing_since = COALESCE(missing_since, {NOW}) \
+                 WHERE root_id = ? AND rel_path = ? RETURNING asset_id"
+            ),
+        };
         let mut tx = self.pool.begin().await.map_err(crate::Error::Query)?;
-        let asset: Option<(String,)> = sqlx::query_as(
-            "DELETE FROM asset_locations WHERE root_id = ? AND rel_path = ? RETURNING asset_id",
-        )
-        .bind(root_id_text(root))
-        .bind(rel)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(crate::Error::Query)?;
+        let asset: Option<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(sql))
+            .bind(root_id_text(root))
+            .bind(rel)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(crate::Error::Query)?;
         if let Some((asset,)) = asset {
             repoint(&mut tx, parse_id(&asset), &snapshot.available_json()).await?;
         }
@@ -549,8 +573,9 @@ impl RootsRepo {
             .collect())
     }
 
-    /// Every referenced asset with no present location: what the reel
-    /// planner leaves out of its searches.
+    /// Every referenced asset with no present location, including one with
+    /// no location at all: the one definition of offline (ADR-0016) that
+    /// `stats`, `verify` and the reel planner's exclusion share.
     pub async fn offline_ids(&self, snapshot: &Snapshot) -> crate::Result<HashSet<AssetId>> {
         let sql = format!(
             "SELECT a.id FROM assets a WHERE a.storage_mode = 'reference' \
@@ -591,6 +616,9 @@ impl RootsRepo {
         .await
         .map_err(crate::Error::Query)?;
 
+        // Assets this pass moved a path away from count toward the root's
+        // offline total even when it left them no location in the root.
+        let moved_away = json_ids(pass.touched.iter().map(|id| id_text(*id)));
         let mut touched = pass.touched;
         touched.extend(pass.linked.keys().copied());
         let mut kept: HashMap<AssetId, u32> = HashMap::new();
@@ -675,12 +703,14 @@ impl RootsRepo {
             repoint(&mut tx, asset, &available).await?;
         }
         let (offline,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT COUNT(DISTINCT a.id) FROM assets a \
-             JOIN asset_locations r ON r.asset_id = a.id AND r.root_id = ? \
-             WHERE a.storage_mode = 'reference' \
+            "SELECT COUNT(*) FROM assets a WHERE a.storage_mode = 'reference' \
+               AND (EXISTS (SELECT 1 FROM asset_locations r \
+                              WHERE r.asset_id = a.id AND r.root_id = ?) \
+                    OR a.id IN (SELECT value FROM json_each(?))) \
                AND NOT EXISTS (SELECT 1 FROM asset_locations l WHERE {PRESENT})"
         )))
         .bind(&rid)
+        .bind(&moved_away)
         .bind(&available)
         .fetch_one(&mut *tx)
         .await
@@ -701,27 +731,21 @@ impl RootsRepo {
     }
 
     pub async fn storage_stats(&self, snapshot: &Snapshot) -> crate::Result<StorageStats> {
-        let sql = format!(
+        let (roots, referenced, no_location): (i64, i64, i64) = sqlx::query_as(
             "SELECT \
                (SELECT COUNT(*) FROM roots), \
                (SELECT COUNT(*) FROM assets WHERE storage_mode = 'reference'), \
                (SELECT COUNT(*) FROM assets a WHERE a.storage_mode = 'reference' \
-                  AND EXISTS (SELECT 1 FROM asset_locations x WHERE x.asset_id = a.id) \
-                  AND NOT EXISTS (SELECT 1 FROM asset_locations l WHERE {PRESENT})), \
-               (SELECT COUNT(*) FROM assets a WHERE a.storage_mode = 'reference' \
-                  AND NOT EXISTS (SELECT 1 FROM asset_locations x WHERE x.asset_id = a.id))"
-        );
-        let (roots, referenced, offline, no_location): (i64, i64, i64, i64) =
-            sqlx::query_as(sqlx::AssertSqlSafe(sql))
-                .bind(snapshot.available_json())
-                .fetch_one(&self.pool)
-                .await
-                .map_err(crate::Error::Query)?;
+                  AND NOT EXISTS (SELECT 1 FROM asset_locations x WHERE x.asset_id = a.id))",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(crate::Error::Query)?;
         Ok(StorageStats {
             roots,
             roots_unavailable: snapshot.unavailable().count() as i64,
             referenced,
-            offline,
+            offline: self.offline_ids(snapshot).await?.len() as i64,
             no_location,
         })
     }

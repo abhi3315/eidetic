@@ -53,8 +53,8 @@ goals.md). The owner wants an option to keep only the originals.
    directory exists and holds at least one entry; a probe that does not answer within 5 s counts as
    missing), and its asset is in reference mode. A copy asset reads its CAS copy and is never offline, even
    when it also has a location on an unplugged disk: that is the shape a later relink builds on. Where a
-   file is opened (the server's raw, WebDAV and face-crop routes, renders, edits, OTIO exports, the planner
-   and the background passes), `RootsRepo::originals` also checks the file itself: a regular file, reached
+   file is opened (the server's raw, WebDAV, face-crop and reel slot-frame routes, renders, edits, OTIO
+   exports, the planner and the background passes), `RootsRepo::originals` also checks the file itself: a regular file, reached
    without a symbolic link, with the size and mtime it was hashed at. So an edited file is never read under
    the old asset's id, even before a rescan (except a same-size edit that kept its mtime, which only verify
    catches). Search hits carry the asset's hash, so thumbnails are found whatever the original is named.
@@ -67,7 +67,11 @@ goals.md). The owner wants an option to keep only the originals.
      re-linked to the same asset, with its embeddings, faces and project references intact.
    - A file edited in place (same path, new hash) becomes the new content's asset. The old asset loses that
      location.
-   - An asset with no present location is *offline*. It is reported, kept, and never deleted by a rescan.
+   - An asset with no present location is *offline*, including one with no location at all (the old asset
+     of a file edited in place). This one rule (`RootsRepo::offline_ids`) is what `stats`, `verify`, MCP
+     `library_stats` and the planner count; a rescan's per-root count applies it to the assets located in
+     the root or whose locations the pass changed. An offline asset is reported, kept, and never deleted by
+     a rescan.
    - A root whose directory is missing (an unplugged disk), or empty (an unmounted mount point), is
      *unavailable*. Rescan changes nothing about it and says so once.
 
@@ -84,7 +88,9 @@ goals.md). The owner wants an option to keep only the originals.
    thumbnails, which stay in `library_dir`, and mark them offline. Reels never pick an offline asset (the
    planner and edit swaps leave them out of the search, and drop a hit whose file changed since the last
    rescan), and say how many they left out. Opening an offline original (raw route, WebDAV, a face crop not
-   cached yet, a render) fails with a clear `offline: <root> is not available` error (503 from the server);
+   cached yet, a reel slot's frame, a render) fails with a clear `offline: <root> is not available (not
+   mounted?); mount it and run eidetic rescan` error (503 from the server; the reel and slot pages show it
+   where the frame would be, and a photo slot with a thumbnail keeps showing the thumbnail);
    an edit keeps an offline slot with a note and refuses only an op that must read its footage (a video
    retime, a cutout check); OTIO exports keep its last path with a note. `/play` keeps serving the browser
    transcode, which lives in `library_dir` and never reads the original. Background passes (thumbnail,
@@ -99,9 +105,12 @@ goals.md). The owner wants an option to keep only the originals.
    `library_dir`. `verify` reports a referenced file whose bytes changed as CHANGED, not CORRUPT, and drops
    that location from the database, so the next rescan imports the new bytes as a new asset: this is how
    "marks the asset" is done, and it is the one remedy for a same-size edit that kept its mtime. It writes
-   only the database, never a root. It reports a missing (or no longer regular) file as OFFLINE, a
-   referenced asset with no location as OFFLINE without opening anything, and each unavailable root once
-   with how many files it holds. It exits 1 on CORRUPT, MISSING or CHANGED; OFFLINE and UNAVAILABLE alone
+   only the database, never a root. It reports a missing (or no longer regular, or unreadable) file as
+   OFFLINE and marks that location missing, as a rescan does, until a rescan sees the file again (verify
+   never clears a mark; a marked file it finds back is reported). It reports a referenced asset with no
+   location as OFFLINE without opening anything, and each unavailable root once with how many files it
+   holds. Its offline total is per asset, from the same rule as `stats` (§4). A disk unplugged during a
+   verify leaves the files it checked after that marked missing until the next rescan. It exits 1 on CORRUPT, MISSING or CHANGED; OFFLINE and UNAVAILABLE alone
    exit 0, since an unplugged disk is a normal state. Its orphan scan stays inside `library_dir`'s shards
    and never walks a root.
 

@@ -21,8 +21,8 @@ pub use assets::{
 
 pub mod roots;
 pub use roots::{
-    ExcludeChange, FinishCounts, FinishRescan, Location, NewLocation, Offline, Original, RefAsset,
-    RefLocation, Root, RootChange, RootState, RootsRepo, Snapshot, StorageStats, Why,
+    ExcludeChange, Fate, FinishCounts, FinishRescan, Location, NewLocation, Offline, Original,
+    RefAsset, RefLocation, Root, RootChange, RootState, RootsRepo, Snapshot, StorageStats, Why,
 };
 
 pub mod cluster;

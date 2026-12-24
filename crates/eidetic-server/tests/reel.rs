@@ -75,7 +75,6 @@ fn parse_view(bytes: &[u8]) -> Result<ReelView, String> {
             let start = s["start"].as_f64().unwrap();
             let slot = SlotView {
                 asset,
-                source: PathBuf::from(s["source"].as_str().unwrap_or("/missing")),
                 filename: s["filename"].as_str().map(str::to_string),
                 video,
                 start,
@@ -788,40 +787,14 @@ async fn a_slot_page_offers_similar_shots_and_a_pinned_one_is_locked() {
 #[tokio::test]
 async fn a_slot_page_never_offers_an_offline_shot() {
     let f = fixture().await;
-    let config = Config {
-        database_path: f.tmp.path().join("eidetic.db"),
-        paths: Paths {
-            library_dir: f.tmp.path().join("library"),
-            models_cache: f.tmp.path().join("models"),
-            cache_dir: f.tmp.path().join("cache"),
-        },
-    };
-    let repo = AssetsRepo::new(eidetic_db::connect(&config).await.expect("connect"));
-    let dir = f.tmp.path().join("photos");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("ghat.jpg"), b"ghat bytes").unwrap();
-    let dir = std::fs::canonicalize(dir).unwrap();
-    let (root, _) = repo
-        .roots()
-        .upsert_root(&dir, eidetic_db::ExcludeChange::Keep)
-        .await
-        .unwrap();
-    let (size, mtime_ns) =
-        eidetic_core::roots::stamp(&std::fs::metadata(dir.join("ghat.jpg")).unwrap());
-    let location = eidetic_db::NewLocation {
-        root: root.id,
-        rel: "ghat.jpg".into(),
-        size,
-        mtime_ns,
-    };
     let ghat = NewAsset {
         place: Some("Goa".into()),
-        ..asset("ghat.jpg", "image/jpeg", dir.join("ghat.jpg"), 0x66)
+        ..asset("ghat.jpg", "image/jpeg", PathBuf::new(), 0x66)
     };
-    let ghat = match repo.insert_referenced(ghat, &location).await.unwrap() {
-        eidetic_db::InsertOutcome::Inserted(id) | eidetic_db::InsertOutcome::Existing(id) => id,
-    };
-    repo.store_embedding(ghat, &[1.0, 0.0], MODEL)
+    let (dir, ghat) = referenced(&f, "photos", "ghat.jpg", b"ghat bytes", ghat).await;
+    repo_of(&f)
+        .await
+        .store_embedding(ghat, &[1.0, 0.0], MODEL)
         .await
         .unwrap();
     let pick = format!("/reel/slots/1/pick/{ghat}");
@@ -918,6 +891,244 @@ async fn slot_frames_are_served_only_for_what_the_slot_shows() {
     ] {
         let (status, _, _) = get(&f.router, &stale).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{stale}");
+    }
+}
+
+/// A second handle on the fixture's database, for what the tests add.
+async fn repo_of(f: &Fixture) -> AssetsRepo {
+    let config = Config {
+        database_path: f.tmp.path().join("eidetic.db"),
+        paths: Paths {
+            library_dir: f.tmp.path().join("library"),
+            models_cache: f.tmp.path().join("models"),
+            cache_dir: f.tmp.path().join("cache"),
+        },
+    };
+    AssetsRepo::new(eidetic_db::connect(&config).await.expect("connect"))
+}
+
+/// A registered library root at `<tmp>/<name>` holding `bytes` at `rel`,
+/// recorded as one referenced asset (ADR-0016): the root and the asset.
+async fn referenced(
+    f: &Fixture,
+    name: &str,
+    rel: &str,
+    bytes: &[u8],
+    a: NewAsset,
+) -> (PathBuf, AssetId) {
+    let repo = repo_of(f).await;
+    let dir = f.tmp.path().join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(rel), bytes).unwrap();
+    let dir = std::fs::canonicalize(dir).unwrap();
+    let (root, _) = repo
+        .roots()
+        .upsert_root(&dir, eidetic_db::ExcludeChange::Keep)
+        .await
+        .unwrap();
+    let (size, mtime_ns) = eidetic_core::roots::stamp(&std::fs::metadata(dir.join(rel)).unwrap());
+    let location = eidetic_db::NewLocation {
+        root: root.id,
+        rel: rel.into(),
+        size,
+        mtime_ns,
+    };
+    let a = NewAsset {
+        storage_path: dir.join(rel),
+        file_size: size,
+        ..a
+    };
+    match repo.insert_referenced(a, &location).await.unwrap() {
+        eidetic_db::InsertOutcome::Inserted(id) | eidetic_db::InsertOutcome::Existing(id) => {
+            (dir, id)
+        }
+    }
+}
+
+/// Make the fixture's project a reel of one slot showing `asset`.
+fn one_slot(f: &Fixture, asset: AssetId, video: bool) {
+    let json = serde_json::json!({
+        "prompt": "one shot",
+        "slots": [slot_json(asset, Some("shot"), video, 0.0, 1.0, false)],
+    });
+    std::fs::write(&f.project, serde_json::to_vec_pretty(&json).unwrap()).unwrap();
+}
+
+/// What the slot frame route and both pages answer for a one-slot reel
+/// whose original is on `root`, with the root unplugged: the frame is 503
+/// `offline: …` naming the root and the remedy, and neither page asks for
+/// the frame but shows why instead.
+async fn assert_offline_everywhere(f: &Fixture, root: &Path, frame: &str) {
+    let (status, headers, body) = get(&f.router, frame).await;
+    let why = text(&body);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{why}");
+    assert!(
+        headers[header::CONTENT_TYPE]
+            .to_str()
+            .unwrap()
+            .starts_with("text/plain"),
+        "{headers:?}"
+    );
+    assert!(why.starts_with("offline:"), "{why}");
+    assert!(why.contains(&root.display().to_string()), "{why}");
+    assert!(why.contains("eidetic rescan"), "{why}");
+    for page in ["/reel", "/reel/slots/1"] {
+        let (status, _, body) = get(&f.router, page).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        let html = text(&body);
+        assert!(html.contains("class=\"offline-notice\""), "{page}: {html}");
+        assert!(
+            html.contains(&root.display().to_string()) && html.contains("eidetic rescan"),
+            "{page} says what the frame says: {html}"
+        );
+        assert!(
+            !html.contains("<img src=\"/reel/slots/1/frame"),
+            "{page} asks for no frame: {html}"
+        );
+    }
+}
+
+/// A slot's video on an unplugged root (ADR-0016): the frame route answers
+/// as `/raw` does (503, `offline: …`), never a 500, and the pages show that
+/// message where the frame would be. With the root back, the frame is
+/// served from the file the database names.
+#[tokio::test]
+async fn an_offline_slot_video_answers_offline_and_its_frame_returns_with_the_root() {
+    let f = fixture().await;
+    let clip = f.tmp.path().join("clip.mp4");
+    let ffmpeg = eidetic_ingest::video::ffmpeg();
+    let bytes = match ffmpeg {
+        Some(ffmpeg) => {
+            let out = std::process::Command::new(ffmpeg)
+                .args(["-v", "error", "-y", "-f", "lavfi", "-i"])
+                .arg("testsrc=duration=1:size=160x120:rate=10")
+                .args(["-pix_fmt", "yuv420p"])
+                .arg(&clip)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", text(&out.stderr));
+            std::fs::read(&clip).unwrap()
+        }
+        None => b"not really a video".to_vec(),
+    };
+    let a = NewAsset {
+        duration_secs: Some(1.0),
+        video_codec: Some("h264".into()),
+        ..asset("clip.mp4", "video/mp4", PathBuf::new(), 0x77)
+    };
+    let (root, id) = referenced(&f, "videos", "clip.mp4", &bytes, a).await;
+    one_slot(&f, id, true);
+    let frame = format!("/reel/slots/1/frame?a={id}&t=0.000&r=0");
+
+    let away = root.with_extension("away");
+    std::fs::rename(&root, &away).unwrap();
+    assert_offline_everywhere(&f, &root, &frame).await;
+
+    std::fs::rename(&away, &root).unwrap();
+    let (_, _, body) = get(&f.router, "/reel/slots/1").await;
+    assert!(
+        text(&body).contains("<img src=\"/reel/slots/1/frame"),
+        "{}",
+        text(&body)
+    );
+    if ffmpeg.is_none() {
+        eprintln!("skipping the frame grab with the root back: ffmpeg is not installed");
+        return;
+    }
+    let (status, headers, body) = get(&f.router, &frame).await;
+    assert_eq!(status, StatusCode::OK, "{}", text(&body));
+    assert_eq!(headers[header::CONTENT_TYPE], "image/jpeg");
+    assert!(image::load_from_memory(&body).is_ok());
+}
+
+/// A photo slot with no thumbnail reads its original, so it goes offline
+/// and comes back with its root, as a video does (no ffmpeg needed).
+#[tokio::test]
+async fn an_offline_slot_photo_without_a_thumbnail_answers_offline_until_its_root_is_back() {
+    let f = fixture().await;
+    let a = asset("shot.jpg", "image/jpeg", PathBuf::new(), 0x78);
+    let (root, id) = referenced(&f, "photos", "shot.jpg", &tiny_jpeg(), a).await;
+    one_slot(&f, id, false);
+    let frame = format!("/reel/slots/1/frame?a={id}&t=0.000&r=0");
+    let (status, _, _) = get(&f.router, &frame).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let away = root.with_extension("away");
+    std::fs::rename(&root, &away).unwrap();
+    assert_offline_everywhere(&f, &root, &frame).await;
+
+    // Edited in place, no rescan yet: the file no longer holds the asset's
+    // bytes, so it is not shown as that asset.
+    std::fs::rename(&away, &root).unwrap();
+    let mut edited = tiny_jpeg();
+    edited.extend_from_slice(b"trailing bytes");
+    std::fs::write(root.join("shot.jpg"), &edited).unwrap();
+    let (status, _, body) = get(&f.router, &frame).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(text(&body).contains("changed"), "{}", text(&body));
+    let (_, _, body) = get(&f.router, "/reel/slots/1").await;
+    assert!(text(&body).contains("class=\"offline-notice\""));
+
+    std::fs::write(root.join("shot.jpg"), tiny_jpeg()).unwrap();
+    let (size, mtime_ns) =
+        eidetic_core::roots::stamp(&std::fs::metadata(root.join("shot.jpg")).unwrap());
+    let roots = repo_of(&f).await;
+    let root_id = roots.roots().list_roots().await.unwrap()[0].id;
+    roots
+        .roots()
+        .add_location(
+            id,
+            &eidetic_db::NewLocation {
+                root: root_id,
+                rel: "shot.jpg".into(),
+                size,
+                mtime_ns,
+            },
+        )
+        .await
+        .unwrap();
+    let (status, headers, body) = get(&f.router, &frame).await;
+    assert_eq!(status, StatusCode::OK, "{}", text(&body));
+    assert_eq!(headers[header::CONTENT_TYPE], "image/jpeg");
+    assert!(image::load_from_memory(&body).is_ok());
+}
+
+/// An offline photo that has a medium thumbnail keeps showing it: the
+/// thumbnail lives in the library, and the pages add why the original
+/// cannot be opened.
+#[tokio::test]
+async fn an_offline_slot_photo_with_a_thumbnail_still_shows_it() {
+    let f = fixture().await;
+    let a = NewAsset {
+        thumbnails_generated: true,
+        ..asset("shot.jpg", "image/jpeg", PathBuf::new(), 0x79)
+    };
+    let (root, id) = referenced(&f, "photos", "shot.jpg", &tiny_jpeg(), a).await;
+    let hash = "79".repeat(32);
+    let thumb = f
+        .tmp
+        .path()
+        .join("library/.thumbs/m")
+        .join(&hash[..2])
+        .join(&hash[2..4])
+        .join(format!("{hash}.jpg"));
+    std::fs::create_dir_all(thumb.parent().unwrap()).unwrap();
+    std::fs::write(&thumb, tiny_jpeg()).unwrap();
+    one_slot(&f, id, false);
+    std::fs::rename(&root, root.with_extension("away")).unwrap();
+
+    let frame = format!("/reel/slots/1/frame?a={id}&t=0.000&r=0");
+    let (status, _, body) = get(&f.router, &frame).await;
+    assert_eq!(status, StatusCode::OK, "{}", text(&body));
+    assert!(image::load_from_memory(&body).is_ok());
+    for page in ["/reel", "/reel/slots/1"] {
+        let (_, _, body) = get(&f.router, page).await;
+        let html = text(&body);
+        assert!(html.contains("class=\"offline-notice\""), "{page}: {html}");
+        assert!(
+            html.contains("<img src=\"/reel/slots/1/frame"),
+            "{page}: {html}"
+        );
     }
 }
 
