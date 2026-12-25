@@ -1272,11 +1272,20 @@ fn plain_slot(r: &SearchResult, scenes: &HashMap<AssetId, Vec<f64>>) -> Slot {
 /// designed mismatch, weaker but whole. Within a tier the highest `value`
 /// wins; ties go to the earlier hit in `pool` order, so the choice is
 /// deterministic.
+///
+/// With a `spread`, two more tiers sit below every flaw and above `value`:
+/// first another moment of a video already in `chosen` waits behind shots
+/// of assets not used yet, then a shot from a day that has given more whole
+/// shares ([`Spread::round`]) waits behind one from a day that has given
+/// fewer. Both only order: a shot from a crowded day still beats a flawed
+/// one from a fresh day, and a used clip is still taken when nothing else
+/// is left. Without a spread both are off.
 fn pick(
     pool: &[SearchResult],
     used: &[bool],
     chosen: &[MomentRef],
     signals: &Signals,
+    spread: Option<&Spread>,
     value: impl Fn(usize) -> f64,
 ) -> Option<usize> {
     (0..pool.len()).filter(|&j| !used[j]).min_by(|&a, &b| {
@@ -1286,6 +1295,8 @@ fn pick(
         let received = |j: usize| signals.is_received(pool[j].id);
         let doubt = |j: usize| signals.is_doubtful(pool[j].id);
         let misfit = |j: usize| signals.is_misfit(pool[j].id);
+        let again = |j: usize| spread.is_some() && chosen.iter().any(|m| m.asset == pool[j].id);
+        let round = |j: usize| spread.map_or(0, |s| s.round(&pool[j]));
         dup(a)
             .cmp(&dup(b))
             .then(screened(a).cmp(&screened(b)))
@@ -1293,20 +1304,60 @@ fn pick(
             .then(received(a).cmp(&received(b)))
             .then(doubt(a).cmp(&doubt(b)))
             .then(misfit(a).cmp(&misfit(b)))
+            .then(again(a).cmp(&again(b)))
+            .then(round(a).cmp(&round(b)))
             .then(value(b).total_cmp(&value(a)))
             .then(a.cmp(&b))
     })
 }
 
+/// The day a shot was taken: the UTC date of its stored capture time, None
+/// when it has none (all undated shots form one group). Videos store real
+/// UTC and photos EXIF local time (#99), so far from UTC one local day can
+/// split over two.
+fn capture_day(r: &SearchResult) -> Option<chrono::NaiveDate> {
+    r.date_taken.map(|d| d.date_naive())
+}
+
+/// How a sectioned plan spreads its shots over the capture days its pools
+/// cover ([`pick`]): each day's share is the spans over the days (undated
+/// shots counting as one day), at least 2, and a day ranks by how many
+/// whole shares it has given, so once every day has given its share the
+/// next round starts evenly rather than on the busiest day.
+struct Spread {
+    share: usize,
+    given: HashMap<Option<chrono::NaiveDate>, usize>,
+}
+
+impl Spread {
+    fn new<'a>(hits: impl IntoIterator<Item = &'a SearchResult>, spans: usize) -> Spread {
+        let days: std::collections::HashSet<_> = hits.into_iter().map(capture_day).collect();
+        Spread {
+            share: spans.div_ceil(days.len().max(1)).max(2),
+            given: HashMap::new(),
+        }
+    }
+
+    /// How many whole shares `r`'s day has given so far.
+    fn round(&self, r: &SearchResult) -> usize {
+        self.given.get(&capture_day(r)).copied().unwrap_or(0) / self.share
+    }
+
+    /// Count `r` against its day.
+    fn take(&mut self, r: &SearchResult) {
+        *self.given.entry(capture_day(r)).or_default() += 1;
+    }
+}
+
 /// Indices of `pool` in the order [`plan`] consumes them: `pool` order
 /// (score order from search, or a `--variations` rotation of it), with
 /// flawed shots and repeats of earlier picks deferred as [`pick`] orders
-/// them.
+/// them. It has no [`Spread`]: days and clips used before do not reorder it.
 pub fn diverse_order(pool: &[SearchResult], signals: &Signals) -> Vec<usize> {
     let mut used = vec![false; pool.len()];
     let mut chosen = Vec::with_capacity(pool.len());
     let mut order = Vec::with_capacity(pool.len());
-    while let Some(j) = pick(pool, &used, &chosen, signals, |j| -(j as f64)) {
+    while let Some(j) = pick(pool, &used, &chosen, signals, None, |j| -(j as f64)) {
         used[j] = true;
         chosen.push(MomentRef::of_hit(&pool[j]));
         order.push(j);
@@ -3524,7 +3575,9 @@ const SECTION_FADE_SECS: f64 = 0.5;
 /// semantic floor (and whatever filters produced `results`) still binds.
 /// High-energy spans value measured motion ([`MOTION_WEIGHT`]) alongside
 /// score, and repeats and flawed shots are deferred as [`pick`] orders
-/// them. With empty `signals` the plan is exactly the score-order plan.
+/// them. With empty `signals` and every shot from one day (or none dated)
+/// the plan is exactly the score-order plan; otherwise it spreads over its
+/// days as [`plan_sections`] does.
 pub fn plan_synced(
     results: &[SearchResult],
     grid: &BeatGrid,
@@ -3733,7 +3786,6 @@ pub struct SectionPlan<'a> {
 /// away from UTC photos and videos interleave a few hours off. On the trip
 /// library this took a 27-shot montage from 11 steps back in time to 3.
 fn order_by_time(hits: &mut [Option<&SearchResult>], spans: &[Span], keep: &[usize]) {
-    const FRAME: f64 = 1.0 / 30.0 + 1e-6;
     let Some(last) = hits.iter().rposition(Option::is_some) else {
         return;
     };
@@ -3743,21 +3795,10 @@ fn order_by_time(hits: &mut [Option<&SearchResult>], spans: &[Span], keep: &[usi
     };
     let len = |i: usize| spans[i].end - spans[i].start;
     let next_to_gap = |i: usize| hits[i - 1].is_none() || hits[i + 1].is_none();
-    let mut movable: Vec<usize> = (1..last)
+    let movable: Vec<usize> = (1..last)
         .filter(|&i| !keep.contains(&i) && !next_to_gap(i) && hits[i].and_then(at).is_some())
         .collect();
-    movable.sort_by(|&a, &b| len(a).total_cmp(&len(b)));
-    // Chains of lengths each within a frame of the previous trade hits.
-    let mut groups: Vec<Vec<usize>> = Vec::new();
-    for i in movable {
-        match groups.last_mut() {
-            Some(g) if len(i) - len(*g.last().expect("groups are never empty")) <= FRAME => {
-                g.push(i)
-            }
-            _ => groups.push(vec![i]),
-        }
-    }
-    for mut positions in groups {
+    for mut positions in length_chains(movable, spans) {
         let longest = positions.iter().map(|&i| len(i)).fold(0.0, f64::max);
         positions.retain(|&i| hits[i].is_some_and(|h| long_enough(h, longest)));
         positions.sort_unstable();
@@ -3772,6 +3813,95 @@ fn order_by_time(hits: &mut [Option<&SearchResult>], spans: &[Span], keep: &[usi
         });
         for (&i, h) in positions.iter().zip(moved) {
             hits[i] = Some(h);
+        }
+    }
+}
+
+/// One video frame, plus slack for float error: how close two span lengths
+/// must be for their spans to trade shots.
+const FRAME: f64 = 1.0 / 30.0 + 1e-6;
+
+/// `positions` grouped into chains of span lengths, each within a [`FRAME`]
+/// of the previous one when sorted by length (bars come out 0.92 or 0.94
+/// s): the spans that may trade shots and keep each clip's footage close to
+/// what it was chosen for.
+fn length_chains(mut positions: Vec<usize>, spans: &[Span]) -> Vec<Vec<usize>> {
+    let len = |i: usize| spans[i].end - spans[i].start;
+    positions.sort_by(|&a, &b| len(a).total_cmp(&len(b)));
+    let mut chains: Vec<Vec<usize>> = Vec::new();
+    for i in positions {
+        match chains.last_mut() {
+            Some(g) if len(i) - len(*g.last().expect("chains are never empty")) <= FRAME => {
+                g.push(i)
+            }
+            _ => chains.push(vec![i]),
+        }
+    }
+    chains
+}
+
+/// Two neighbouring slots showing one video, which a plan with few clips
+/// can still make, are parted by one swap: one of the pair trades shots
+/// with the nearest span of its length chain ([`length_chains`]) whose shot
+/// is [`long_enough`] for it (and it for that span) and where the swap
+/// makes no new pair. The hook, the spans in `keep` (heroes), the last
+/// filled span and any span next to an empty one (which [`plan_sections`]
+/// joins to its neighbour) keep their shots, so a pair on either side of an
+/// empty span stays. With `section`, a shot trades only within its own
+/// section. A pair with no such swap stays. The beat sync holds, since
+/// every span keeps its own length.
+fn part_neighbours(
+    hits: &mut [Option<&SearchResult>],
+    spans: &[Span],
+    keep: &[usize],
+    section: Option<&[usize]>,
+) {
+    let Some(last) = hits.iter().rposition(Option::is_some) else {
+        return;
+    };
+    let len = |i: usize| spans[i].end - spans[i].start;
+    let movable: Vec<usize> = (1..last)
+        .filter(|&i| !keep.contains(&i) && [i - 1, i, i + 1].iter().all(|&k| hits[k].is_some()))
+        .collect();
+    let chains = length_chains(movable.clone(), spans);
+    let id = |hits: &[Option<&SearchResult>], i: usize| hits[i].map(|h| h.id);
+    let filled: Vec<usize> = (0..hits.len()).filter(|&i| hits[i].is_some()).collect();
+    for pair in filled.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        if id(hits, a) != id(hits, b) {
+            continue;
+        }
+        for m in [b, a].into_iter().filter(|m| movable.contains(m)) {
+            let chain = chains
+                .iter()
+                .find(|c| c.contains(&m))
+                .expect("every movable span is in a chain");
+            let hm = hits[m].expect("movable spans hold a hit");
+            let fits = |hits: &[Option<&SearchResult>], j: usize| {
+                let hj = hits[j].expect("movable spans hold a hit");
+                j != m
+                    && section.is_none_or(|s| s[j] == s[m])
+                    && long_enough(hj, len(m))
+                    && long_enough(hm, len(j))
+            };
+            // A movable span's neighbouring slots are the spans either side.
+            let parted = |hits: &[Option<&SearchResult>], i: usize| {
+                id(hits, i - 1) != id(hits, i) && id(hits, i) != id(hits, i + 1)
+            };
+            let partner = chain
+                .iter()
+                .copied()
+                .filter(|&j| fits(hits, j))
+                .filter(|&j| {
+                    let mut after = hits.to_vec();
+                    after.swap(m, j);
+                    parted(&after, m) && parted(&after, j)
+                })
+                .min_by_key(|&j| (j.abs_diff(m), j));
+            if let Some(j) = partner {
+                hits.swap(m, j);
+                break;
+            }
         }
     }
 }
@@ -3792,23 +3922,33 @@ fn order_by_time(hits: &mut [Option<&SearchResult>], spans: &[Span], keep: &[usi
 /// early when the pools together hold fewer distinct moments long enough
 /// for the shortest span than there are spans. A slot cut from a clipped
 /// moment says so in [`Slot::exposure`].
+///
+/// The plan spreads over the days and clips its pools cover ([`Spread`]):
+/// among shots equally free of flaws, another moment of a video already
+/// placed waits behind unused assets, then a day that has given its share
+/// waits behind days that have not. Once placed (and time-ordered), two
+/// neighbouring slots of one video are parted when a swap allows
+/// ([`part_neighbours`]).
 pub fn plan_sections(p: &SectionPlan<'_>) -> Cut {
     let strong: Vec<&[SearchResult]> = p.pools.iter().map(|r| strong_prefix(r)).collect();
     let base: Vec<Vec<f64>> = strong.iter().map(|s| rank_values(s)).collect();
     let motion: Vec<Vec<f64>> = strong.iter().map(|s| motion_norm(s, p.signals)).collect();
     let shortest = shortest_span(p.spans);
+    let usable = || {
+        strong
+            .iter()
+            .flat_map(|s| s.iter())
+            .filter(|r| long_enough(r, shortest))
+    };
     let mut distinct: Vec<MomentRef> = Vec::new();
-    for r in strong
-        .iter()
-        .flat_map(|s| s.iter())
-        .filter(|r| long_enough(r, shortest))
-    {
+    for r in usable() {
         let m = MomentRef::of_hit(r);
         if !distinct.contains(&m) {
             distinct.push(m);
         }
     }
     let n = p.spans.len().min(distinct.len());
+    let mut spread = Spread::new(usable(), n);
     let fill_order: Vec<usize> = p
         .priority
         .iter()
@@ -3854,7 +3994,14 @@ pub fn plan_sections(p: &SectionPlan<'_>) -> Cut {
                 .map(|r| chosen.contains(&MomentRef::of_hit(r)))
                 .collect();
             loop {
-                let j = pick(strong[pool], &used, &chosen, p.signals, |j| value(pool, j))?;
+                let j = pick(
+                    strong[pool],
+                    &used,
+                    &chosen,
+                    p.signals,
+                    Some(&spread),
+                    |j| value(pool, j),
+                )?;
                 let r = &strong[pool][j];
                 if long_enough(r, secs) {
                     return Some(r);
@@ -3866,12 +4013,17 @@ pub fn plan_sections(p: &SectionPlan<'_>) -> Cut {
         let hit = from(k).or_else(|| (0..strong.len()).find_map(&mut from));
         if let Some(hit) = hit {
             chosen.push(MomentRef::of_hit(hit));
+            spread.take(hit);
             hit_for_span[i] = Some(hit);
         }
     }
     if p.by_time {
         order_by_time(&mut hit_for_span, p.spans, p.priority);
     }
+    // Time order already trades shots across sections; otherwise a shot
+    // stays in the section it was chosen for.
+    let section = (!p.by_time).then_some(p.section);
+    part_neighbours(&mut hit_for_span, p.spans, p.priority, section);
 
     let cut = |hit: &SearchResult, secs: f64| Slot {
         exposure: p.signals.clipped(MomentRef::of_hit(hit)),
@@ -5725,6 +5877,362 @@ mod tests {
         let mut s = Signals::default();
         s.set_clipped(MomentRef::of_hit(&video), Clipped::Dark);
         assert_eq!(s.clipped(MomentRef::of_hit(&other_moment)), None);
+    }
+
+    // -- spreading a sectioned plan over days and clips ----------------------
+
+    /// A hit taken at noon UTC on December `day` (None: undated).
+    fn on_day(
+        day: Option<u32>,
+        score: f32,
+        frame_ts: Option<f64>,
+        dur: Option<f64>,
+    ) -> SearchResult {
+        use chrono::TimeZone;
+        SearchResult {
+            date_taken: day.map(|d| chrono::Utc.with_ymd_and_hms(2025, 12, d, 12, 0, 0).unwrap()),
+            ..hit(score, frame_ts, dur)
+        }
+    }
+
+    /// Photos on `day`, scoring `top`, `top - 0.01`, ...
+    fn photos_on(day: u32, top: f32, n: usize) -> Vec<SearchResult> {
+        (0..n)
+            .map(|i| on_day(Some(day), top - i as f32 * 0.01, None, None))
+            .collect()
+    }
+
+    /// Another moment of the video `v`, at `ts` and scoring `score`.
+    fn moment(v: &SearchResult, ts: f64, score: f32) -> SearchResult {
+        SearchResult {
+            frame_ts: Some(ts),
+            score,
+            ..v.clone()
+        }
+    }
+
+    /// A plan of 2 s spans, one per entry of `section`, every section
+    /// planned alike.
+    fn spread_plan(
+        section: &[usize],
+        pools: &[&[SearchResult]],
+        priority: &[usize],
+        signals: &Signals,
+    ) -> Cut {
+        let sp = spans(section.len(), 2.0);
+        let prefs = vec![prefs(Lean::Any, Transition::Cut); pools.len()];
+        plan_sections(&SectionPlan {
+            spans: &sp,
+            section,
+            pools,
+            prefs: &prefs,
+            priority,
+            scenes: &HashMap::new(),
+            focus: &HashMap::new(),
+            signals,
+            by_time: false,
+        })
+    }
+
+    fn ids(cut: &Cut) -> Vec<AssetId> {
+        cut.slots.iter().map(|s| s.asset).collect()
+    }
+
+    /// Slots per capture day of the hits in `pool`.
+    fn per_day(cut: &Cut, pool: &[SearchResult]) -> HashMap<Option<u32>, usize> {
+        use chrono::Datelike;
+        let mut days = HashMap::new();
+        for s in &cut.slots {
+            let r = pool.iter().find(|r| r.id == s.asset).unwrap();
+            *days.entry(r.date_taken.map(|d| d.day())).or_default() += 1;
+        }
+        days
+    }
+
+    /// One day holds the best shots, three others two each: each of the
+    /// four days gives its share (8 spans over 4 days) before any gives
+    /// more, and the best-scoring shot, doubtful, waits behind them all.
+    #[test]
+    fn plan_sections_spreads_shots_over_days() {
+        let mut pool = vec![on_day(Some(2), 0.95, None, None)];
+        pool.extend(photos_on(1, 0.90, 6));
+        pool.extend(photos_on(2, 0.60, 2));
+        pool.extend(photos_on(3, 0.58, 2));
+        pool.extend(photos_on(4, 0.56, 2));
+        let mut s = Signals::default();
+        let doubtful = eidetic_ml::orientation::Verdict {
+            turn_cw: 90,
+            confident: false,
+        };
+        s.set_verdict(pool[0].id, doubtful);
+        let cut = spread_plan(&[0; 8], &[&pool], &[], &s);
+        let want: Vec<AssetId> = [1, 2, 7, 8, 9, 10, 11, 12]
+            .iter()
+            .map(|&j| pool[j].id)
+            .collect();
+        assert_eq!(ids(&cut), want);
+        let days = per_day(&cut, &pool);
+        assert!((1..=4).all(|d| days[&Some(d)] == 2), "{days:?}");
+    }
+
+    /// A day below its share whose only shot left is another moment of a
+    /// clip already placed waits behind a day past its share: an unused
+    /// clip ranks before the day.
+    #[test]
+    fn plan_sections_prefers_an_unused_clip_to_a_fresh_day() {
+        let v = on_day(Some(2), 0.95, Some(2.0), Some(30.0));
+        let a = vec![
+            v.clone(),
+            on_day(Some(1), 0.90, None, None),
+            on_day(Some(1), 0.89, None, None),
+        ];
+        let b = vec![
+            moment(&v, 20.0, 0.95),
+            on_day(Some(3), 0.6, None, None),
+            on_day(Some(1), 0.5, None, None),
+        ];
+        // 6 spans over 3 days: a share of 2.
+        let cut = spread_plan(&[0, 0, 0, 1, 1, 1], &[&a, &b], &[], &Signals::default());
+        assert_eq!(
+            ids(&cut),
+            vec![v.id, a[1].id, a[2].id, b[1].id, b[2].id, v.id],
+            "day 1 gives a third shot before the clip of day 2 is used again"
+        );
+    }
+
+    /// Once every day has given its share the next round starts evenly:
+    /// the best day gives one more share, not every remaining span.
+    #[test]
+    fn plan_sections_starts_the_next_round_evenly() {
+        let mut pool = photos_on(1, 0.9, 6);
+        pool.extend(photos_on(2, 0.7, 5));
+        pool.extend(photos_on(3, 0.5, 1));
+        pool.extend(photos_on(4, 0.49, 1));
+        pool.extend(photos_on(5, 0.48, 1));
+        // 10 spans over 5 days: a share of 2.
+        let cut = spread_plan(&[0; 10], &[&pool], &[], &Signals::default());
+        let days = per_day(&cut, &pool);
+        let want = HashMap::from([
+            (Some(1), 4),
+            (Some(2), 3),
+            (Some(3), 1),
+            (Some(4), 1),
+            (Some(5), 1),
+        ]);
+        assert_eq!(days, want);
+    }
+
+    /// With every shot from one day, or none dated, and no video twice,
+    /// the plan is the score-order plan: priority span first, each section
+    /// from its own pool.
+    #[test]
+    fn plan_sections_on_one_day_or_undated_keeps_the_score_order() {
+        for day in [Some(7), None] {
+            let a = vec![
+                on_day(day, 0.9, None, None),
+                on_day(day, 0.85, Some(2.0), Some(10.0)),
+                on_day(day, 0.8, None, None),
+            ];
+            let b = vec![
+                on_day(day, 0.7, Some(3.0), Some(10.0)),
+                on_day(day, 0.65, None, None),
+                on_day(day, 0.6, Some(4.0), Some(10.0)),
+                on_day(day, 0.55, None, None),
+            ];
+            let cut = spread_plan(&[0, 0, 1, 1, 1], &[&a, &b], &[3], &Signals::default());
+            assert_eq!(
+                ids(&cut),
+                vec![a[0].id, a[1].id, b[1].id, b[0].id, b[2].id],
+                "{day:?}"
+            );
+        }
+    }
+
+    /// Two moments of one video in two sections' pools: the second section
+    /// takes its other shots instead of the same clip again.
+    #[test]
+    fn plan_sections_uses_a_video_once_across_sections() {
+        let v = hit(0.9, Some(2.0), Some(30.0));
+        let a = vec![v.clone(), hit(0.8, None, None), hit(0.7, None, None)];
+        let b = vec![
+            moment(&v, 20.0, 0.9),
+            hit(0.6, None, None),
+            hit(0.5, None, None),
+        ];
+        let cut = spread_plan(&[0, 0, 1, 1], &[&a, &b], &[], &Signals::default());
+        assert_eq!(ids(&cut), vec![v.id, a[1].id, b[1].id, b[2].id]);
+    }
+
+    /// With too few clips a video fills three of five spans; the two that
+    /// would follow each other are parted by a swap with the photo before
+    /// them, and every span is still filled.
+    #[test]
+    fn plan_sections_parts_neighbouring_moments_of_one_video() {
+        let v = hit(0.9, Some(5.0), Some(60.0));
+        let (p, q) = (hit(0.85, None, None), hit(0.8, None, None));
+        let pool = vec![
+            v.clone(),
+            p.clone(),
+            q.clone(),
+            moment(&v, 25.0, 0.75),
+            moment(&v, 45.0, 0.7),
+        ];
+        let cut = spread_plan(&[0; 5], &[&pool], &[], &Signals::default());
+        // Picked as V P Q V V; the fourth span trades with the third.
+        assert_eq!(ids(&cut), vec![v.id, p.id, v.id, q.id, v.id]);
+        assert!((total_secs(&cut.slots) - 10.0).abs() < 1e-9);
+        assert_eq!(
+            cut.slots[2].start + 1.0,
+            25.0,
+            "the moment moved with its shot"
+        );
+    }
+
+    /// A pair with no legal swap stays: the only other shot sits where
+    /// trading it would make a new pair.
+    #[test]
+    fn plan_sections_leaves_neighbours_with_no_legal_swap() {
+        let v = hit(0.9, Some(5.0), Some(60.0));
+        let p = hit(0.85, None, None);
+        let pool = vec![
+            v.clone(),
+            p.clone(),
+            moment(&v, 25.0, 0.75),
+            moment(&v, 45.0, 0.7),
+        ];
+        let cut = spread_plan(&[0; 4], &[&pool], &[], &Signals::default());
+        assert_eq!(ids(&cut), vec![v.id, p.id, v.id, v.id]);
+    }
+
+    /// Outside time order a pair is parted only within its own section, so
+    /// every slot still shows a shot of its section's pool.
+    #[test]
+    fn plan_sections_parts_neighbours_only_within_their_section() {
+        let v = hit(0.9, Some(5.0), Some(60.0));
+        let a = vec![v.clone(), moment(&v, 25.0, 0.8)];
+        let b = vec![
+            hit(0.7, None, None),
+            hit(0.6, None, None),
+            hit(0.5, None, None),
+        ];
+        let section = [0, 0, 1, 1, 1];
+        let cut = spread_plan(&section, &[&a, &b], &[], &Signals::default());
+        assert_eq!(ids(&cut), vec![v.id, v.id, b[0].id, b[1].id, b[2].id]);
+        let pools = [&a, &b];
+        for (slot, &i) in cut.slots.iter().zip(&cut.first_span) {
+            assert!(pools[section[i]].iter().any(|r| r.id == slot.asset));
+        }
+    }
+
+    /// The pass itself: the hook, kept spans and the last span hold their
+    /// shots; partners come from the same length chain, must be long
+    /// enough both ways and stay within a section when one is given.
+    #[test]
+    fn part_neighbours_keeps_the_hook_kept_and_last_spans_and_their_chain() {
+        let v = hit(0.9, Some(1.0), Some(10.0));
+        let (p, q, r) = (
+            hit(0.5, None, None),
+            hit(0.5, None, None),
+            hit(0.5, None, None),
+        );
+        let order = |placed: &[Option<&SearchResult>]| -> Vec<AssetId> {
+            placed.iter().map(|h| h.unwrap().id).collect()
+        };
+        let even = spans_of(&[2.0; 5]);
+        let parted = |hits: [&SearchResult; 5], keep: &[usize], section: Option<&[usize]>| {
+            let mut placed: Vec<Option<&SearchResult>> = hits.into_iter().map(Some).collect();
+            part_neighbours(&mut placed, &even, keep, section);
+            order(&placed)
+        };
+
+        // V V P Q R: the second V trades with P; the hook never moves.
+        assert_eq!(
+            parted([&v, &v, &p, &q, &r], &[], None),
+            vec![v.id, p.id, v.id, q.id, r.id]
+        );
+        assert_eq!(
+            parted([&v, &v, &p, &q, &r], &[1], None),
+            vec![v.id, v.id, p.id, q.id, r.id]
+        );
+        // P Q R V V: the last span holds, so the fourth trades with R.
+        assert_eq!(
+            parted([&p, &q, &r, &v, &v], &[], None),
+            vec![p.id, q.id, v.id, r.id, v.id]
+        );
+        assert_eq!(
+            parted([&p, &q, &r, &v, &v], &[3], None),
+            vec![p.id, q.id, r.id, v.id, v.id]
+        );
+        // Sections: the pair's section has no other movable span.
+        let section = [0, 0, 1, 1, 1];
+        assert_eq!(
+            parted([&v, &v, &p, &q, &r], &[], Some(&section)),
+            vec![v.id, v.id, p.id, q.id, r.id]
+        );
+        // A span next to an empty one keeps its shot.
+        let mut placed = vec![Some(&v), Some(&v), None, Some(&p), Some(&q)];
+        part_neighbours(&mut placed, &even, &[], None);
+        assert!(std::ptr::eq(placed[1].unwrap(), &v));
+
+        // P V V Q R, where the only partner that parts them is Q.
+        let short = hit(0.9, Some(1.0), Some(2.0));
+        let run = |lens: &[f64], v: &SearchResult| {
+            let spans = spans_of(lens);
+            let mut placed = vec![Some(&p), Some(v), Some(v), Some(&q), Some(&r)];
+            part_neighbours(&mut placed, &spans, &[], None);
+            order(&placed)
+        };
+        let swapped = |v: &SearchResult| vec![p.id, v.id, q.id, v.id, r.id];
+        let kept = |v: &SearchResult| vec![p.id, v.id, v.id, q.id, r.id];
+        assert_eq!(run(&[2.0; 5], &v), swapped(&v));
+        // Q's span chains with theirs but is longer than the clip.
+        assert_eq!(run(&[2.0, 2.0, 2.0, 2.02, 2.0], &short), kept(&short));
+        assert_eq!(run(&[2.0, 2.0, 2.0, 2.02, 2.0], &v), swapped(&v));
+        // Q's span is a different length: outside their chain.
+        assert_eq!(run(&[2.0, 2.0, 2.0, 3.0, 2.0], &v), kept(&v));
+    }
+
+    /// A day past its share still beats a fresh day's flawed shot, for
+    /// every flaw [`pick`] defers; a fresh day's unflawed shot goes first.
+    #[test]
+    fn a_crowded_day_beats_a_flawed_shot_from_a_fresh_day() {
+        use eidetic_ml::orientation::Verdict;
+        let mut pool: Vec<SearchResult> = vec![on_day(Some(2), 0.9, Some(2.0), Some(10.0))];
+        pool.extend((0..4).map(|i| on_day(Some(1), 0.5 - i as f32 * 0.01, Some(2.0), Some(10.0))));
+        let fresh = pool[0].id;
+        // 4 spans over 2 days: a share of 2, so day 1's third and fourth
+        // shots come from a crowded day.
+        let cut = spread_plan(&[0; 4], &[&pool], &[], &Signals::default());
+        assert_eq!(ids(&cut), vec![fresh, pool[1].id, pool[2].id, pool[3].id]);
+
+        let mut sizes = vec![TALL; pool.len()];
+        sizes[0] = WIDE;
+        for flaw in ["screened", "clipped", "received", "doubtful", "misfit"] {
+            let mut s = Signals::default();
+            match flaw {
+                "screened" => s.set_screen(
+                    fresh,
+                    Screen {
+                        score: 2,
+                        flags: vec![],
+                    },
+                ),
+                "clipped" => s.set_clipped(MomentRef::of_hit(&pool[0]), Clipped::Dark),
+                "received" => s.set_origin(fresh, verdict(Origin::Received)),
+                "doubtful" => s.set_verdict(
+                    fresh,
+                    Verdict {
+                        turn_cw: 90,
+                        confident: false,
+                    },
+                ),
+                _ => s = judged(s, &pool, &sizes, &[], Fit::Auto, PORTRAIT),
+            }
+            assert!(s.is_misfit(fresh) == (flaw == "misfit"), "{flaw}");
+            let cut = spread_plan(&[0; 4], &[&pool], &[], &s);
+            let want: Vec<AssetId> = pool[1..].iter().map(|r| r.id).collect();
+            assert_eq!(ids(&cut), want, "{flaw}");
+        }
     }
 
     #[test]
