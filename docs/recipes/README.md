@@ -86,10 +86,11 @@ code and checked by a test so the two cannot drift.
    and received footage stay in the pools but are taken only after the
    section's other unused shots, before anything is borrowed from another
    pool (see [footage-source.md](../footage-source.md#planning-order)).
-   Among shots equally free of those flaws, the reel spreads over the days it
-   covers: a day that has given its share (the spans over the days, at least
-   two) waits behind days that have not, and another moment of a clip already
-   in the reel waits behind shots not used yet. If one clip still lands in two
+   Among shots equally free of every flaw the chooser defers, another moment
+   of a clip already in the reel waits behind shots not used yet, and then the
+   reel spreads over the days it covers: a day that has given its share (the
+   spans over the days, at least two) waits behind days that have not. If one
+   clip still lands in two
    slots in a row, the planner swaps one of them with a same-length shot of
    its section (any section with `"order": "time"`) when it can. A
    section whose pool runs dry borrows the best

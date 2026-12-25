@@ -3575,9 +3575,9 @@ const SECTION_FADE_SECS: f64 = 0.5;
 /// semantic floor (and whatever filters produced `results`) still binds.
 /// High-energy spans value measured motion ([`MOTION_WEIGHT`]) alongside
 /// score, and repeats and flawed shots are deferred as [`pick`] orders
-/// them. With empty `signals` and every shot from one day (or none dated)
-/// the plan is exactly the score-order plan; otherwise it spreads over its
-/// days as [`plan_sections`] does.
+/// them. With empty `signals`, every shot from one day (or none dated) and
+/// no video twice in `results`, the plan is exactly the score-order plan;
+/// otherwise it spreads over its days and clips as [`plan_sections`] does.
 pub fn plan_synced(
     results: &[SearchResult],
     grid: &BeatGrid,
@@ -5912,12 +5912,23 @@ mod tests {
     }
 
     /// A plan of 2 s spans, one per entry of `section`, every section
-    /// planned alike.
+    /// planned alike, in score order.
     fn spread_plan(
         section: &[usize],
         pools: &[&[SearchResult]],
         priority: &[usize],
         signals: &Signals,
+    ) -> Cut {
+        spread_plan_ordered(section, pools, priority, signals, false)
+    }
+
+    /// [`spread_plan`], in story order when `by_time`.
+    fn spread_plan_ordered(
+        section: &[usize],
+        pools: &[&[SearchResult]],
+        priority: &[usize],
+        signals: &Signals,
+        by_time: bool,
     ) -> Cut {
         let sp = spans(section.len(), 2.0);
         let prefs = vec![prefs(Lean::Any, Transition::Cut); pools.len()];
@@ -5930,7 +5941,7 @@ mod tests {
             scenes: &HashMap::new(),
             focus: &HashMap::new(),
             signals,
-            by_time: false,
+            by_time,
         })
     }
 
@@ -6020,6 +6031,52 @@ mod tests {
             (Some(5), 1),
         ]);
         assert_eq!(days, want);
+    }
+
+    /// A day's share is the spans over the days rounded up: 7 spans over 3
+    /// days give 3 each, so the best day gives 3 before the next round.
+    #[test]
+    fn plan_sections_rounds_the_day_share_up() {
+        let mut pool = photos_on(1, 0.9, 6);
+        pool.extend(photos_on(2, 0.7, 4));
+        pool.extend(photos_on(3, 0.5, 4));
+        let cut = spread_plan(&[0; 7], &[&pool], &[], &Signals::default());
+        let want = HashMap::from([(Some(1), 3), (Some(2), 3), (Some(3), 1)]);
+        assert_eq!(per_day(&cut, &pool), want);
+    }
+
+    /// With more days than spans a day may still give two shots.
+    #[test]
+    fn plan_sections_lets_a_day_give_at_least_two() {
+        let mut pool = photos_on(1, 0.9, 3);
+        pool.extend(photos_on(2, 0.7, 1));
+        pool.extend(photos_on(3, 0.6, 1));
+        pool.extend(photos_on(4, 0.5, 1));
+        let cut = spread_plan(&[0; 3], &[&pool], &[], &Signals::default());
+        let want = HashMap::from([(Some(1), 2), (Some(2), 1)]);
+        assert_eq!(per_day(&cut, &pool), want);
+    }
+
+    /// Undated shots are one day among the dated ones: better-scoring as
+    /// they are, they give only their share.
+    #[test]
+    fn plan_sections_counts_undated_shots_as_one_day() {
+        let mut pool: Vec<SearchResult> = (0..4)
+            .map(|i| on_day(None, 0.9 - i as f32 * 0.01, None, None))
+            .collect();
+        pool.extend(photos_on(1, 0.5, 2));
+        let cut = spread_plan(&[0; 4], &[&pool], &[], &Signals::default());
+        let want = HashMap::from([(None, 2), (Some(1), 2)]);
+        assert_eq!(per_day(&cut, &pool), want);
+    }
+
+    /// Without a spread another moment of a placed clip keeps its place in
+    /// score order.
+    #[test]
+    fn diverse_order_keeps_a_second_moment_of_a_clip_in_score_order() {
+        let v = hit(0.9, Some(2.0), Some(30.0));
+        let pool = vec![v.clone(), moment(&v, 20.0, 0.8), hit(0.7, None, None)];
+        assert_eq!(diverse_order(&pool, &Signals::default()), vec![0, 1, 2]);
     }
 
     /// With every shot from one day, or none dated, and no video twice,
@@ -6124,6 +6181,20 @@ mod tests {
         }
     }
 
+    /// In story order the pair time order leaves is parted after it, here
+    /// by the only partner there is: the next section's shot.
+    #[test]
+    fn plan_sections_parts_neighbours_across_sections_in_time_order() {
+        let v = on_day(Some(1), 0.9, Some(5.0), Some(60.0));
+        let a = vec![v.clone(), moment(&v, 25.0, 0.8)];
+        let b: Vec<SearchResult> = (2..5)
+            .map(|d| on_day(Some(d), 0.7 - d as f32 * 0.01, None, None))
+            .collect();
+        let section = [0, 0, 1, 1, 1];
+        let cut = spread_plan_ordered(&section, &[&a, &b], &[], &Signals::default(), true);
+        assert_eq!(ids(&cut), vec![v.id, b[0].id, v.id, b[1].id, b[2].id]);
+    }
+
     /// The pass itself: the hook, kept spans and the last span hold their
     /// shots; partners come from the same length chain, must be long
     /// enough both ways and stay within a section when one is given.
@@ -6190,13 +6261,54 @@ mod tests {
         assert_eq!(run(&[2.0, 2.0, 2.0, 2.02, 2.0], &v), swapped(&v));
         // Q's span is a different length: outside their chain.
         assert_eq!(run(&[2.0, 2.0, 2.0, 3.0, 2.0], &v), kept(&v));
+        // Q is a 2 s clip, too short for the pair's 2.02 s spans.
+        let short_q = hit(0.5, Some(0.0), Some(2.0));
+        let spans = spans_of(&[2.0, 2.02, 2.02, 2.0, 2.0]);
+        let mut placed = vec![Some(&p), Some(&v), Some(&v), Some(&short_q), Some(&r)];
+        part_neighbours(&mut placed, &spans, &[], None);
+        assert_eq!(order(&placed), vec![p.id, v.id, v.id, short_q.id, r.id]);
+    }
+
+    /// Every flaw [`pick`] ranks ahead of the spread's tiers.
+    const FLAWS: [&str; 5] = ["screened", "clipped", "received", "doubtful", "misfit"];
+
+    /// Signals giving `pool[j]` one of [`FLAWS`]; for "misfit" it is the
+    /// only landscape shot of a portrait reel.
+    fn with_flaw(flaw: &str, pool: &[SearchResult], j: usize) -> Signals {
+        use eidetic_ml::orientation::Verdict;
+        let id = pool[j].id;
+        let mut s = Signals::default();
+        match flaw {
+            "screened" => s.set_screen(
+                id,
+                Screen {
+                    score: 2,
+                    flags: vec![],
+                },
+            ),
+            "clipped" => s.set_clipped(MomentRef::of_hit(&pool[j]), Clipped::Dark),
+            "received" => s.set_origin(id, verdict(Origin::Received)),
+            "doubtful" => s.set_verdict(
+                id,
+                Verdict {
+                    turn_cw: 90,
+                    confident: false,
+                },
+            ),
+            _ => {
+                let mut sizes = vec![TALL; pool.len()];
+                sizes[j] = WIDE;
+                s = judged(s, pool, &sizes, &[], Fit::Auto, PORTRAIT);
+            }
+        }
+        assert!(s.is_misfit(id) == (flaw == "misfit"), "{flaw}");
+        s
     }
 
     /// A day past its share still beats a fresh day's flawed shot, for
     /// every flaw [`pick`] defers; a fresh day's unflawed shot goes first.
     #[test]
     fn a_crowded_day_beats_a_flawed_shot_from_a_fresh_day() {
-        use eidetic_ml::orientation::Verdict;
         let mut pool: Vec<SearchResult> = vec![on_day(Some(2), 0.9, Some(2.0), Some(10.0))];
         pool.extend((0..4).map(|i| on_day(Some(1), 0.5 - i as f32 * 0.01, Some(2.0), Some(10.0))));
         let fresh = pool[0].id;
@@ -6205,33 +6317,28 @@ mod tests {
         let cut = spread_plan(&[0; 4], &[&pool], &[], &Signals::default());
         assert_eq!(ids(&cut), vec![fresh, pool[1].id, pool[2].id, pool[3].id]);
 
-        let mut sizes = vec![TALL; pool.len()];
-        sizes[0] = WIDE;
-        for flaw in ["screened", "clipped", "received", "doubtful", "misfit"] {
-            let mut s = Signals::default();
-            match flaw {
-                "screened" => s.set_screen(
-                    fresh,
-                    Screen {
-                        score: 2,
-                        flags: vec![],
-                    },
-                ),
-                "clipped" => s.set_clipped(MomentRef::of_hit(&pool[0]), Clipped::Dark),
-                "received" => s.set_origin(fresh, verdict(Origin::Received)),
-                "doubtful" => s.set_verdict(
-                    fresh,
-                    Verdict {
-                        turn_cw: 90,
-                        confident: false,
-                    },
-                ),
-                _ => s = judged(s, &pool, &sizes, &[], Fit::Auto, PORTRAIT),
-            }
-            assert!(s.is_misfit(fresh) == (flaw == "misfit"), "{flaw}");
-            let cut = spread_plan(&[0; 4], &[&pool], &[], &s);
+        for flaw in FLAWS {
+            let cut = spread_plan(&[0; 4], &[&pool], &[], &with_flaw(flaw, &pool, 0));
             let want: Vec<AssetId> = pool[1..].iter().map(|r| r.id).collect();
             assert_eq!(ids(&cut), want, "{flaw}");
+        }
+    }
+
+    /// Another moment of a placed clip still beats an unused shot with any
+    /// flaw [`pick`] defers; an unflawed unused shot goes first.
+    #[test]
+    fn a_used_clip_beats_a_flawed_unused_shot() {
+        let v = on_day(Some(1), 0.9, Some(2.0), Some(30.0));
+        let pool = vec![
+            v.clone(),
+            on_day(Some(1), 0.8, Some(2.0), Some(10.0)),
+            moment(&v, 20.0, 0.7),
+        ];
+        let cut = spread_plan(&[0; 2], &[&pool], &[], &Signals::default());
+        assert_eq!(ids(&cut), vec![v.id, pool[1].id]);
+        for flaw in FLAWS {
+            let cut = spread_plan(&[0; 2], &[&pool], &[], &with_flaw(flaw, &pool, 1));
+            assert_eq!(ids(&cut), vec![v.id, v.id], "{flaw}");
         }
     }
 
