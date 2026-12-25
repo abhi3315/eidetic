@@ -7526,7 +7526,12 @@ fn a_cleared_private_shot_shows_no_mark_over_mcp() {
     let (text, slot) = swap(&mut mcp);
     assert!(slot.get("screen").is_none(), "{slot}");
     assert!(!text.contains("is flagged private by the screen"), "{text}");
-    sheet(&preview(&mut mcp));
+    let result = preview(&mut mcp);
+    assert!(!result.to_string().contains("flagged private"), "{result}");
+    // Without ffmpeg the sheet cannot be built; the refusal above comes first.
+    if eidetic_ingest::video::ffmpeg().is_some() {
+        sheet(&result);
+    }
 
     owner("--recheck");
     let (text, slot) = swap(&mut mcp);
