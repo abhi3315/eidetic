@@ -140,8 +140,10 @@ pub fn run_group(
 ///
 /// A group leader does not get the terminal's Ctrl-C, so a binary that
 /// handles SIGINT calls this, from a normal thread or task (never inside a
-/// signal handler). A run that starts after the call is not affected, so a
-/// caller that must stop a sequence of runs calls it until the sequence ends.
+/// signal handler). A group spawned while the call runs is either registered
+/// before the call takes the lock (and is killed) or spawned after the call
+/// releases the lock (and is not affected), so a caller that must stop a
+/// sequence of runs calls it until the sequence ends.
 ///
 /// Off Unix it does nothing: [`run_group`] starts no group there, so the
 /// child shares the console and gets its Ctrl-C directly.
@@ -177,19 +179,26 @@ where
         cmd.process_group(0);
     }
     let start = Instant::now();
-    let mut child = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|source| Error::Io {
-            path: PathBuf::from(cmd.get_program()),
-            source,
-        })?;
+    // A group's leader is registered before the lock that spawned it is
+    // released, so `kill_running_groups` never sees the gap between the two.
+    // The guard ends with this block: a `Reaped` takes the same lock.
+    let mut child = {
+        let mut running = group.then(running_groups);
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|source| Error::Io {
+                path: PathBuf::from(cmd.get_program()),
+                source,
+            })?;
+        if let Some(running) = running.as_mut() {
+            running.push(child.id());
+        }
+        child
+    };
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-    if group {
-        running_groups().push(child.id());
-    }
     let mut child = Reaped { child, group };
     let (Some(stdout), Some(stderr)) = (stdout, stderr) else {
         return Err(io_err(io::Error::other(
@@ -389,7 +398,8 @@ impl Drop for Reaped {
 }
 
 /// Leader pids of the [`run_group`] runs in progress. Only group runs take
-/// the lock; plain runs never touch it.
+/// the lock; plain runs never touch it. A pid is pushed under the same lock
+/// that spawned its process.
 static RUNNING_GROUPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 /// The registry, even after a panic elsewhere poisoned it: it holds plain
@@ -587,7 +597,10 @@ mod group_tests {
     const DEADLINE: Duration = Duration::from_secs(2);
 
     /// `kill_running_groups` kills every registered group in this binary, so
-    /// the group tests take turns.
+    /// the group tests take turns. Only these tests call `run_group` or
+    /// `kill_running_groups` in this binary (other modules use `run` and
+    /// `run_with`, which never register; `tests/` are separate processes), so
+    /// a test that runs or kills groups belongs in this module.
     static SERIAL: Mutex<()> = Mutex::new(());
 
     fn serial() -> MutexGuard<'static, ()> {
@@ -741,7 +754,9 @@ mod group_tests {
         let start = Instant::now();
         let run = thread::spawn(move || run_group(&mut cmd, &subject, Duration::from_secs(60)));
         let grandchild = read_pid(dir.path(), "grandchild.pid");
-        // The run registers right after spawn; the pid file comes later.
+        // The stub may write its pid file before the run pushes its group, but
+        // the run holds the registry lock from before the spawn until after
+        // the push, so this call blocks until the group is registered.
         assert_eq!(running_groups().len(), 1, "the run registered its group");
         kill_running_groups();
 
@@ -757,5 +772,44 @@ mod group_tests {
         );
         assert_gone(&[grandchild]);
         assert!(running_groups().is_empty(), "the run deregistered itself");
+    }
+
+    #[test]
+    fn a_group_is_not_spawned_while_the_registry_is_held() {
+        let _turn = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = stub(dir.path(), "echo $$ > \"$1/leader.pid\"\nexec sleep 600\n");
+        let subject = dir.path().join("out.mp4");
+        // Whoever holds the registry (a kill, say) cannot miss a group: the
+        // run must not spawn until the registry is released.
+        let held = running_groups();
+        let run = thread::spawn(move || run_group(&mut cmd, &subject, Duration::from_secs(60)));
+        thread::sleep(Duration::from_secs(1));
+        let spawned_early = dir.path().join("leader.pid").exists();
+        drop(held);
+        let leader = read_pid(dir.path(), "leader.pid");
+        kill_running_groups();
+        let result = run.join().unwrap();
+        assert!(
+            !spawned_early,
+            "the group spawned while the registry was held"
+        );
+        assert!(matches!(result, Err(Error::SubprocessFailed { .. })));
+        assert_gone(&[leader]);
+        assert!(running_groups().is_empty(), "the run deregistered itself");
+    }
+
+    #[test]
+    fn a_group_that_fails_to_spawn_registers_nothing() {
+        let _turn = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new(dir.path().join("missing"));
+        let err = run_group(&mut cmd, &dir.path().join("out.mp4"), DEADLINE).unwrap_err();
+        assert!(matches!(err, Error::Io { .. }), "expected Io, got {err}");
+        // Taking the registry again also shows the failed spawn released it.
+        assert!(
+            running_groups().is_empty(),
+            "a failed spawn registered a pid"
+        );
     }
 }
