@@ -600,7 +600,7 @@ mod group_tests {
     /// the group tests take turns. Only these tests call `run_group` or
     /// `kill_running_groups` in this binary (other modules use `run` and
     /// `run_with`, which never register; `tests/` are separate processes), so
-    /// a group test added elsewhere must take this lock too.
+    /// a test that runs or kills groups belongs in this module.
     static SERIAL: Mutex<()> = Mutex::new(());
 
     fn serial() -> MutexGuard<'static, ()> {
@@ -797,5 +797,19 @@ mod group_tests {
         assert!(matches!(result, Err(Error::SubprocessFailed { .. })));
         assert_gone(&[leader]);
         assert!(running_groups().is_empty(), "the run deregistered itself");
+    }
+
+    #[test]
+    fn a_group_that_fails_to_spawn_registers_nothing() {
+        let _turn = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let mut cmd = Command::new(dir.path().join("missing"));
+        let err = run_group(&mut cmd, &dir.path().join("out.mp4"), DEADLINE).unwrap_err();
+        assert!(matches!(err, Error::Io { .. }), "expected Io, got {err}");
+        // Taking the registry again also shows the failed spawn released it.
+        assert!(
+            running_groups().is_empty(),
+            "a failed spawn registered a pid"
+        );
     }
 }
