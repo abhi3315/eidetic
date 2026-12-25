@@ -1722,13 +1722,9 @@ impl AssetsRepo {
         match rows.as_slice() {
             [] => Ok(None),
             [(id,)] => Ok(Some(parse_id(id))),
-            many => Err(crate::Error::CorruptRow {
-                table: "assets",
-                column: "original_filename",
-                detail: format!(
-                    "{needle:?} matches {} assets; use the id or content hash",
-                    many.len()
-                ),
+            many => Err(crate::Error::AmbiguousAsset {
+                needle: needle.to_string(),
+                count: many.len(),
             }),
         }
     }

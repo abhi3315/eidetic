@@ -25,6 +25,10 @@ pub enum Error {
         detail: String,
     },
 
+    /// An asset reference given as a path or filename names several assets.
+    #[error("{needle:?} matches {count} assets; use the id or content hash")]
+    AmbiguousAsset { needle: String, count: usize },
+
     /// A caller tried to persist a quality signal outside its contract
     /// (non-finite, or outside 0..1). Refused rather than clamped: a NaN
     /// that became 0.0 would read as "measured still shot".

@@ -728,3 +728,223 @@ fn videos_are_sent_as_a_numbered_grid_and_need_ffmpeg() {
     assert_eq!((grid.width(), grid.height()), (1920, 960));
     assert_eq!(rows(h).len(), 2);
 }
+
+/// The fake for a server holding [`MODEL`] under `digest` that finds
+/// every picture a clean street.
+fn street(digest: &'static str) -> Fake {
+    Fake::start(move |r| match r.path.as_str() {
+        "/api/tags" => tags(digest),
+        _ => verdict(
+            r#"{"score": 8, "flags": [], "reason": "a sunny street"}"#,
+            "",
+        ),
+    })
+}
+
+/// The id `name` resolves to.
+fn id_of(home: &Path, name: &str) -> eidetic_core::AssetId {
+    let name = name.to_string();
+    with_repo(home, async move |repo| {
+        repo.resolve_asset(&name).await.unwrap().expect("imported")
+    })
+}
+
+/// `eidetic screen` with `args` and no server anywhere: the owner's
+/// commands never open a connection.
+fn owner(home: &Path, args: &[&str]) -> Output {
+    let mut all = vec!["screen"];
+    all.extend_from_slice(args);
+    eidetic(home, &all)
+}
+
+#[test]
+fn a_cleared_asset_is_never_sent_again_and_a_rechecked_one_is() {
+    let home = scratch();
+    let h = home.path();
+    photos(h, 3);
+    let fake = ollama(|_| receipt());
+    let out = screen(h, &fake, &[]);
+    assert!(out.status.success(), "{}", both(&out));
+    assert_eq!(fake.chats().len(), 3);
+
+    let out = owner(h, &["--clear", "p0.jpg"]);
+    assert!(out.status.success(), "{}", both(&out));
+    let p0 = id_of(h, "p0.jpg");
+    assert!(
+        text(&out.stdout).contains(&format!("cleared  {p0}  p0.jpg")),
+        "{}",
+        both(&out)
+    );
+    assert_eq!(rows(h).len(), 2, "p0 reads as unscreened");
+
+    // A new digest screens everything but what the owner cleared.
+    let fresh = street("sha256:ffff");
+    let out = screen(h, &fresh, &[]);
+    assert!(out.status.success(), "{}", both(&out));
+    assert_eq!(fresh.chats().len(), 2, "p0 is not sent");
+    assert!(
+        text(&out.stdout).contains("(sha256:ffff…), 1 cleared by you"),
+        "{}",
+        both(&out)
+    );
+    let now = rows(h);
+    assert_eq!(now.len(), 2);
+    assert!(now.iter().all(|v| v.screen.score == 8), "{now:?}");
+
+    // Rechecked: p0's earlier mark is back until a run screens it again,
+    // and both are screened again although ffff already looked at p1.
+    let out = owner(h, &["--recheck", "p0.jpg", "p1.jpg"]);
+    assert!(out.status.success(), "{}", both(&out));
+    let now = rows(h);
+    assert_eq!(now.len(), 3);
+    assert_eq!(
+        now.iter()
+            .filter(|v| v.screen.flags == [Flag::Receipt])
+            .count(),
+        1,
+        "{now:?}"
+    );
+    let out = screen(h, &fresh, &[]);
+    assert!(out.status.success(), "{}", both(&out));
+    assert_eq!(fresh.chats().len(), 4, "p0 and p1 are sent again");
+    assert!(
+        text(&out.stdout).contains("1 already screened by gemma4:12b (sha256:ffff…), 0 cleared"),
+        "{}",
+        both(&out)
+    );
+    assert!(rows(h).iter().all(|v| v.screen.score == 8));
+}
+
+#[test]
+fn flagged_lists_marks_with_the_reason_and_needs_no_server() {
+    let home = scratch();
+    let h = home.path();
+    photos(h, 2);
+    let out = owner(h, &["--flagged"]);
+    assert!(out.status.success(), "{}", both(&out));
+    assert!(
+        text(&out.stdout).contains("Nothing is marked."),
+        "{}",
+        both(&out)
+    );
+
+    let fake = ollama(|_| receipt());
+    assert!(screen(h, &fake, &[]).status.success());
+    // A private one whose filename sorts after the deferred ones.
+    jpeg(&h.join("more/p9.jpg"), 200);
+    ok(h, &["import", h.join("more").to_str().unwrap()]);
+    let fake = ollama(|_| {
+        verdict(
+            &json!({"score": 6, "flags": ["id"], "reason": "a passport"}).to_string(),
+            "",
+        )
+    });
+    assert!(screen(h, &fake, &[]).status.success());
+    let sent = fake.requests().len();
+    let (p0, p1) = (id_of(h, "p0.jpg"), id_of(h, "p1.jpg"));
+
+    let out = owner(h, &["--flagged"]);
+    assert!(out.status.success(), "{}", both(&out));
+    let stdout = text(&out.stdout);
+    let first = stdout.lines().next().unwrap_or_default();
+    assert!(first.starts_with("private"), "{stdout}");
+    assert!(first.contains("p9.jpg"), "{stdout}");
+    for (id, name) in [(p0, "p0.jpg"), (p1, "p1.jpg")] {
+        let line = stdout
+            .lines()
+            .find(|l| l.contains(name))
+            .unwrap_or_else(|| panic!("{name} listed:\n{stdout}"));
+        assert!(line.starts_with("deferred"), "{line}");
+        assert!(line.contains(&id.to_string()), "{line}");
+        assert!(
+            line.contains(&format!("2/10 [receipt]: {REASON}")),
+            "{line}"
+        );
+    }
+    assert!(
+        stdout.contains("3 marked by the screen, 0 cleared by you"),
+        "{stdout}"
+    );
+
+    assert!(owner(h, &["--clear", "p0.jpg"]).status.success());
+    let out = owner(h, &["--flagged"]);
+    let stdout = text(&out.stdout);
+    let line = stdout.lines().find(|l| l.contains("p0.jpg")).unwrap();
+    assert!(line.starts_with("cleared"), "{line}");
+    assert!(
+        stdout.contains("2 marked by the screen, 1 cleared by you"),
+        "{stdout}"
+    );
+    assert_eq!(fake.requests().len(), sent, "nothing more was sent");
+}
+
+#[test]
+fn a_bad_ref_fails_by_name_and_changes_nothing() {
+    let home = scratch();
+    let h = home.path();
+    photos(h, 1);
+    // Two different pictures with one filename, and one never screened.
+    jpeg(&h.join("dup/a/dup.jpg"), 101);
+    jpeg(&h.join("dup/b/dup.jpg"), 151);
+    ok(h, &["import", h.join("dup").to_str().unwrap()]);
+    let fake = ollama(|_| receipt());
+    assert!(screen(h, &fake, &[]).status.success());
+    assert_eq!(rows(h).len(), 3);
+    jpeg(&h.join("later/fresh.jpg"), 201);
+    ok(h, &["import", h.join("later").to_str().unwrap()]);
+
+    let out = owner(h, &["--clear", "p0.jpg", "nosuch.jpg"]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("no asset matches \"nosuch.jpg\""),
+        "{}",
+        both(&out)
+    );
+    assert_eq!(rows(h).len(), 3, "p0 is not cleared");
+
+    let out = owner(h, &["--clear", "p0.jpg", "dup.jpg"]);
+    assert!(!out.status.success());
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("\"dup.jpg\" matches 2 assets"), "{stderr}");
+    assert!(!stderr.contains("corrupt row"), "{stderr}");
+    assert_eq!(rows(h).len(), 3);
+
+    for flag in ["--clear", "--recheck"] {
+        let out = owner(h, &[flag, "p0.jpg", "fresh.jpg"]);
+        assert!(!out.status.success());
+        assert!(
+            text(&out.stderr).contains("\"fresh.jpg\" has never been screened"),
+            "{}",
+            both(&out)
+        );
+        assert!(!text(&out.stderr).contains("p0.jpg"), "{}", both(&out));
+    }
+    assert_eq!(rows(h).len(), 3);
+    let sent = fake.chats().len();
+    assert!(screen(h, &fake, &[]).status.success());
+    assert_eq!(
+        fake.chats().len(),
+        sent + 1,
+        "only fresh.jpg: the refused recheck did not re-queue p0"
+    );
+}
+
+#[test]
+fn the_owner_commands_refuse_server_options() {
+    let home = scratch();
+    let h = home.path();
+    for args in [
+        &["--clear", "x", "--endpoint", "http://127.0.0.1:1"][..],
+        &["--flagged", "--model", "llava:7b"],
+        &["--recheck", "x", "--jobs", "2"],
+        &["--clear", "x", "--recheck", "y"],
+    ] {
+        let out = owner(h, args);
+        assert!(!out.status.success(), "{args:?}");
+        assert!(
+            text(&out.stderr).contains("cannot be used with"),
+            "{args:?}: {}",
+            both(&out)
+        );
+    }
+}

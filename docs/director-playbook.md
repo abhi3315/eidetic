@@ -607,7 +607,10 @@ edges matter.
   Query swaps never bring a private shot in. An exact swap places what it
   names and its note says the slot is flagged: name a private-flagged
   asset only when the human asks for it by name. `preview_sheet` refuses
-  a page with a private-flagged slot; page past it with `first`.
+  a page with a private-flagged slot; page past it with `first`. No tool
+  clears a mark: when the human says one is wrong, tell them to run
+  `eidetic screen --clear <ref>` on their machine, after which the asset
+  reads as never screened.
 - **Pin what the human approves.** When the user says "keep that shot",
   `pin` it immediately — later swaps and drops will refuse to touch it.
 
@@ -633,7 +636,8 @@ edges matter.
   query-swapped-in frame was clipped: it is absent on voiceover slots,
   exact swaps and slips, and in plans with `min_sharpness` 0, which do not
   measure it. `screen` appears only on a slot the owner's local screen has
-  looked at (see "The owner's screen is theirs to override").
+  looked at, unless the owner cleared that verdict (see "The owner's
+  screen is theirs to override").
   Voiceover shots get the same treatment per narration span, but only
   among that span's relevant hits (the usual weak-tail floor): a repeat
   of the right scene beats a fresh but unrelated shot; a span no relevant

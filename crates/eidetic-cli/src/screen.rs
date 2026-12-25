@@ -1,9 +1,11 @@
 //! `eidetic screen` (docs/screen.md): every photo and video not yet screened
 //! by the model's digest goes to the local Ollama server, a few at a time,
 //! and each verdict is stored as soon as it comes back, so a stopped run
-//! resumes where it left off.
+//! resumes where it left off. `--flagged`, `--clear` and `--recheck` are
+//! the owner's word on those verdicts and touch only the database.
 
 use anyhow::{Context, Result};
+use eidetic_core::AssetId;
 use eidetic_core::screen::Verdict;
 use eidetic_db::{AssetsRepo, ScreenItem};
 use eidetic_ingest::Error as IngestError;
@@ -76,6 +78,7 @@ pub async fn run(repo: AssetsRepo, library_dir: PathBuf, opts: Options) -> Resul
     let digest = client.digest().to_string();
     let screens = repo.screens();
     let already = screens.count_screened(&digest).await?;
+    let cleared = screens.count_cleared().await?;
     let backlog = screens.backlog(&digest).await?;
     let backlog =
         crate::readable_originals(&repo, backlog, |i| (i.id, &mut i.storage_path)).await?;
@@ -173,7 +176,7 @@ pub async fn run(repo: AssetsRepo, library_dir: PathBuf, opts: Options) -> Resul
     let short: String = digest.chars().take(12).collect();
     println!(
         "Screen: {} screened ({} private, {} junk or ≤{}), {already} already screened by {} \
-         ({short}…), {} no thumbnail (run `eidetic thumbnail`), {} need ffmpeg/ffprobe, {} \
+         ({short}…), {cleared} cleared by you, {} no thumbnail (run `eidetic thumbnail`), {} need ffmpeg/ffprobe, {} \
          unreadable, {} failed",
         counts.screened,
         counts.private,
@@ -194,6 +197,81 @@ pub async fn run(repo: AssetsRepo, library_dir: PathBuf, opts: Options) -> Resul
     if counts.failed > 0 {
         std::process::exit(1);
     }
+    Ok(())
+}
+
+/// `eidetic screen --clear` (`cleared`) or `--recheck`: the owner's word on
+/// the verdicts of the assets `refs` name. Every ref is resolved and every
+/// asset must have a verdict before anything is written; otherwise each bad
+/// ref is named and nothing changes.
+pub async fn set_cleared(repo: &AssetsRepo, refs: &[String], cleared: bool) -> Result<()> {
+    let mut ids = Vec::with_capacity(refs.len());
+    let mut bad = Vec::new();
+    for r in refs {
+        match repo.resolve_asset(r).await {
+            Ok(Some(id)) => ids.push((r, id)),
+            Ok(None) => bad.push(format!("no asset matches {r:?}")),
+            Err(e) => bad.push(e.to_string()),
+        }
+    }
+    if !bad.is_empty() {
+        anyhow::bail!("{}; nothing was changed", bad.join("; "));
+    }
+    let only: Vec<AssetId> = ids.iter().map(|(_, id)| *id).collect();
+    let unscreened = repo.screens().set_cleared(&only, cleared).await?;
+    if !unscreened.is_empty() {
+        let what = if cleared { "clear" } else { "recheck" };
+        let named: Vec<String> = ids
+            .iter()
+            .filter(|(_, id)| unscreened.contains(id))
+            .map(|(r, _)| format!("{r:?} has never been screened; nothing to {what}"))
+            .collect();
+        anyhow::bail!("{}; nothing was changed", named.join("; "));
+    }
+    let names = repo.fetch_original_filenames(&only).await?;
+    let mut shown = std::collections::HashSet::new();
+    for id in only.iter().filter(|id| shown.insert(**id)) {
+        let name = names.get(id).map(String::as_str).unwrap_or("");
+        let word = if cleared { "cleared" } else { "recheck" };
+        println!("{word}  {id}  {name}");
+    }
+    if cleared {
+        println!(
+            "Plans, swaps, the slot picker, search and preview sheets treat them as unscreened; \
+             `eidetic screen` leaves them alone (undo with `eidetic screen --recheck`)."
+        );
+    } else {
+        println!(
+            "The screen's earlier mark applies again; the next `eidetic screen` screens them \
+             again."
+        );
+    }
+    Ok(())
+}
+
+/// `eidetic screen --flagged`: the marked verdicts and the cleared ones, on
+/// this machine's terminal only.
+pub async fn flagged(repo: &AssetsRepo) -> Result<()> {
+    let marks = repo.screens().marks().await?;
+    if marks.is_empty() {
+        println!("Nothing is marked.");
+        return Ok(());
+    }
+    for m in &marks {
+        let group = m.group().label();
+        println!(
+            "{group:<8}  {}  {}  {}",
+            m.id,
+            m.original_filename,
+            describe(&m.verdict)
+        );
+    }
+    let cleared = marks.iter().filter(|m| m.cleared).count();
+    println!(
+        "{} marked by the screen, {cleared} cleared by you; clear a wrong mark with \
+         `eidetic screen --clear <id>`",
+        marks.len() - cleared
+    );
     Ok(())
 }
 

@@ -8937,6 +8937,83 @@ pub(crate) mod tests {
         }
     }
 
+    /// A mark the owner cleared plans as no mark at all: the junk photo takes
+    /// its place by match, unmarked, and the private one is placed and
+    /// searchable again. A recheck brings both marks back. Prompt and recipe
+    /// plans alike.
+    #[tokio::test]
+    async fn a_cleared_mark_is_planned_as_unscreened_until_rechecked() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let (private, junk, clean) = screened_library(&config).await;
+        let repo = AssetsRepo::new(eidetic_db::connect(&config).await.unwrap());
+        let embed = fixed_embedder([1.0, 0.0]);
+        let set = |ids: Vec<AssetId>| ids.into_iter().collect::<std::collections::HashSet<_>>();
+        let unmarked = |p: &ReelProject, id: AssetId| {
+            let slot = p.slots.iter().find(|s| s.asset == id).unwrap();
+            assert!(slot.screen.is_none(), "{}", slot.describe());
+            assert!(!slot.describe().contains("screen"), "{}", slot.describe());
+            for mark in ["[junk", "[private]"] {
+                assert!(!slot.describe().contains(mark), "{}", slot.describe());
+            }
+        };
+        for recipe in [None, Some(one_section_recipe())] {
+            let plan = |secs| {
+                let s = spec(dir.path(), Scope::default(), recipe.clone(), secs);
+                let (config, embed) = (&config, &embed);
+                async move { plan_projects(&s, config, embed).await.unwrap().remove(0) }
+            };
+            let (short, _) = plan(9.0).await;
+            assert_eq!(set(assets(&short)), set(clean.clone()));
+
+            // The junk photo matches better than two of the clean ones.
+            assert!(
+                repo.screens()
+                    .set_cleared(&[junk], true)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let (short, notes) = plan(9.0).await;
+            assert_eq!(
+                set(assets(&short)),
+                set(vec![junk, clean[0], clean[1]]),
+                "{notes:?}"
+            );
+            unmarked(&short, junk);
+            assert!(notes.iter().all(|n| !n.contains("screen")), "{notes:?}");
+
+            // The private photo is searched and placed again.
+            assert!(
+                repo.screens()
+                    .set_cleared(&[private], true)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let gate = OfflineGate::new(&repo).await.unwrap();
+            assert!(gate.filters(Default::default()).exclude.is_empty());
+            let (short, notes) = plan(9.0).await;
+            assert!(assets(&short).contains(&private), "{notes:?}");
+            unmarked(&short, private);
+
+            assert!(
+                repo.screens()
+                    .set_cleared(&[private, junk], false)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let (short, notes) = plan(9.0).await;
+            assert_eq!(set(assets(&short)), set(clean.clone()), "{notes:?}");
+            let gate = OfflineGate::new(&repo).await.unwrap();
+            assert_eq!(
+                gate.filters(Default::default()).exclude,
+                [private].into_iter().collect()
+            );
+        }
+    }
+
     /// A query swap never brings a private-flagged photo in; an exact swap
     /// places it as asked, marks its slot and says so in a note that
     /// carries no reason.

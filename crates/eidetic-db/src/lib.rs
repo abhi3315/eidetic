@@ -27,7 +27,7 @@ pub use roots::{
 };
 
 pub mod screens;
-pub use screens::{ScreenItem, ScreensRepo};
+pub use screens::{MarkGroup, Marked, ScreenItem, ScreensRepo};
 
 pub mod cluster;
 pub use cluster::{ClusterParams, Constraints, Face, PersonExemplars, ProposedPerson};
