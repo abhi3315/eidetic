@@ -21,8 +21,11 @@ pub use import::{
     import_file, import_referenced,
 };
 pub use meta::{ExifData, extract_exif};
-pub use roots::{RescanSummary, register_root, rescan_root};
-pub use store::{commit_staged, stage_file};
+pub use roots::{
+    DropStep, DropSummary, RelinkSummary, RelinkTarget, RescanSummary, RootHow, drop_copies,
+    register_root, relink, relink_target, rescan_root,
+};
+pub use store::{cas_files, commit_staged, own_copy, stage_file};
 
 /// Register libheif as a decoder hook on the `image` crate.
 ///

@@ -3,7 +3,8 @@
 Date: 2026-12-19
 Status: accepted (in direction 2026-12-19, owner: "Eidetic should have some option when we want to use
 originals only instead of the copy… yes write the ADR and queue the ticket"; details settled by the v1-20
-implementation, which updated decisions 1 and 3-7 below in place).
+implementation, which updated decisions 1 and 3-7 below in place; decision 8 implemented by v1-21
+(`eidetic relink`), which updated it in place).
 
 ## Context
 
@@ -120,11 +121,32 @@ goals.md). The owner wants an option to keep only the originals.
    refused with a message naming both paths. With only referenced assets, `library_dir` holds just derived
    files: a few GB, and it can live on a faster disk than the originals.
 
-8. **An existing copy library can switch without re-embedding.** A follow-up command (`eidetic relink
-   <dir>`) adds a reference location for every file under `<dir>` whose hash matches a copied asset. With an
-   explicit flag, it then deletes the CAS copy, but only after re-hashing the reference and confirming it
-   still holds the asset's bytes. Asset ids, embeddings, faces, persons and reel projects all survive. A reel
-   project whose slot names a deleted CAS path is resolved again from its asset id.
+8. **An existing copy library can switch without re-embedding.** `eidetic relink <dir>` works in the root
+   `<dir>` is, or is inside (then only that folder is walked), or registers `<dir>` as a new root under
+   decision 7's overlap rules; a folder the root's excludes leave out, and an unavailable root, are refused.
+   It walks with rescan's rules and adds a location for every file whose hash matches an asset already in the
+   library. It is additive: nothing is imported (a file matching nothing is listed, and a later rescan of the
+   root imports it unless excluded), no asset changes mode, and what the walk did not see is left alone. A
+   known path whose size and mtime are unchanged is not hashed again, so a second run changes nothing; one
+   whose bytes changed is left to rescan.
+
+   With `--drop-copies` it then handles each asset linked under `<dir>` in turn: verify, commit, unlink. Its
+   locations there are re-hashed until one holds its bytes (a regular file, reached without a symbolic link,
+   with the same size and mtime before and after the read); a location holding other bytes is dropped as it
+   is found, as verify drops a CHANGED one. Only with a confirmed location is the switch committed (the
+   location refreshed and the asset set to `reference` reading it, in one transaction), and only after that
+   are its CAS files deleted, never one that resolves outside `library_dir`. With none confirmed the copy
+   stays and is reported. So an interrupted run (Ctrl-C stops between assets) leaves each asset either a whole
+   copy or a reference with a confirmed location. A CAS file left beside a referenced asset (a run stopped
+   between commit and unlink) is reported LEFTOVER by verify and deleted by the next run after the same
+   re-hash. `--dry-run` hashes, switches and deletes nothing: it reports each asset by whether a location
+   still has the size and mtime it was linked at, and the bytes that would be freed (its link step still runs
+   and records locations). There is no way back to copy mode short of importing the files again.
+
+   Asset ids, embeddings, faces, persons, thumbnails and playback copies all survive (the derived files live
+   beside the CAS, not in it). A reel project whose slot names a deleted CAS path is resolved again from its
+   asset id when it is edited, rendered or exported. The reel page's frames read the original found the same
+   way, and MCP `preview_sheet`, which cannot show files inside a root yet, names that root for such a slot.
 
 ## Consequences
 

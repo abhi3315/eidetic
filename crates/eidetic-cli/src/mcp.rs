@@ -493,7 +493,7 @@ impl EideticMcp {
     }
 
     #[tool(
-        description = "Library totals: asset counts, size, date range, and embedding readiness. embedded counts assets with a stored vector from any model; model is the active embedding model, pending.images/pending.videos are what `eidetic embed` would process for it, and ready is every other image and video. pending.videos includes videos sampled at an older frame density: search still ranks those by their old frames until they are re-embedded. storage.offline counts referenced assets with no present location (as `eidetic stats` and `eidetic verify` do); storage.no_location is how many of them have no known file at all."
+        description = "Library totals: asset counts, size, date range, and embedding readiness. embedded counts assets with a stored vector from any model; model is the active embedding model, pending.images/pending.videos are what `eidetic embed` would process for it, and ready is every other image and video. pending.videos includes videos sampled at an older frame density: search still ranks those by their old frames until they are re-embedded. storage splits the assets into copied (stored in the library directory, copied_bytes) and referenced in place (in library roots, referenced_bytes); storage.offline counts referenced assets with no present location (as `eidetic stats` and `eidetic verify` do); storage.no_location is how many of them have no known file at all. relinkable counts copies whose original is also in an available root, relinkable_bytes what `eidetic relink <root> --drop-copies` would free."
     )]
     async fn library_stats(
         &self,
@@ -519,6 +519,10 @@ impl EideticMcp {
                         "referenced": storage.referenced,
                         "offline": storage.offline,
                         "no_location": storage.no_location,
+                        "copied_bytes": storage.copied_bytes,
+                        "referenced_bytes": storage.referenced_bytes,
+                        "relinkable": storage.relinkable,
+                        "relinkable_bytes": storage.relinkable_bytes,
                     },
                     "earliest": s.earliest.map(|d| d.format("%Y-%m-%d").to_string()),
                     "latest": s.latest.map(|d| d.format("%Y-%m-%d").to_string()),
@@ -821,9 +825,15 @@ impl EideticMcp {
                 Ok(sheet) => sheet,
                 Err(e) => {
                     // Files referenced in place are outside the library, so
-                    // the privacy check refuses them; say that is why.
+                    // the privacy check refuses them; say that is why. A
+                    // slot naming a copy since dropped for its original
+                    // counts by where that original is now.
                     let roots = self.repo.roots().list_roots().await.unwrap_or_default();
-                    let in_root = proj.slots.iter().enumerate().find_map(|(i, s)| {
+                    let mut slots = proj.slots.clone();
+                    if let Err(e) = project::resolve_originals(&mut slots, &self.repo).await {
+                        tracing::warn!("preview_sheet: could not resolve originals: {e:#}");
+                    }
+                    let in_root = slots.iter().enumerate().find_map(|(i, s)| {
                         let root = roots.iter().find(|r| s.source.starts_with(&r.path))?;
                         Some((i + 1, root.path.clone()))
                     });

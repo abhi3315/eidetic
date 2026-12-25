@@ -36,9 +36,23 @@ pub enum Error {
     },
     #[error("{} is not a directory", .0.display())]
     NotADirectory(PathBuf),
+    /// Relink refuses a directory its root's excludes leave out.
+    #[error(
+        "{} is excluded by the patterns of the library root {}",
+        .dir.display(),
+        .root.display()
+    )]
+    Excluded { dir: PathBuf, root: PathBuf },
+    #[error("the library root {} is unavailable ({why}); nothing changed", .root.display())]
+    RootUnavailable { root: PathBuf, why: &'static str },
+    /// The path is no longer a regular file reached without a symbolic
+    /// link, so it is not read.
+    #[error("{} is not a regular file, or is reached through a symbolic link", .0.display())]
+    NotRegularFile(PathBuf),
     /// The file's size or mtime changed while it was hashed and read, so
-    /// what was read may not be what is there; the next rescan tries again.
-    #[error("{} changed while it was being read; rescan it later", .0.display())]
+    /// what was read may not be what is there; running the command again
+    /// later reads it again.
+    #[error("{} changed while it was being read; run the command again later", .0.display())]
     ChangedWhileReading(PathBuf),
     /// Locations are stored as UTF-8 text.
     #[error("{} has a name that is not valid UTF-8; rename it to import it", .0.display())]
