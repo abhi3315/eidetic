@@ -98,29 +98,36 @@ pub fn screen_hit(r: &SearchResult, library_dir: &Path, floor: f64) -> (bool, Op
 /// ([`eidetic_ingest::sharpness::Exposure::clipped`]), which the planner
 /// then defers. A frame that cannot be measured is kept and never clipped.
 /// Each check decodes a frame (an ffmpeg run for video moments), and a plan
-/// checks its whole [`candidate_pool`], so the checks run on all cores.
+/// checks its whole [`candidate_pool`]. The checks run on
+/// [`crate::embed::default_jobs`] workers, each taking the next unchecked hit.
 pub fn quality_pass(
     results: &[SearchResult],
     library_dir: &Path,
     floor: f64,
 ) -> (Vec<SearchResult>, Vec<(MomentRef, Clipped)>) {
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let chunk = results.len().div_ceil(workers).max(1);
-    let measured: Vec<Option<FrameQuality>> = std::thread::scope(|scope| {
-        let handles: Vec<_> = results
-            .chunks(chunk)
-            .map(|part| {
-                scope.spawn(move || {
-                    part.iter()
-                        .map(|r| measure_hit(r, library_dir))
-                        .collect::<Vec<_>>()
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let workers = crate::embed::default_jobs(threads).min(results.len());
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut measured: Vec<Option<FrameQuality>> = vec![None; results.len()];
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(r) = results.get(i) else { break done };
+                        done.push((i, measure_hit(r, library_dir)));
+                    }
                 })
             })
             .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-            .collect()
+        for h in handles {
+            let done = h.join().unwrap_or_else(|e| std::panic::resume_unwind(e));
+            for (i, q) in done {
+                measured[i] = q;
+            }
+        }
     });
     let mut kept = Vec::new();
     let mut clipped = Vec::new();
@@ -4624,6 +4631,252 @@ mod tests {
         let (kept, clipped) =
             quality_pass(std::slice::from_ref(&missing), dir.path(), MIN_SHARPNESS);
         assert_eq!((kept.len(), clipped.len()), (1, 0));
+    }
+
+    /// The bound on the frame checks' workers, as [`quality_pass`] sizes it.
+    fn frame_check_bound() -> usize {
+        crate::embed::default_jobs(std::thread::available_parallelism().map_or(1, |n| n.get()))
+    }
+
+    /// With more video candidates than workers, the frame checks never run
+    /// more ffmpeg/ffprobe processes at once than the bound, still run
+    /// several at once when the bound allows, check every candidate once,
+    /// give every grab 2 decoder threads, and file each verdict under its
+    /// own candidate. A stub stands in for both binaries: it notes its
+    /// arguments, counts the stubs running beside it, and returns a dark
+    /// frame for every third candidate's timestamp and fails for the rest
+    /// (unmeasurable, so kept and never clipped). ffmpeg's path is cached
+    /// per process, so the check runs in a child given the stub.
+    #[cfg(unix)]
+    #[test]
+    fn frame_checks_run_at_most_the_bound_with_two_decoder_threads() {
+        use std::os::unix::fs::PermissionsExt;
+        let test = "reel::tests::frame_checks_run_at_most_the_bound_with_two_decoder_threads";
+        let bound = frame_check_bound();
+        let hits = bound * 3 + 1;
+        let ts = |i: usize| i as f64 * 0.5;
+        let dark = |i: usize| i.is_multiple_of(3);
+        if let Ok(dir) = std::env::var("EIDETIC_FRAME_STUB_DIR") {
+            let results: Vec<SearchResult> = (0..hits)
+                .map(|i| hit(0.9, Some(ts(i)), Some(10.0)))
+                .collect();
+            let (kept, clipped) = quality_pass(&results, Path::new(&dir), MIN_SHARPNESS);
+            let ids = |keep: &dyn Fn(usize) -> bool| -> Vec<AssetId> {
+                (0..hits)
+                    .filter(|i| keep(*i))
+                    .map(|i| results[i].id)
+                    .collect()
+            };
+            assert_eq!(
+                kept.iter().map(|h| h.id).collect::<Vec<_>>(),
+                ids(&|_| true),
+                "a dark frame clears the floor and an unmeasurable one is kept, in order"
+            );
+            assert_eq!(
+                clipped.iter().map(|(m, _)| m.asset).collect::<Vec<_>>(),
+                ids(&dark),
+                "only the dark frames' candidates are clipped, in order"
+            );
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let logs = tmp.path().join("logs");
+        std::fs::create_dir(&logs).unwrap();
+        dark_texture(&tmp.path().join("dark.png"));
+        for i in (0..hits).filter(|i| dark(*i)) {
+            std::fs::write(tmp.path().join(format!("dark.{:.3}", ts(i))), "").unwrap();
+        }
+        let stub = tmp.path().join("stub.sh");
+        // A run.* file exists only while its stub runs, so the count a stub
+        // sees is never more than the processes running at once. A grab
+        // whose -ss has a dark.<ss> mark beside the logs prints dark.png.
+        std::fs::write(
+            &stub,
+            "#!/bin/sh\n\
+             d=\"$EIDETIC_FRAME_STUB_DIR\"\n\
+             printf '%s\\n' \"$@\" > \"$d/args.$$\"\n\
+             : > \"$d/run.$$\"\n\
+             sleep 0.3\n\
+             ls \"$d\" | grep -c '^run\\.' > \"$d/seen.$$\"\n\
+             sleep 0.2\n\
+             rm -f \"$d/run.$$\"\n\
+             ss=; prev=\n\
+             for a in \"$@\"; do [ \"$prev\" = -ss ] && ss=\"$a\"; prev=\"$a\"; done\n\
+             [ -n \"$ss\" ] && [ -e \"$d/../dark.$ss\" ] && exec cat \"$d/../dark.png\"\n\
+             exit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env("EIDETIC_FFMPEG_PATH", &stub)
+            .env("EIDETIC_FFPROBE_PATH", &stub)
+            .env("EIDETIC_FRAME_STUB_DIR", &logs)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{test} with a stub ffmpeg:\n{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let (mut most, mut grabbed) = (0, Vec::new());
+        for entry in std::fs::read_dir(&logs).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            let text = std::fs::read_to_string(&path).unwrap();
+            if name.starts_with("seen.") {
+                most = most.max(text.trim().parse::<usize>().unwrap());
+            } else if name.starts_with("args.") {
+                let args: Vec<&str> = text.lines().collect();
+                if !args.contains(&"-frames:v") {
+                    continue;
+                }
+                let ss = args.iter().position(|a| *a == "-ss").unwrap();
+                grabbed.push(args[ss + 1].to_owned());
+                let threads = args.iter().position(|a| *a == "-threads");
+                let input = args.iter().position(|a| *a == "-i");
+                assert!(
+                    matches!((threads, input), (Some(t), Some(i)) if t < i && args[t + 1] == "2"),
+                    "a grab without 2 decoder threads before its input: {args:?}"
+                );
+            }
+        }
+        assert!(most <= bound, "{most} processes at once, bound {bound}");
+        if bound >= 2 {
+            assert!(most >= 2, "the checks ran one at a time (bound {bound})");
+        }
+        grabbed.sort();
+        let mut expected: Vec<String> = (0..hits).map(|i| format!("{:.3}", ts(i))).collect();
+        expected.sort();
+        assert_eq!(grabbed, expected, "every candidate's frame is grabbed once");
+    }
+
+    /// Times the frame checks over a 30 s reel's candidates on synthetic 4K
+    /// HEVC 10-bit clips (half tagged HLG) and prints one line per hit
+    /// (sharpness, exposure, verdict), so two builds can be compared by
+    /// `diff`. The clips are made once into `EIDETIC_FRAME_CHECK_DIR`
+    /// (default `eidetic-frame-checks` in the temp dir) and reused.
+    #[test]
+    #[ignore = "generates 4K HEVC clips; run by hand in release"]
+    fn frame_checks_on_synthetic_4k_hevc() {
+        let dir = std::env::var_os("EIDETIC_FRAME_CHECK_DIR").map_or_else(
+            || std::env::temp_dir().join("eidetic-frame-checks"),
+            PathBuf::from,
+        );
+        let encoders = Command::new("ffmpeg")
+            .args(["-hide_banner", "-encoders"])
+            .output();
+        if !encoders.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("libx265")) {
+            eprintln!("skipping: ffmpeg with libx265 not installed");
+            return;
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+        let sources = [
+            "testsrc2=s=3840x2160:r=30",
+            "mandelbrot=s=960x540:r=30,scale=3840:2160",
+            "gradients=s=3840x2160:r=30:speed=0.02,noise=alls=30:allf=t",
+            "smptehdbars=s=3840x2160:r=30,noise=alls=12:allf=t",
+            "color=c=0x050505:s=3840x2160:r=30,noise=alls=8:allf=t",
+            "testsrc2=s=3840x2160:r=30,hue=h=90,boxblur=4",
+            "cellauto=s=3840x2160:r=30:rule=110,format=yuv420p",
+            "life=s=3840x2160:r=30:mold=10:ratio=0.2,format=yuv420p",
+        ];
+        let clips: Vec<PathBuf> = sources
+            .iter()
+            .enumerate()
+            .map(|(i, src)| {
+                let clip = dir.join(format!("clip{i}.mp4"));
+                if clip.exists() {
+                    return clip;
+                }
+                let part = dir.join(format!("clip{i}.part.mp4"));
+                let mut cmd = Command::new("ffmpeg");
+                cmd.args(["-v", "error", "-y", "-f", "lavfi", "-i", src, "-t", "8"])
+                    .args(["-c:v", "libx265", "-preset", "ultrafast"])
+                    .args(["-x265-params", "keyint=30:log-level=error"])
+                    .args(["-pix_fmt", "yuv420p10le"]);
+                if i % 2 == 1 {
+                    cmd.args(["-color_trc", "arib-std-b67", "-color_primaries", "bt2020"])
+                        .args(["-colorspace", "bt2020nc"]);
+                }
+                let status = cmd.arg(&part).status().unwrap();
+                assert!(status.success(), "ffmpeg made {}", clip.display());
+                std::fs::rename(&part, &clip).unwrap();
+                clip
+            })
+            .collect();
+        let hits: Vec<SearchResult> = (0..candidate_pool(30.0) as usize)
+            .map(|i| SearchResult {
+                storage_path: clips[i % clips.len()].clone(),
+                ..hit(0.9, Some(0.3 + (i / clips.len()) as f64 * 1.1), Some(8.0))
+            })
+            .collect();
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let started = std::time::Instant::now();
+        let ((kept, clipped), peak) = std::thread::scope(|scope| {
+            let sampler = scope.spawn(|| {
+                let mut peak = 0;
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    peak = peak.max(tree_rss_bytes());
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                peak
+            });
+            let out = quality_pass(&hits, &dir, MIN_SHARPNESS);
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            (out, sampler.join().unwrap())
+        });
+        println!(
+            "frame checks: {} hits in {:.2} s, peak RSS of this process and its children \
+             {:.0} MB, nproc {threads}, workers {}",
+            hits.len(),
+            started.elapsed().as_secs_f64(),
+            peak as f64 / 1e6,
+            frame_check_bound()
+        );
+        for r in &hits {
+            let q = measure_hit(r, &dir);
+            println!(
+                "{} @{:.1}: {} kept={} clipped={:?}",
+                r.storage_path.file_name().unwrap().to_string_lossy(),
+                r.frame_ts.unwrap(),
+                q.map_or("unmeasured".into(), |q| format!(
+                    "sharpness {:.6} black {:.6} white {:.6} lit {:.6}",
+                    q.sharpness, q.exposure.black, q.exposure.white, q.exposure.lit
+                )),
+                kept.iter().any(|k| k.id == r.id),
+                clipped
+                    .iter()
+                    .find(|(m, _)| m.asset == r.id)
+                    .map(|(_, c)| c)
+            );
+        }
+    }
+
+    /// Resident bytes of this process and its direct children (the ffmpeg
+    /// and ffprobe runs), from `/proc`; 0 where there is no `/proc`.
+    fn tree_rss_bytes() -> u64 {
+        let me = std::process::id().to_string();
+        let page = 4096;
+        let Ok(procs) = std::fs::read_dir("/proc") else {
+            return 0;
+        };
+        procs
+            .flatten()
+            .filter_map(|p| std::fs::read_to_string(p.path().join("stat")).ok())
+            .filter_map(|stat| {
+                let pid = stat.split(' ').next()?.to_owned();
+                // Fields after the parenthesised command: state, ppid, ...;
+                // rss is the 22nd of them.
+                let rest: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+                (pid == me || rest.get(1) == Some(&me.as_str()))
+                    .then(|| rest.get(21)?.parse::<u64>().ok())
+                    .flatten()
+            })
+            .sum::<u64>()
+            * page
     }
 
     #[test]
