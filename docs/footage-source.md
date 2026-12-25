@@ -68,7 +68,10 @@ Where it goes wrong:
 
 The quality gate already decodes each candidate's frame for its sharpness
 (the photo's medium thumbnail, or the video frame at the matched moment);
-the same decode scores exposure, so it costs no extra ffmpeg run. The
+the same decode scores exposure, so it costs no extra ffmpeg run. A plan
+decodes these frames on at most half the machine's threads at once (8 at
+most, the rule behind `eidetic embed`'s default `--jobs`), each ffmpeg with 2
+decoder threads, so planning from 4K footage keeps memory bounded. The
 grayscale picture is cut into square cells, 90 along its short side
 (160x90 for a 16:9 frame either way up, 120x90 for a 4:3 thumbnail), and
 three shares of cells are counted:

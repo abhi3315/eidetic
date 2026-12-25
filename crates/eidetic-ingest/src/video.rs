@@ -26,6 +26,10 @@ use std::time::Duration;
 const VERSION_DEADLINE: Duration = Duration::from_secs(30);
 const PROBE_DEADLINE: Duration = Duration::from_secs(30);
 const FRAME_DEADLINE: Duration = Duration::from_secs(30);
+/// Decoder threads for a single-frame grab. One frame needs few threads, and
+/// each decoder thread holds its own frames, tens of MB each at 4K 10-bit;
+/// left to itself ffmpeg starts one per core, up to 16.
+const FRAME_DECODE_THREADS: &str = "2";
 /// Audio decode at as slow as 0.5x realtime.
 const AUDIO: Budget = Budget::new(Duration::from_secs(120), 2.0);
 /// A software H.264 transcode at as slow as ~0.033x realtime.
@@ -399,6 +403,10 @@ fn parse_iso6709(s: &str) -> Option<(f64, f64)> {
 ///
 /// `sdr` is an optional `-vf` chain: the source's [`sdr_filter`], so an HDR
 /// source comes out as SDR, possibly followed by a scale.
+///
+/// The decoder runs on [`FRAME_DECODE_THREADS`] threads, so callers that grab
+/// frames in parallel hold a bounded number of frames per grab. ffmpeg's HEVC
+/// and H.264 decoders give the same frame whatever the thread count.
 pub fn extract_frame(path: &Path, ts_secs: f64, sdr: Option<&str>) -> Result<Option<DynamicImage>> {
     let Some(ffmpeg) = ffmpeg() else {
         return Ok(None);
@@ -409,7 +417,9 @@ pub fn extract_frame(path: &Path, ts_secs: f64, sdr: Option<&str>) -> Result<Opt
         detail,
     };
     let mut cmd = Command::new(ffmpeg);
-    cmd.args(["-v", "error", "-ss", &format!("{ts_secs:.3}")])
+    // `-threads` before `-i` is the decoder's option.
+    cmd.args(["-v", "error", "-threads", FRAME_DECODE_THREADS])
+        .args(["-ss", &format!("{ts_secs:.3}")])
         .arg("-i")
         .arg(path);
     if let Some(sdr) = sdr {

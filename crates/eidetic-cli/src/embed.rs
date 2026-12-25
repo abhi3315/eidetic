@@ -39,9 +39,10 @@ use tokio::task::JoinSet;
 /// EXR). So the queue holds about 28 MB typically and under 151 MB at worst.
 const QUEUE_FRAMES: usize = 64;
 
-/// Decode workers when `--jobs` is not given: half the threads, at most 8.
-/// Scene detection is an ffmpeg decode that uses several cores itself.
-fn default_jobs(threads: usize) -> usize {
+/// Decode workers when `--jobs` is not given, and the workers a plan's frame
+/// checks run on: half the threads, at most 8. Each worker runs an ffmpeg
+/// decode that uses several cores itself.
+pub(crate) fn default_jobs(threads: usize) -> usize {
     (threads / 2).clamp(1, 8)
 }
 
