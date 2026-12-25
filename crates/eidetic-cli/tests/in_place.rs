@@ -674,3 +674,291 @@ fn overlapping_roots_are_refused_naming_both_paths() {
     let roots = stored_roots(h);
     assert_eq!(roots.len(), 2, "{roots:?}");
 }
+
+/// A summary line of `relink`, as it pads them.
+fn relink_line(label: &str, n: usize) -> String {
+    format!("{label:<14} {n:>6} files")
+}
+
+/// A reel project by hand, as `reel` saves one: a photo slot per asset,
+/// each naming the file the asset was read from when it was planned.
+fn write_project(dir: &Path, slots: &[(eidetic_core::AssetId, &Path)]) -> PathBuf {
+    std::fs::create_dir_all(dir).unwrap();
+    let slots: Vec<serde_json::Value> = slots
+        .iter()
+        .map(|(asset, source)| {
+            serde_json::json!({
+                "asset": asset.to_string(),
+                "source": source,
+                "kind": "photo",
+                "start": 0.0,
+                "duration": 1.0,
+                "score": 0.3,
+                "pinned": false,
+                "transition_in": "cut",
+            })
+        })
+        .collect();
+    let now = chrono::Utc::now();
+    let project = serde_json::json!({
+        "version": 1,
+        "id": uuid::Uuid::new_v4().to_string(),
+        "created": now,
+        "modified": now,
+        "prompt": "synthetic",
+        "width": 320,
+        "height": 180,
+        "frame": "auto",
+        "output": dir.join("reel.mp4"),
+        "slots": slots,
+    });
+    let path = dir.join("reel.eidetic.json");
+    std::fs::write(&path, serde_json::to_vec_pretty(&project).unwrap()).unwrap();
+    path
+}
+
+/// A copy library relinked against a folder of its originals: matching
+/// files are linked (one matching nothing is listed, not imported), a
+/// second run changes nothing, a dry run deletes nothing, and
+/// `--drop-copies` deletes the copies; `stats` and `verify` tell copied
+/// from referenced. A reel project saved with the copies' paths then
+/// edits (and, with ffmpeg, renders) from the originals, and once their
+/// root is unplugged the relinked assets count offline.
+#[test]
+fn relink_switches_a_copy_library_and_projects_follow() {
+    let home = scratch();
+    let h = home.path();
+    let incoming = h.join("incoming");
+    for (name, seed) in [("a.jpg", 1), ("b.jpg", 2), ("c.jpg", 3)] {
+        jpeg(&incoming.join(name), seed);
+    }
+    ok(h, &["import", incoming.to_str().unwrap()]);
+    let copied: Vec<_> = ["a.jpg", "b.jpg", "c.jpg"]
+        .iter()
+        .map(|n| asset_of(h, &incoming.join(n)))
+        .collect();
+    let project = write_project(
+        &h.join("proj"),
+        &[
+            (copied[0].id, copied[0].storage_path.as_path()),
+            (copied[1].id, copied[1].storage_path.as_path()),
+        ],
+    );
+
+    let originals = h.join("originals");
+    std::fs::create_dir_all(originals.join("trip")).unwrap();
+    for (name, to) in [
+        ("a.jpg", "a.jpg"),
+        ("b.jpg", "trip/b.jpg"),
+        ("c.jpg", "c.jpg"),
+    ] {
+        std::fs::copy(incoming.join(name), originals.join(to)).unwrap();
+    }
+    jpeg(&originals.join("new.jpg"), 9);
+    let arg = originals.to_str().unwrap();
+    let before = tree(&originals);
+
+    let out = eidetic(h, &["relink", arg, "--dry-run"]);
+    assert!(!out.status.success(), "--dry-run needs --drop-copies");
+
+    let (out, err) = ok(h, &["relink", arg]);
+    assert!(out.contains(&format!("Root       {arg} (new)")), "{out}");
+    assert!(out.contains(&relink_line("Linked", 3)), "{out}");
+    assert!(out.contains(&relink_line("No match", 1)), "{out}");
+    assert!(err.contains("NO MATCH  new.jpg"), "{err}");
+    assert!(
+        out.contains(&format!("eidetic import --in-place {arg}")),
+        "{out}"
+    );
+    let (out, _) = ok(h, &["relink", arg]);
+    assert!(out.contains(&relink_line("Linked", 0)), "{out}");
+    assert!(out.contains(&relink_line("Already linked", 3)), "{out}");
+    let (out, _) = ok(h, &["stats"]);
+    assert!(out.contains("  relinkable      3"), "{out}");
+
+    let (out, _) = ok(h, &["relink", arg, "--drop-copies", "--dry-run"]);
+    assert!(out.contains("Would drop 3 copies"), "{out}");
+    assert!(out.contains("nothing was deleted"), "{out}");
+    assert!(copied.iter().all(|a| a.storage_path.is_file()));
+
+    let (out, _) = ok(h, &["relink", arg, "--drop-copies"]);
+    assert!(out.contains("Dropped 3 copies"), "{out}");
+    for a in &copied {
+        assert!(
+            !a.storage_path.exists(),
+            "{} kept",
+            a.storage_path.display()
+        );
+        let now = fetch(h, a.id).unwrap();
+        assert!(now.referenced);
+        assert!(now.storage_path.starts_with(&originals));
+    }
+    assert_eq!(tree(&originals), before, "relink wrote inside the root");
+    let (out, _) = ok(h, &["stats"]);
+    assert!(out.contains("  copied          0\n"), "{out}");
+    assert!(out.contains("  referenced      3\n"), "{out}");
+    assert!(!out.contains("relinkable"), "{out}");
+    let (out, _) = ok(h, &["verify"]);
+    assert!(
+        out.contains("Verifying 3 asset(s) (0 copied, 3 referenced)"),
+        "{out}"
+    );
+    assert!(out.contains("  referenced 3 ok, 0 changed"), "{out}");
+    assert!(
+        out.contains("3 ok, 0 corrupt, 0 missing, 0 changed"),
+        "{out}"
+    );
+
+    // The project still names the deleted copies; an edit points its slots
+    // at the originals and saves them.
+    let (_, err) = ok(h, &["reel", "edit", project.to_str().unwrap(), "--dry-run"]);
+    assert!(err.contains("its original is now at"), "{err}");
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&project).unwrap()).unwrap();
+    let sources: Vec<PathBuf> = saved["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| PathBuf::from(s["source"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        sources,
+        [originals.join("a.jpg"), originals.join("trip/b.jpg")]
+    );
+
+    if ffmpeg_present() {
+        // A project still naming a dropped copy renders from the original.
+        let project = write_project(
+            &h.join("proj2"),
+            &[
+                (copied[0].id, copied[0].storage_path.as_path()),
+                (copied[2].id, copied[2].storage_path.as_path()),
+            ],
+        );
+        ok(
+            h,
+            &[
+                "reel",
+                "edit",
+                project.to_str().unwrap(),
+                "--engine",
+                "ffmpeg",
+            ],
+        );
+        assert!(h.join("proj2/reel.mp4").is_file());
+    } else {
+        eprintln!("skipping the render: ffmpeg is not installed");
+    }
+    assert_eq!(tree(&originals), before, "a render wrote inside the root");
+
+    // Relinked assets are referenced like any other: with their root
+    // unplugged, `stats` and `verify` count them offline by the one rule.
+    assert_eq!(offline_count(h), (0, 0));
+    std::fs::rename(&originals, h.join("unplugged")).unwrap();
+    assert_eq!(offline_count(h), (3, 3));
+}
+
+/// `relink --drop-copies` exits 1 when an original holds other bytes and
+/// its copy is kept; the dry run before it only warns that the original's
+/// size or mtime changed.
+#[test]
+fn relink_exits_1_when_it_keeps_a_copy() {
+    let home = scratch();
+    let h = home.path();
+    let incoming = h.join("incoming");
+    jpeg(&incoming.join("a.jpg"), 5);
+    ok(h, &["import", incoming.to_str().unwrap()]);
+    let a = asset_of(h, &incoming.join("a.jpg"));
+    let originals = h.join("originals");
+    std::fs::create_dir_all(&originals).unwrap();
+    let file = originals.join("a.jpg");
+    std::fs::copy(incoming.join("a.jpg"), &file).unwrap();
+    let arg = originals.to_str().unwrap();
+    ok(h, &["relink", arg]);
+
+    let mut bytes = std::fs::read(&file).unwrap();
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0xff;
+    std::fs::write(&file, &bytes).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000))
+        .unwrap();
+
+    let (out, err) = ok(h, &["relink", arg, "--drop-copies", "--dry-run"]);
+    assert!(err.contains(&format!("WOULD KEEP  {}", a.id)), "{err}");
+    assert!(
+        out.contains("Would keep 1 (original changed since linked)"),
+        "{out}"
+    );
+
+    let out = eidetic(h, &["relink", arg, "--drop-copies"]);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains(&format!("KEPT    {}", a.id)), "{err}");
+    assert!(text(&out.stdout).contains("Kept 1 (original differs)"));
+    assert!(a.storage_path.is_file());
+    assert!(!fetch(h, a.id).unwrap().referenced);
+}
+
+/// `verify` names a copy left beside a referenced asset (a relink stopped
+/// between switching the asset and deleting its copy) as LEFTOVER, not an
+/// orphan, and the next `relink --drop-copies` removes it.
+#[test]
+fn verify_reports_a_leftover_copy_and_relink_sweeps_it() {
+    let home = scratch();
+    let h = home.path();
+    let incoming = h.join("incoming");
+    jpeg(&incoming.join("a.jpg"), 4);
+    ok(h, &["import", incoming.to_str().unwrap()]);
+    let a = asset_of(h, &incoming.join("a.jpg"));
+    let originals = h.join("originals");
+    std::fs::create_dir_all(&originals).unwrap();
+    std::fs::copy(incoming.join("a.jpg"), originals.join("a.jpg")).unwrap();
+    let arg = originals.to_str().unwrap();
+    ok(h, &["relink", arg]);
+
+    // Switched as an interrupted drop leaves it, the copy still there.
+    let file = originals.join("a.jpg");
+    let stamp = eidetic_core::roots::stamp(&std::fs::metadata(&file).unwrap());
+    let root = stored_roots(h)[0].id;
+    let switched = with_db(h, |repo, _| async move {
+        repo.roots()
+            .switch_to_reference(
+                a.id,
+                &eidetic_db::NewLocation {
+                    root,
+                    rel: "a.jpg".into(),
+                    size: stamp.0,
+                    mtime_ns: stamp.1,
+                },
+                &file,
+            )
+            .await
+            .unwrap()
+    });
+    assert!(switched);
+    let out = eidetic(h, &["verify"]);
+    let err = text(&out.stderr);
+    assert!(out.status.success(), "{err}");
+    assert!(
+        err.contains(&format!(
+            "LEFTOVER {} (copy of referenced asset {}; `eidetic relink {arg} --drop-copies`",
+            a.storage_path.display(),
+            a.id
+        )),
+        "{err}"
+    );
+    assert!(!err.contains("ORPHAN"), "{err}");
+    let out = text(&out.stdout);
+    assert!(out.contains("1 leftover copy file(s)"), "{out}");
+    assert!(out.contains("0 orphan file(s)"), "{out}");
+
+    let (out, _) = ok(h, &["relink", arg, "--drop-copies"]);
+    assert!(out.contains("Dropped 1 copies"), "{out}");
+    assert!(!a.storage_path.exists());
+    let (_, err) = ok(h, &["verify"]);
+    assert!(!err.contains("LEFTOVER"), "{err}");
+}

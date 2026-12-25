@@ -96,11 +96,80 @@ pub fn commit_staged(
     Ok((dest, false))
 }
 
+/// Whether `path` is a file inside the library directory, compared
+/// canonically: the only kind of original Eidetic may delete. None when it
+/// is not there at all.
+pub fn own_copy(path: &Path, library_dir: &Path) -> Option<bool> {
+    let file = std::fs::canonicalize(path).ok()?;
+    let lib = std::fs::canonicalize(library_dir).unwrap_or_else(|_| library_dir.to_path_buf());
+    Some(file.starts_with(lib))
+}
+
+/// The files of the CAS shard for `hash` named `<hash>` or `<hash>.<ext>`
+/// (the copies [`commit_staged`] writes), sorted; none when the shard is
+/// not there.
+pub fn cas_files(library_dir: &Path, hash: &Sha256) -> Vec<PathBuf> {
+    let hex = hash.to_string();
+    let shard = library_dir.join(&hex[..2]).join(&hex[2..4]);
+    let mut out: Vec<PathBuf> = std::fs::read_dir(shard)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name == hex.as_str()
+                || name
+                    .strip_prefix(hex.as_str())
+                    .is_some_and(|rest| rest.starts_with('.'))
+        })
+        .map(|e| e.path())
+        .collect();
+    out.sort();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
     use std::io::Write;
+
+    #[test]
+    fn cas_files_lists_the_copies_of_one_hash_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = tmp.path().join("library");
+        let src = write_tmp(tmp.path(), "a.jpg", b"some bytes");
+        let (hash, jpg, _) = store(&src, &library);
+        let hex = hash.to_string();
+        let shard = jpg.parent().unwrap();
+        let bare = shard.join(&hex);
+        fs::write(&bare, b"some bytes").unwrap();
+        // A longer name sharing the prefix is someone else's.
+        fs::write(shard.join(format!("{hex}0.jpg")), b"x").unwrap();
+        assert_eq!(cas_files(&library, &hash), vec![bare, jpg]);
+
+        let other = crate::hash_file(&write_tmp(tmp.path(), "b.jpg", b"other")).unwrap();
+        assert!(cas_files(&library, &other).is_empty());
+    }
+
+    #[test]
+    fn own_copy_is_only_a_file_inside_the_library() {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = tmp.path().join("library");
+        let src = write_tmp(tmp.path(), "a.jpg", b"bytes");
+        let (_, dest, _) = store(&src, &library);
+        assert_eq!(own_copy(&dest, &library), Some(true));
+        assert_eq!(own_copy(&src, &library), Some(false));
+        assert_eq!(own_copy(&library.join("gone.jpg"), &library), None);
+        #[cfg(unix)]
+        {
+            // A link inside the library to a file outside it is not a copy.
+            let link = library.join("link.jpg");
+            std::os::unix::fs::symlink(&src, &link).unwrap();
+            assert_eq!(own_copy(&link, &library), Some(false));
+        }
+    }
 
     fn write_tmp(dir: &Path, name: &str, content: &[u8]) -> PathBuf {
         let path = dir.join(name);
