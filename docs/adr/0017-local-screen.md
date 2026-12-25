@@ -56,8 +56,9 @@ reads as private, so a newer private flag fails closed.
   about 10.5 GB of VRAM while it runs.
 - What the local Ollama does with the pictures is outside Eidetic's control; the cloud refusal is the
   guard Eidetic can give. A model the owner set up to forward elsewhere under a local name is not caught.
-- A wrong private flag keeps a shot out of plans until the asset is screened under another digest; the
-  owner can still place it by an exact swap. A command to clear one verdict is left for later.
+- A wrong mark is cleared by the owner with `eidetic screen --clear`, stored beside the verdict
+  (migration 018): the asset then reads as unscreened everywhere and is not screened again, under any
+  digest, until `eidetic screen --recheck`. MCP exposes no way to clear a mark.
 - A future build that adds a non-private flag hides those assets from an older build's plans until it is
   updated: the safer direction.
 - Verdicts are kept per model digest, not per prompt version, so a changed prompt does not re-screen.

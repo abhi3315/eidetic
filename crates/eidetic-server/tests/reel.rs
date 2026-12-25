@@ -868,6 +868,25 @@ async fn a_slot_page_hides_private_shots_and_lists_junk_last() {
     let html = text(&body);
     assert!(html.contains("The screen flagged this shot"), "{html}");
     assert!(html.contains("Save this photo"), "{html}");
+
+    // Marks the owner cleared read as no verdict: the private shot is
+    // offered again and the junk one is no longer marked.
+    let missing = repo_of(&f)
+        .await
+        .screens()
+        .set_cleared(&[ward, f.ids[1]], true)
+        .await
+        .unwrap();
+    assert!(missing.is_empty());
+    let (_, _, body) = get(&f.router, "/reel/slots/1").await;
+    let html = text(&body);
+    assert!(html.contains(&ward_pick), "{html}");
+    assert!(!html.contains("<span class=\"flag\">"), "{html}");
+    assert!(!html.contains("a receipt on the pier"), "{html}");
+    let (_, _, body) = get(&f.router, &ward_pick).await;
+    let html = text(&body);
+    assert!(!html.contains("The screen flagged this shot"), "{html}");
+    assert!(!html.contains("a hospital bed"), "{html}");
 }
 
 /// A shot whose original is offline (ADR-0016) is never offered: a swap

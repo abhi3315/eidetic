@@ -150,8 +150,36 @@ enum Command {
     /// else. Plans never place a private-flagged shot and place junk or
     /// low-scored ones last; an exact swap still places one, marked. An
     /// asset already screened by the same model digest is skipped, so a
-    /// stopped run resumes. See docs/screen.md.
+    /// stopped run resumes. A wrong mark is found with --flagged and
+    /// cleared with --clear; neither needs the server. See docs/screen.md.
     Screen {
+        /// Record that you looked at these assets and the screen's mark is
+        /// wrong: plans, swaps, the slot picker, search and preview sheets
+        /// treat them as unscreened, and later runs leave them alone, under
+        /// a new model digest too. Each REF is an id, content hash, storage
+        /// path, or an unambiguous original filename; one bad REF changes
+        /// nothing.
+        #[arg(
+            long,
+            num_args = 1..,
+            value_name = "REF",
+            conflicts_with_all = ["recheck", "flagged", "model", "endpoint", "jobs", "timeout"],
+        )]
+        clear: Vec<String>,
+        /// Take a clearing back: the screen's earlier mark applies again
+        /// and the next run screens these assets again. REFs as for --clear.
+        #[arg(
+            long,
+            num_args = 1..,
+            value_name = "REF",
+            conflicts_with_all = ["flagged", "model", "endpoint", "jobs", "timeout"],
+        )]
+        recheck: Vec<String>,
+        /// List the assets the screen marked (private, junk or low score)
+        /// and the ones you cleared, with the model's reason. Sends
+        /// nothing anywhere.
+        #[arg(long, conflicts_with_all = ["model", "endpoint", "jobs", "timeout"])]
+        flagged: bool,
         /// The Ollama model to screen with (`ollama pull <model>` first).
         #[arg(long, default_value = "gemma4:12b")]
         model: String,
@@ -983,11 +1011,30 @@ async fn main() -> anyhow::Result<()> {
         }
 
         Command::Screen {
+            clear,
+            recheck,
+            flagged,
             model,
             endpoint,
             jobs,
             timeout,
         } => {
+            // The owner's commands read and write the database only: no
+            // endpoint, no connection.
+            if flagged || !clear.is_empty() || !recheck.is_empty() {
+                let config = Config::from_env()?;
+                let pool = eidetic_db::connect(&config)
+                    .await
+                    .context("failed to connect to database")?;
+                let repo = eidetic_db::AssetsRepo::new(pool);
+                return if flagged {
+                    screen::flagged(&repo).await
+                } else if clear.is_empty() {
+                    screen::set_cleared(&repo, &recheck, false).await
+                } else {
+                    screen::set_cleared(&repo, &clear, true).await
+                };
+            }
             // Refused before the library is opened.
             let endpoint = eidetic_ingest::screen::Endpoint::parse(&endpoint)?;
             let config = Config::from_env()?;

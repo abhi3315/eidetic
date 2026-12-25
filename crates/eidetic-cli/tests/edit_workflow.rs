@@ -7433,6 +7433,120 @@ fn cut_lists_carry_the_screen_but_not_its_reason() {
     );
 }
 
+/// No MCP tool, argument or value clears a screen mark: only the owner's
+/// `eidetic screen --clear` does.
+#[test]
+fn mcp_offers_no_way_to_clear_a_mark() {
+    fn words(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Object(m) => {
+                for (k, v) in m {
+                    if k != "description" && k != "title" {
+                        out.push(k.clone());
+                        words(v, out);
+                    }
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|v| words(v, out)),
+            Value::String(s) => out.push(s.clone()),
+            _ => {}
+        }
+    }
+    let home = scratch();
+    let mut mcp = Mcp::start_with(home.path(), &["--allow-previews"]);
+    let tools = mcp.request("tools/list", json!({}));
+    let tools = tools["tools"].as_array().unwrap();
+    assert!(!tools.is_empty());
+    for tool in tools {
+        let mut seen = vec![tool["name"].as_str().unwrap().to_string()];
+        words(&tool["inputSchema"], &mut seen);
+        for w in seen {
+            let w = w.to_lowercase();
+            assert!(
+                !["clear", "recheck", "owner", "unflag", "unhide"]
+                    .iter()
+                    .any(|bad| w.contains(bad)),
+                "{}: {w}",
+                tool["name"]
+            );
+        }
+    }
+}
+
+/// A private mark the owner cleared shows nowhere over MCP: an exact swap
+/// places the shot unmarked and preview_sheet shows it. A recheck brings
+/// the mark and the refusal back.
+#[test]
+fn a_cleared_private_shot_shows_no_mark_over_mcp() {
+    use eidetic_core::screen::Flag;
+    let home = scratch();
+    let dir = home.path();
+    let photos = hashed_photos(dir);
+    let (ward, till) = (&photos[0], &photos[1]);
+    store_screens(dir, &[(ward.0.clone(), 8, &[Flag::Medical])]);
+    let owner = |flag: &str| {
+        let out = eidetic(dir, &["screen", flag, &ward.0]);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    owner("--clear");
+
+    let mut mcp = Mcp::start_with(dir, &["--allow-previews"]);
+    let swap = |mcp: &mut Mcp| {
+        let project = four_photos(dir);
+        let result = mcp.call_raw(
+            "edit_reel",
+            json!({
+                "project": project.to_str().unwrap(),
+                "ops": [{"op": "swap", "slot": 3, "asset": ward.0}],
+            }),
+        );
+        let text = result["content"][0]["text"].as_str().unwrap().to_string();
+        assert_ne!(result["isError"], json!(true), "{text}");
+        let out: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(out["slots"][2]["asset"], json!(ward.0));
+        (text, out["slots"][2].clone())
+    };
+    let sheet = |mcp: &mut Mcp| {
+        let project = write_project(
+            dir,
+            (320, 180),
+            "auto",
+            &[photo(&till.1, 2.0), photo(&ward.1, 2.0)],
+        );
+        mcp.call_raw(
+            "preview_sheet",
+            json!({"project": project.to_str().unwrap(), "first": 1}),
+        )
+    };
+
+    let (text, slot) = swap(&mut mcp);
+    assert!(slot.get("screen").is_none(), "{slot}");
+    assert!(!text.contains("is flagged private by the screen"), "{text}");
+    let result = sheet(&mut mcp);
+    assert!(!result.to_string().contains("flagged private"), "{result}");
+
+    owner("--recheck");
+    let (text, slot) = swap(&mut mcp);
+    assert_eq!(slot["screen"], json!({"score": 8, "flags": ["private"]}));
+    assert!(
+        text.contains("swap 3: ward.png is flagged private by the screen; placed as asked"),
+        "{text}"
+    );
+    let result = sheet(&mut mcp);
+    assert_eq!(result["isError"], json!(true), "{result}");
+    assert!(
+        result["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("slot 2 is flagged private by the screen"),
+        "{result}"
+    );
+}
+
 /// preview_sheet refuses a page with a private-flagged slot before anything
 /// is decoded: one whose asset is flagged, and one that claims another
 /// asset but whose source file is the flagged asset's.
@@ -7595,4 +7709,39 @@ fn search_shows_the_screen_and_mcp_never_gets_the_reason() {
             json!({"score": 8, "flags": ["private"]})
         ]
     );
+    drop(mcp);
+
+    // Cleared by the owner, the private photo shows no mark anywhere.
+    let out = eidetic(dir, &["screen", "--clear", &ids[0]]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = planned(
+        dir,
+        &models,
+        &[
+            "search".as_ref(),
+            "a colour".as_ref(),
+            "--fields".as_ref(),
+            "screen".as_ref(),
+        ],
+    );
+    let lines = String::from_utf8_lossy(&out.stdout).to_string();
+    let mut marks: Vec<&str> = lines.lines().collect();
+    marks.sort();
+    assert_eq!(marks, ["", "junk: receipt"], "{lines}");
+    let mut mcp = Mcp::start_env(dir, &[], &[("EIDETIC_MODELS_CACHE", &models)]);
+    let hits = mcp
+        .call("search_library", json!({"query": "a colour"}))
+        .unwrap();
+    let hit = hits["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["asset"] == json!(ids[0]))
+        .unwrap_or_else(|| panic!("{hits}"))
+        .clone();
+    assert!(hit.get("screen").is_none(), "{hit}");
 }

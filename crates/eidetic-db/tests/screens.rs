@@ -207,3 +207,218 @@ async fn private_ids_follow_the_core_rule_and_unknown_flags_count() {
         })
     ));
 }
+
+fn backlog_ids(items: Vec<eidetic_db::ScreenItem>) -> Vec<AssetId> {
+    items.into_iter().map(|i| i.id).collect()
+}
+
+#[tokio::test]
+async fn a_cleared_verdict_reads_as_unscreened_until_rechecked() {
+    let (_dir, repo) = library().await;
+    let private = insert(&repo, 1, "image/jpeg").await;
+    let junk = insert(&repo, 2, "image/jpeg").await;
+    let clean = insert(&repo, 3, "image/jpeg").await;
+    let screens = repo.screens();
+    let ward = verdict(8, &[Flag::Medical], "a hospital ward");
+    let receipt = verdict(2, &[Flag::Receipt], "a receipt");
+    screens.store(private, &ward, "m", DIGEST).await.unwrap();
+    screens.store(junk, &receipt, "m", DIGEST).await.unwrap();
+    screens
+        .store(clean, &verdict(9, &[], "a lake"), "m", DIGEST)
+        .await
+        .unwrap();
+
+    let missing = screens.set_cleared(&[private, junk], true).await.unwrap();
+    assert!(missing.is_empty());
+    let read = screens.fetch(&[private, junk, clean]).await.unwrap();
+    assert_eq!(read.keys().collect::<Vec<_>>(), [&clean]);
+    assert!(screens.private_ids().await.unwrap().is_empty());
+    assert!(backlog_ids(screens.backlog(DIGEST).await.unwrap()).is_empty());
+    assert_eq!(
+        backlog_ids(screens.backlog("sha256:other").await.unwrap()),
+        [clean],
+        "a new digest screens what the owner did not clear, and only that"
+    );
+    assert_eq!(screens.count_cleared().await.unwrap(), 2);
+    assert_eq!(screens.count_screened(DIGEST).await.unwrap(), 1);
+
+    // A run that raced the clearing cannot undo it.
+    screens
+        .store(junk, &receipt, "m", "sha256:other")
+        .await
+        .unwrap();
+    assert!(screens.fetch(&[junk]).await.unwrap().is_empty());
+
+    // Rechecked: the earlier verdict applies again and is screened again,
+    // under the same digest too, until a new verdict is stored.
+    assert!(
+        screens
+            .set_cleared(&[private], false)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(screens.fetch(&[private]).await.unwrap()[&private], ward);
+    assert_eq!(screens.private_ids().await.unwrap(), [private].into());
+    assert_eq!(
+        backlog_ids(screens.backlog(DIGEST).await.unwrap()),
+        [private]
+    );
+    assert_eq!(screens.count_cleared().await.unwrap(), 1);
+    screens.store(private, &ward, "m", DIGEST).await.unwrap();
+    assert!(backlog_ids(screens.backlog(DIGEST).await.unwrap()).is_empty());
+    assert_eq!(screens.private_ids().await.unwrap(), [private].into());
+}
+
+#[tokio::test]
+async fn clearing_a_never_screened_asset_changes_nothing() {
+    let (_dir, repo) = library().await;
+    let screened = insert(&repo, 1, "image/jpeg").await;
+    let unscreened = insert(&repo, 2, "image/jpeg").await;
+    let screens = repo.screens();
+    screens
+        .store(screened, &verdict(1, &[Flag::Nudity], "x"), "m", DIGEST)
+        .await
+        .unwrap();
+    for cleared in [true, false] {
+        let missing = screens
+            .set_cleared(&[screened, unscreened, unscreened], cleared)
+            .await
+            .unwrap();
+        assert_eq!(missing, [unscreened]);
+    }
+    assert_eq!(screens.private_ids().await.unwrap(), [screened].into());
+    let backlog = backlog_ids(screens.backlog(DIGEST).await.unwrap());
+    assert_eq!(backlog, [unscreened], "the recheck was rolled back too");
+}
+
+#[tokio::test]
+async fn marks_list_marked_and_cleared_verdicts_with_filenames() {
+    let (_dir, repo) = library().await;
+    let private = insert(&repo, 1, "image/jpeg").await;
+    let junk = insert(&repo, 2, "image/jpeg").await;
+    let clean = insert(&repo, 3, "image/jpeg").await;
+    let low = insert(&repo, 4, "image/jpeg").await;
+    let fixed = insert(&repo, 5, "image/jpeg").await;
+    let screens = repo.screens();
+    for (id, v) in [
+        (private, verdict(8, &[Flag::Id], "an id card")),
+        (junk, verdict(5, &[Flag::Screenshot], "a phone screen")),
+        (clean, verdict(9, &[], "a lake")),
+        (low, verdict(3, &[], "blurry")),
+        (fixed, verdict(7, &[Flag::Bathroom], "a pool shower")),
+    ] {
+        screens.store(id, &v, "m", DIGEST).await.unwrap();
+    }
+    screens.set_cleared(&[fixed], true).await.unwrap();
+
+    let marks = screens.marks().await.unwrap();
+    let got: Vec<(AssetId, &str, bool)> = marks
+        .iter()
+        .map(|m| (m.id, m.original_filename.as_str(), m.cleared))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (private, "f1", false),
+            (junk, "f2", false),
+            (low, "f4", false),
+            (fixed, "f5", true),
+        ]
+    );
+    assert_eq!(marks[3].verdict.reason, "a pool shower");
+}
+
+#[tokio::test]
+async fn an_ambiguous_filename_is_its_own_error() {
+    let (dir, repo) = library().await;
+    let a = insert(&repo, 1, "image/jpeg").await;
+    let b = insert(&repo, 2, "image/jpeg").await;
+    // Two imports with the same filename, through the database directly.
+    let pool = sqlx::SqlitePool::connect(&format!(
+        "sqlite://{}",
+        dir.path().join("eidetic.db").display()
+    ))
+    .await
+    .unwrap();
+    sqlx::query("UPDATE assets SET original_filename = 'IMG_1.jpg' WHERE id IN (?, ?)")
+        .bind(a.to_string())
+        .bind(b.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let err = repo.resolve_asset("IMG_1.jpg").await.unwrap_err();
+    assert!(
+        matches!(&err, eidetic_db::Error::AmbiguousAsset { count: 2, .. }),
+        "{err}"
+    );
+    assert_eq!(
+        err.to_string(),
+        "\"IMG_1.jpg\" matches 2 assets; use the id or content hash"
+    );
+}
+
+#[tokio::test]
+async fn migration_018_keeps_existing_verdicts() {
+    use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db = dir.path().join("eidetic.db");
+    let pool = SqlitePoolOptions::new()
+        .connect_with(
+            SqliteConnectOptions::new()
+                .filename(&db)
+                .create_if_missing(true)
+                .journal_mode(SqliteJournalMode::Wal)
+                .foreign_keys(true),
+        )
+        .await
+        .unwrap();
+    let mut before = sqlx::migrate!("../../migrations");
+    before.migrations = std::borrow::Cow::Owned(
+        before
+            .migrations
+            .iter()
+            .filter(|m| m.version <= 17)
+            .cloned()
+            .collect(),
+    );
+    before.run(&pool).await.unwrap();
+    let asset = AssetId::from(uuid::Uuid::new_v4());
+    sqlx::query(
+        "INSERT INTO assets (id, hash, original_filename, storage_path, file_size, mime_type) \
+         VALUES (?, ?, 'ward.jpg', '/library/ward.jpg', 1, 'image/jpeg')",
+    )
+    .bind(asset.to_string())
+    .bind("ab".repeat(32))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO screens (asset_id, score, flags, reason, model, digest) \
+         VALUES (?, 8, '[\"medical\"]', 'a hospital ward', 'm', ?)",
+    )
+    .bind(asset.to_string())
+    .bind(DIGEST)
+    .execute(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    let config = Config {
+        database_path: db,
+        paths: eidetic_core::Paths {
+            library_dir: dir.path().join("library"),
+            models_cache: dir.path().join("models"),
+            cache_dir: dir.path().join("cache"),
+        },
+    };
+    let repo = AssetsRepo::new(eidetic_db::connect(&config).await.expect("connect"));
+    let screens = repo.screens();
+    assert_eq!(
+        screens.fetch(&[asset]).await.unwrap()[&asset],
+        verdict(8, &[Flag::Medical], "a hospital ward")
+    );
+    assert_eq!(screens.private_ids().await.unwrap(), [asset].into());
+    assert!(backlog_ids(screens.backlog(DIGEST).await.unwrap()).is_empty());
+    assert_eq!(screens.count_cleared().await.unwrap(), 0);
+}

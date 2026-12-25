@@ -43,6 +43,9 @@ the score and flags, and over MCP every private flag shows as just
 `private`. MCP's `preview_sheet` refuses a page that holds a
 private-flagged slot.
 
+`eidetic screen --flagged`, `--clear` and `--recheck` read and write the
+library's database only: they open no connection and need no server.
+
 ## Install Ollama and the model
 
 1. Install Ollama from <https://ollama.com/download> and start it (the
@@ -66,6 +69,9 @@ resolution (it has not been measured for this doc).
 ```
 eidetic screen [--model gemma4:12b] [--endpoint http://127.0.0.1:11434]
                [--jobs 1] [--timeout 120]
+eidetic screen --flagged
+eidetic screen --clear REF...
+eidetic screen --recheck REF...
 ```
 
 - `--model`: any local vision model Ollama has pulled.
@@ -80,14 +86,17 @@ eidetic screen [--model gemma4:12b] [--endpoint http://127.0.0.1:11434]
 It screens every photo and video that has no verdict from this model's
 digest, in a fixed order, and stores each verdict as soon as it comes
 back, so a stopped run resumes where it left off. A new digest (you
-pulled a newer `gemma4:12b`) screens everything again. Assets whose
+pulled a newer `gemma4:12b`) screens everything again, apart from the
+assets whose mark you cleared (`--clear`, below), which are never
+screened again until you `--recheck` them; a rechecked asset is screened
+again on the next run, under the same digest too. Assets whose
 original is offline (an unmounted root) are skipped and counted, photos
 without a medium thumbnail wait for `eidetic thumbnail`, and videos wait
 for ffmpeg and ffprobe when they are not installed. The run ends with
 one line:
 
 ```
-Screen: 812 screened (14 private, 97 junk or ≤3), 0 already screened by gemma4:12b (sha256:5e1f…), 3 no thumbnail (run `eidetic thumbnail`), 0 need ffmpeg/ffprobe, 1 unreadable, 0 failed
+Screen: 812 screened (14 private, 97 junk or ≤3), 0 already screened by gemma4:12b (sha256:5e1f…), 1 cleared by you, 3 no thumbnail (run `eidetic thumbnail`), 0 need ffmpeg/ffprobe, 1 unreadable, 0 failed
 ```
 
 A server that cannot answer stops the run early: nothing listening, the
@@ -132,14 +141,45 @@ so a new private flag is never planned by an older build.
 - **Search** hides nothing: `--fields screen` prints the mark, `--json`
   carries the whole verdict, and plain output adds `screen: <mark>` to a
   flagged hit. MCP's `search_library` carries `screen: {score, flags}`.
-- An unscreened asset behaves as it did before the screen existed.
+  An asset whose mark you cleared shows no verdict there.
+- An unscreened asset behaves as it did before the screen existed, and so
+  does one whose mark you cleared.
 
 A slot's mark is what the screen said when the reel was planned or last
-re-annotated (any swap or video retime re-reads it), not a live view.
+re-annotated (a swap or a video retime re-reads it), not a live view.
 
 ## Overriding it
 
-The screen is a signal. To place a shot it flagged, name it in an exact
-swap or pick it in the slot picker. A wrong private flag keeps that shot
-out of plans and query swaps until the asset is screened again by
-another model digest; there is no command yet to clear one verdict.
+The screen is a signal. To place a shot it flagged in one reel, name it
+in an exact swap or pick it in the slot picker.
+
+A hidden shot is easy to miss, so `eidetic screen --flagged` lists every
+marked asset: private ones, then junk or low-scored ones, then the ones
+you cleared, each with its filename, id, score, flags and the model's
+reason. It prints to this terminal and sends nothing anywhere.
+
+When a mark is wrong, `eidetic screen --clear REF...` records that you
+looked and the screen was wrong. Each REF is what `eidetic rm` takes: an
+asset id, a content hash, a storage path or an unambiguous original
+filename. From then on the asset behaves as if it had never been
+screened: plans, query and exact swaps, the slot picker, search and MCP
+show no mark, and `preview_sheet` no longer refuses a page that holds
+it. Later `eidetic screen` runs leave it alone, under a new model digest
+too, so your word outlasts a model update.
+
+`eidetic screen --recheck REF...` takes a clearing back: the model's
+earlier verdict applies again at once, and the next `eidetic screen`
+screens the asset again. A recheck on an asset you never cleared just
+has it screened again.
+
+A REF that names nothing, names several assets, or names an asset that
+was never screened fails the whole call by name, and nothing is changed
+for the other REFs in it. None of these needs Ollama.
+
+MCP has no tool or argument that clears or rechecks a mark, so an MCP
+client cannot unhide a private shot; only `eidetic screen --clear` run
+on this machine can.
+
+A project planned before a clearing keeps the old mark on that slot
+until a swap or a video retime re-reads it. `preview_sheet`, plans and
+searches always use the current rule.
