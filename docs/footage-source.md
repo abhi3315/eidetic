@@ -127,7 +127,14 @@ unused candidates, the first of these that differs decides:
 4. then received footage;
 5. then a shot whose orientation is in doubt;
 6. then a shot that would not fill the frame (letterboxed or pillarboxed);
-7. then the better match.
+7. in a sectioned plan (a recipe, or a prompt reel cut to music), then
+   another moment of a video already placed;
+8. in a sectioned plan, then a shot from a day that has given more whole
+   shares (the spans over the capture days, at least two; undated shots
+   count as one day);
+9. then the better match.
+
+A prompt reel without music skips steps 7 and 8.
 
 So a received shot comes after every unused camera or unknown shot, even
 a doubtful or letterboxed one, and a clipped frame after a received one:
