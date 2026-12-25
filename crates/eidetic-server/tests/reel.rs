@@ -5,6 +5,7 @@
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
+use eidetic_core::screen::{Flag, Screen, Verdict};
 use eidetic_core::{AssetId, Config, Paths};
 use eidetic_db::{AssetsRepo, FacesRepo, NewAsset};
 use eidetic_server::{
@@ -780,6 +781,93 @@ async fn a_slot_page_offers_similar_shots_and_a_pinned_one_is_locked() {
 
     let (status, _, _) = get(&f.router, "/reel/slots/9").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Store the local screen's verdict on `id`, as `eidetic screen` does.
+async fn screened(f: &Fixture, id: AssetId, score: u8, flags: &[Flag], reason: &str) {
+    let verdict = Verdict {
+        screen: Screen {
+            score,
+            flags: flags.to_vec(),
+        },
+        reason: reason.into(),
+    };
+    repo_of(f)
+        .await
+        .screens()
+        .store(id, &verdict, "gemma4:12b", "sha256:test")
+        .await
+        .unwrap();
+}
+
+/// The slot page never offers a shot the local screen flagged private,
+/// however close, and lists a junk-flagged one after every other, its mark
+/// on the tile and its reason on hover. Opened directly, a flagged shot's
+/// pick page says so and still offers the save.
+#[tokio::test]
+async fn a_slot_page_hides_private_shots_and_lists_junk_last() {
+    let f = fixture().await;
+    let ward = insert(
+        &repo_of(&f).await,
+        NewAsset {
+            thumbnails_generated: true,
+            place: Some("Goa".into()),
+            ..asset(
+                "ward.jpg",
+                "image/jpeg",
+                f.tmp.path().join("library/ward.jpg"),
+                0x77,
+            )
+        },
+    )
+    .await;
+    repo_of(&f)
+        .await
+        .store_embedding(ward, &[1.0, 0.0], MODEL)
+        .await
+        .unwrap();
+    let ward_pick = format!("/reel/slots/1/pick/{ward}");
+    let (_, _, body) = get(&f.router, "/reel/slots/1").await;
+    assert!(
+        text(&body).contains(&ward_pick),
+        "unscreened, it is offered"
+    );
+
+    screened(&f, ward, 9, &[Flag::Medical], "a hospital bed").await;
+    screened(&f, f.ids[1], 7, &[Flag::Receipt], "a receipt on the pier").await;
+    screened(&f, f.ids[2], 8, &[], "a calm sunset").await;
+    let (status, _, body) = get(&f.router, "/reel/slots/1").await;
+    assert_eq!(status, StatusCode::OK);
+    let html = text(&body);
+    assert!(!html.contains(&ward_pick), "the private shot: {html}");
+    assert!(!html.contains("a hospital bed"), "{html}");
+    let at = |id: AssetId| {
+        html.find(&format!("/reel/slots/1/pick/{id}"))
+            .unwrap_or_else(|| panic!("{id} is offered: {html}"))
+    };
+    let (pier, sunset, clip) = (at(f.ids[1]), at(f.ids[2]), at(f.ids[3]));
+    assert!(
+        clip < pier && sunset < pier,
+        "the junk shot comes last: {html}"
+    );
+    assert!(
+        html.contains("title=\"pier.jpg: junk: receipt: a receipt on the pier\""),
+        "{html}"
+    );
+    assert!(
+        html.contains("<span class=\"flag\">junk: receipt</span>"),
+        "{html}"
+    );
+    assert!(
+        !html.contains("a calm sunset"),
+        "a clean verdict is not marked"
+    );
+
+    let (status, _, body) = get(&f.router, &ward_pick).await;
+    assert_eq!(status, StatusCode::OK);
+    let html = text(&body);
+    assert!(html.contains("The screen flagged this shot"), "{html}");
+    assert!(html.contains("Save this photo"), "{html}");
 }
 
 /// A shot whose original is offline (ADR-0016) is never offered: a swap

@@ -2420,6 +2420,7 @@ mod tests {
                 filename: None,
                 origin: None,
                 exposure: None,
+                screen: None,
             })
             .collect()
     }

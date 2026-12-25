@@ -825,7 +825,7 @@ fn face_even_count(d: f64) -> usize {
 
 /// `count` points evenly spaced from 10% to 90% of `d` (the margins skip
 /// fade-ins and fade-outs); a single point sits at the middle.
-fn even_spread(d: f64, count: usize) -> Vec<f64> {
+pub(crate) fn even_spread(d: f64, count: usize) -> Vec<f64> {
     if count == 1 {
         return vec![d * 0.5];
     }

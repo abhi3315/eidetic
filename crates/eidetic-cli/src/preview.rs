@@ -26,6 +26,7 @@
 use crate::project::ReelProject;
 use crate::reel::{self, Slot, SlotKind, Transition};
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use eidetic_ingest::glyphs;
 use image::{Rgb, RgbImage};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -55,8 +56,8 @@ const JPEG_QUALITY: u8 = 80;
 
 /// Label glyphs are 5x7 cells drawn at this scale.
 const GLYPH_SCALE: u32 = 2;
-const GLYPH_ADVANCE: u32 = 6 * GLYPH_SCALE;
-const LINE_HEIGHT: u32 = 7 * GLYPH_SCALE;
+const GLYPH_ADVANCE: u32 = glyphs::ADVANCE * GLYPH_SCALE;
+const LINE_HEIGHT: u32 = glyphs::HEIGHT * GLYPH_SCALE;
 const LABEL_PAD: u32 = 4;
 const LABEL_HEIGHT: u32 = 2 * LINE_HEIGHT + 3 * LABEL_PAD;
 /// Narrow (tall-portrait) tiles still get a cell wide enough for a label.
@@ -175,6 +176,48 @@ fn library_sources(slots: &[Slot], library_dir: &Path) -> Result<Vec<PathBuf>> {
             Ok(real)
         })
         .collect()
+}
+
+/// Refuse the page of `proj` from slot `first` (1-based, at most
+/// [`MAX_TILES`] slots) when a tile on it would show an asset the local
+/// screen flagged private: the slot's own asset, or the asset whose hash
+/// the slot's source file is named by (a tile is decoded from the source or
+/// the thumbnail that hash names, whatever asset the slot claims). Nothing
+/// is decoded first. The error names the slot.
+pub async fn refuse_private(
+    proj: &ReelProject,
+    first: usize,
+    repo: &eidetic_db::AssetsRepo,
+) -> Result<()> {
+    let private = repo
+        .screens()
+        .private_ids()
+        .await
+        .context("failed to load the screen's private flags")?;
+    if private.is_empty() {
+        return Ok(());
+    }
+    let page = proj
+        .slots
+        .iter()
+        .enumerate()
+        .skip(first.saturating_sub(1))
+        .take(MAX_TILES);
+    for (i, slot) in page {
+        let mut owners = vec![slot.asset];
+        if let Some(hash) = reel::stem_hash(&slot.source)
+            && let Some(id) = repo.find_by_hash(&hash.to_string()).await?
+        {
+            owners.push(id);
+        }
+        ensure!(
+            !owners.iter().any(|id| private.contains(id)),
+            "slot {} is flagged private by the screen; preview_sheet does not send its pixels \
+             (swap the slot, or start the sheet after it with first)",
+            i + 1
+        );
+    }
+    Ok(())
 }
 
 /// Build the sheet for slots `first..` (1-based) of `proj`, at most
@@ -407,67 +450,9 @@ fn draw_label(sheet: &mut RgbImage, x: u32, y: u32, cell_w: u32, tile: &Tile, op
     let max_chars = (cell_w / GLYPH_ADVANCE) as usize;
     for (line, text) in label_lines(tile, opens).iter().enumerate() {
         let ly = y + LABEL_PAD + line as u32 * (LINE_HEIGHT + LABEL_PAD);
-        for (i, c) in text.chars().take(max_chars).enumerate() {
-            draw_glyph(sheet, x + i as u32 * GLYPH_ADVANCE, ly, c);
-        }
+        let text: String = text.chars().take(max_chars).collect();
+        glyphs::draw_text(sheet, x, ly, GLYPH_SCALE, &text);
     }
-}
-
-fn draw_glyph(sheet: &mut RgbImage, x: u32, y: u32, c: char) {
-    let Some(rows) = glyph(c) else { return };
-    for (r, bits) in rows.iter().enumerate() {
-        for col in 0..5u32 {
-            if bits & (0b10000 >> col) == 0 {
-                continue;
-            }
-            for dy in 0..GLYPH_SCALE {
-                for dx in 0..GLYPH_SCALE {
-                    let (px, py) = (x + col * GLYPH_SCALE + dx, y + r as u32 * GLYPH_SCALE + dy);
-                    if px < sheet.width() && py < sheet.height() {
-                        sheet.put_pixel(px, py, Rgb([255, 255, 255]));
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// A 5x7 bitmap for every character a label can contain; bit 4 is the
-/// leftmost column. The labels are generated, so this is the whole alphabet.
-fn glyph(c: char) -> Option<[u8; 7]> {
-    Some(match c {
-        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
-        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
-        '3' => [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
-        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
-        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
-        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
-        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
-        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
-        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
-        '#' => [0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A],
-        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
-        'D' => [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E],
-        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
-        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
-        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
-        'N' => [0x11, 0x11, 0x19, 0x15, 0x13, 0x11, 0x11],
-        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
-        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
-        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x15, 0x0A],
-        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
-        // Lower case so "2.50s" cannot be misread as "2.505".
-        's' => [0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E],
-        _ => return None,
-    })
 }
 
 #[cfg(test)]
@@ -496,6 +481,7 @@ mod tests {
             filename: None,
             origin: None,
             exposure: None,
+            screen: None,
         }
     }
 
@@ -731,7 +717,7 @@ mod tests {
             t.transition_in = tr;
             for line in label_lines(&t, false) {
                 for c in line.chars().filter(|c| *c != ' ') {
-                    assert!(glyph(c).is_some(), "no glyph for {c:?} in {line:?}");
+                    assert!(glyphs::glyph(c).is_some(), "no glyph for {c:?} in {line:?}");
                 }
                 assert!(
                     line.len() as u32 * GLYPH_ADVANCE <= MIN_CELL_WIDTH,

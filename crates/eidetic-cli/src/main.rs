@@ -8,6 +8,7 @@ mod preview;
 mod project;
 mod recipe;
 mod reel;
+mod screen;
 
 use anyhow::Context;
 use clap::{Parser, Subcommand};
@@ -116,6 +117,45 @@ enum Command {
     },
     /// Generate missing thumbnails for previously-imported images.
     Thumbnail,
+    /// Screen photos and videos with a vision model on this machine
+    /// (Ollama): a 1-10 score, junk flags (screenshot, document, receipt,
+    /// app screen, QR code) and private flags (bathroom, medical, nudity,
+    /// IDs). Opt-in: nothing is screened unless this command runs.
+    ///
+    /// Each photo's medium thumbnail, or a numbered grid of 8 frames of
+    /// each video, is sent only to the Ollama server at --endpoint, which
+    /// must be on this machine; no redirect or proxy is followed, cloud
+    /// models are refused, and there is no flag to send media anywhere
+    /// else. Plans never place a private-flagged shot and place junk or
+    /// low-scored ones last; an exact swap still places one, marked. An
+    /// asset already screened by the same model digest is skipped, so a
+    /// stopped run resumes. See docs/screen.md.
+    Screen {
+        /// The Ollama model to screen with (`ollama pull <model>` first).
+        #[arg(long, default_value = "gemma4:12b")]
+        model: String,
+        /// The Ollama server: [http://]HOST[:PORT], HOST localhost,
+        /// 127.0.0.1 or [::1]. Anything else is refused.
+        #[arg(long, default_value = "http://127.0.0.1:11434")]
+        endpoint: String,
+        /// Assets in flight at once. Above 1 only helps when Ollama runs
+        /// requests in parallel (OLLAMA_NUM_PARALLEL) or video frames are
+        /// slow to decode.
+        #[arg(
+            long,
+            default_value_t = 1,
+            value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=8),
+        )]
+        jobs: usize,
+        /// Seconds one screen request may take, the model's first load
+        /// included. Three failed requests in a row stop the run.
+        #[arg(
+            long,
+            default_value_t = 120,
+            value_parser = clap::value_parser!(u64).range(1..=3600),
+        )]
+        timeout: u64,
+    },
     /// Detect and group faces in imported images.
     ///
     /// Runs detection over images not yet scanned, then clusters: each new face
@@ -176,7 +216,9 @@ enum Command {
         limit: u32,
 
         /// Comma-separated fields to include in output.
-        /// Valid: path, score, date, make, model, lat, lon, mime.
+        /// Valid: path, score, date, make, model, lat, lon, mime, ts,
+        /// speech, offline, screen (the local screen's mark, e.g.
+        /// `junk: receipt` or `screen 7/10`; empty when not screened).
         /// Defaults to path-only when omitted.
         #[arg(long, value_delimiter = ',')]
         fields: Option<Vec<String>>,
@@ -211,6 +253,12 @@ enum Command {
     /// or unknown-source shot, and frames mostly near black or blown out
     /// after every other shot; the cut list marks each one that is still
     /// used. Swaps and voiceover reels ignore both.
+    ///
+    /// Once `eidetic screen` has run, a shot it flagged private is never
+    /// placed, and one it flagged as junk or scored 3 or less only after
+    /// every other unused shot, received and clipped ones included. A query
+    /// swap never brings a private one in; an exact swap places what it
+    /// names and says it is flagged. Unscreened shots are planned as before.
     #[command(args_conflicts_with_subcommands = true, subcommand_negates_reqs = true)]
     Reel {
         #[command(subcommand)]
@@ -280,8 +328,9 @@ enum Command {
         /// frame: a shot that would render letterboxed or pillarboxed (a
         /// landscape shot fitted into a portrait reel, or the reverse)
         /// waits until no other unused shot that fills it is left, apart
-        /// from shots in doubt of being sideways, received footage and
-        /// clipped frames, which come after it. The cut list marks it. Voiceover reels do not apply this preference;
+        /// from shots in doubt of being sideways, received footage, clipped
+        /// frames and shots the screen flagged as junk or scored low, which
+        /// come after it. The cut list marks it. Voiceover reels do not apply this preference;
         /// there the mark only reports framing. Only orientation counts.
         /// Under cover only faceless photos in music and recipe reels,
         /// which are always fitted over a blurred backdrop, can still
@@ -451,10 +500,12 @@ enum ReelAction {
         /// filename (any case, extension optional); name a file with spaces
         /// in its name by id or hash. TIME is seconds (12.5) or m:ss(.s);
         /// photos take none. A search stays within the project's scope,
-        /// avoids repeats and takes only a clip long enough for the slot
-        /// (refused when every match is shorter); an exact clip is placed
-        /// as asked, even outside the scope, and refused (with the latest
-        /// in-point) if the slot's length does not fit in it.
+        /// avoids repeats, never takes a shot `eidetic screen` flagged
+        /// private and takes only a clip long enough for the slot (refused
+        /// when every match is shorter); an exact clip is placed as asked,
+        /// even outside the scope or flagged by the screen (a note says
+        /// so), and refused (with the latest in-point) if the slot's length
+        /// does not fit in it.
         #[arg(long, num_args = 2, value_names = ["SLOT", "QUERY|CLIP@TIME|@TIME"])]
         swap: Vec<String>,
 
@@ -610,6 +661,7 @@ fn open_geocoder() -> Option<eidetic_core::geocoder::Geocoder> {
 
 const VALID_FIELDS: &[&str] = &[
     "path", "score", "date", "make", "model", "lat", "lon", "mime", "ts", "speech", "offline",
+    "screen",
 ];
 
 /// Where an offline hit's original was, for search output: its root, or
@@ -625,6 +677,7 @@ fn format_result(
     r: &eidetic_db::SearchResult,
     fields: &[String],
     offline: Option<&eidetic_db::Offline>,
+    screen: Option<&eidetic_core::screen::Screen>,
 ) -> String {
     let mut parts = Vec::new();
     for field in fields {
@@ -644,6 +697,7 @@ fn format_result(
             "ts" => r.frame_ts.map(|ts| format!("{ts:.1}")).unwrap_or_default(),
             "speech" => r.speech.clone().unwrap_or_default(),
             "offline" => offline.map(offline_where).unwrap_or_default(),
+            "screen" => screen.map(|s| s.mark()).unwrap_or_default(),
             other => unreachable!(
                 "unknown field {other:?} should have been rejected by VALID_FIELDS check"
             ),
@@ -879,6 +933,32 @@ async fn main() -> anyhow::Result<()> {
                 return backfill_sideways_scores(&repo, &models_dir).await;
             }
             embed::run(repo, models_dir, jobs).await?;
+        }
+
+        Command::Screen {
+            model,
+            endpoint,
+            jobs,
+            timeout,
+        } => {
+            // Refused before the library is opened.
+            eidetic_ingest::screen::Endpoint::parse(&endpoint)?;
+            let config = Config::from_env()?;
+            let pool = eidetic_db::connect(&config)
+                .await
+                .context("failed to connect to database")?;
+            let repo = eidetic_db::AssetsRepo::new(pool);
+            screen::run(
+                repo,
+                config.paths.library_dir.clone(),
+                screen::Options {
+                    model,
+                    endpoint,
+                    jobs,
+                    timeout: std::time::Duration::from_secs(timeout),
+                },
+            )
+            .await?;
         }
 
         Command::Thumbnail => {
@@ -2270,6 +2350,8 @@ async fn main() -> anyhow::Result<()> {
             let offline = roots
                 .offline(&ids, &roots.snapshot_for(&ids).await?)
                 .await?;
+            // This machine's own terminal: the full verdict, reason included.
+            let screens = repo.screens().fetch(&ids).await?;
 
             if json {
                 let arr: Vec<serde_json::Value> = results
@@ -2290,21 +2372,29 @@ async fn main() -> anyhow::Result<()> {
                             "mime": r.mime_type,
                             "ts": r.frame_ts,
                             "speech": r.speech,
+                            "screen": screens.get(&r.id),
                         })
                     })
                     .collect();
                 println!("{}", serde_json::to_string_pretty(&arr)?);
             } else if let Some(ref field_list) = fields {
                 for r in &results {
-                    println!("{}", format_result(r, field_list, offline.get(&r.id)));
+                    let screen = screens.get(&r.id).map(|v| &v.screen);
+                    println!(
+                        "{}",
+                        format_result(r, field_list, offline.get(&r.id), screen)
+                    );
                 }
             } else {
                 for r in &results {
-                    let mark = match offline.get(&r.id) {
+                    let mut mark = match offline.get(&r.id) {
                         Some(o) if o.root.is_some() => format!("\toffline: {}", offline_where(o)),
                         Some(_) => "\toffline: no known location".into(),
                         None => String::new(),
                     };
+                    if let Some(v) = screens.get(&r.id).filter(|v| v.screen.is_marked()) {
+                        mark.push_str(&format!("\tscreen: {}", v.screen.mark()));
+                    }
                     match (&r.speech, r.frame_ts) {
                         (Some(said), Some(ts)) => println!(
                             "{}\t@{ts:.1}s\tsaid: {said:?}{mark}",

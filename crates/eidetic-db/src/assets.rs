@@ -254,7 +254,7 @@ pub struct RemovalManifest {
 }
 
 /// Structured search filters combined with semantic ranking (v0.7.1).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct SearchFilters {
     /// Person name substring (matches named persons whose faces are in the
     /// asset).
@@ -2218,6 +2218,11 @@ impl AssetsRepo {
     /// Roots and locations, over the same database (ADR-0016).
     pub fn roots(&self) -> crate::RootsRepo {
         crate::RootsRepo::new(self.pool.clone())
+    }
+
+    /// The local screen's verdicts, over the same database.
+    pub fn screens(&self) -> crate::ScreensRepo {
+        crate::ScreensRepo::new(self.pool.clone())
     }
 }
 

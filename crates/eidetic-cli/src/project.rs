@@ -1228,8 +1228,11 @@ async fn analyze_track(
 /// frame (see [`reel::fill_note`]), and where each effect a recipe asked
 /// for went or why it was not placed. Every search runs within
 /// `spec.scope`, and the queries are embedded by `embed`. Assets whose
-/// original is offline are never planned ([`OfflineGate`]); how many were
-/// left out is a note, and part of the error when a plan comes up short.
+/// original is offline, and assets the local screen flagged private, are
+/// never planned ([`OfflineGate`]); how many offline ones were left out is
+/// a note, and both counts are part of the error when a plan comes up
+/// short. Junk-flagged and low-scored shots are placed last
+/// ([`reel::pick`]).
 pub async fn plan_projects(
     spec: &ReelSpec,
     config: &Config,
@@ -2475,16 +2478,19 @@ pub async fn resolve_originals(slots: &mut [Slot], repo: &AssetsRepo) -> Result<
     Ok(out)
 }
 
-/// What a plan or a swap leaves out because its original cannot be read
-/// now (ADR-0016): referenced assets with no present location, kept out of
-/// every search, and hits whose file changed since the last rescan, dropped
-/// once found. Every kept hit's `storage_path` names the file it is read
-/// from. A copy library has nothing to leave out and probes nothing.
+/// What a plan or a swap leaves out of its search: assets whose original
+/// cannot be read now (ADR-0016), that is referenced assets with no present
+/// location, kept out of every search, and hits whose file changed since
+/// the last rescan, dropped once found; and assets the local screen flagged
+/// private (`eidetic screen`, docs/screen.md), kept out of every search.
+/// Every kept hit's `storage_path` names the file it is read from. A copy
+/// library has nothing offline to leave out and probes nothing.
 pub(crate) struct OfflineGate {
     roots: eidetic_db::RootsRepo,
     snapshot: eidetic_db::Snapshot,
     excluded: std::collections::HashSet<eidetic_core::AssetId>,
     dropped: std::collections::HashSet<eidetic_core::AssetId>,
+    private: std::collections::HashSet<eidetic_core::AssetId>,
 }
 
 impl OfflineGate {
@@ -2492,20 +2498,26 @@ impl OfflineGate {
         let roots = repo.roots();
         let snapshot = roots.snapshot().await?;
         let excluded = roots.offline_ids(&snapshot).await?;
+        let private = repo
+            .screens()
+            .private_ids()
+            .await
+            .context("failed to load the screen's private flags")?;
         Ok(Self {
             roots,
             snapshot,
             excluded,
             dropped: Default::default(),
+            private,
         })
     }
 
-    /// `filters` that also keep the offline assets out.
+    /// `filters` that also keep the offline and private-flagged assets out.
     pub(crate) fn filters(
         &self,
         mut filters: eidetic_db::SearchFilters,
     ) -> eidetic_db::SearchFilters {
-        filters.exclude = self.excluded.clone();
+        filters.exclude = self.excluded.union(&self.private).copied().collect();
         filters
     }
 
@@ -2571,13 +2583,21 @@ impl OfflineGate {
         ))
     }
 
-    /// `message` as an error, with the note when something was left out:
-    /// for the plans that came up short of footage.
+    /// `message` as an error, with what was left out: for the plans and
+    /// swaps that came up short of footage.
     pub(crate) fn short(&self, message: String) -> anyhow::Error {
-        match self.note() {
-            Some(note) => anyhow::anyhow!("{message}; {note}"),
-            None => anyhow::anyhow!("{message}"),
+        let mut message = message;
+        if let Some(note) = self.note() {
+            message.push_str(&format!("; {note}"));
         }
+        if !self.private.is_empty() {
+            message.push_str(&format!(
+                "; {} private-flagged asset(s) are left out of every search-driven pick (see \
+                 `eidetic screen`)",
+                self.private.len()
+            ));
+        }
+        anyhow::anyhow!("{message}")
     }
 }
 
@@ -2687,6 +2707,8 @@ async fn extend_signals(
 /// batched lookup. Photos without a camera make have their original's
 /// header read, off the async runtime: a referenced original where it is
 /// now ([`eidetic_db::RootsRepo::originals`]), an offline one not at all.
+/// Also loads the local screen's verdicts (score and flags) for `ids`, the
+/// other per-asset signal [`reel::pick`] and [`reel::annotate`] read.
 /// Loaded for plan pools and cut lists only: swaps and voiceover choose
 /// without them.
 async fn load_origins(
@@ -2722,6 +2744,14 @@ async fn load_origins(
     .context("footage-source thread panicked")?;
     for (id, v) in verdicts {
         signals.set_origin(id, v);
+    }
+    let screens = repo
+        .screens()
+        .fetch(&ids)
+        .await
+        .context("failed to load the screen's verdicts")?;
+    for (id, v) in screens {
+        signals.set_screen(id, v.screen);
     }
     Ok(())
 }
@@ -3297,7 +3327,8 @@ pub async fn cli_swap(slot: usize, value: &str, config: &Config) -> Result<EditO
 
 /// What a swap op asks for, read from its fields (see [`EditOp::Swap`]).
 enum SwapTo {
-    /// A fresh search within the scope, screened for repeats.
+    /// A fresh search within the scope, avoiding repeats and the assets
+    /// the local screen flagged private.
     Query(String),
     /// The clip `needle` names, from `start` (a video without one starts
     /// at 0; photos take none).
@@ -3633,10 +3664,14 @@ pub(crate) async fn edit_for_save(
 /// a video past the end of its clip (its stored length, else probed) is
 /// refused ([`check_retime`]). Query swaps search within the project's
 /// scope, their queries embedded by `embed`, take only clips long enough
-/// for the slot and are screened for repeats ([`choose_swap`]). An
+/// for the slot, avoid repeats ([`choose_swap`]) and never take an asset
+/// the local screen flagged private ([`OfflineGate`]). An
 /// exact swap places the clip it names ([`resolve_clip`]) and a slip moves
-/// a slot's in-point; neither loads a model or is screened, and each is
-/// refused when the slot's length does not fit in its clip. A retime of a
+/// a slot's in-point; neither loads a model nor passes the sharpness gate
+/// or the private-flag gate, and each is refused when the slot's length
+/// does not fit in its clip. An exact swap of an asset the local screen
+/// flagged is placed as asked, with a note naming its mark (never the
+/// model's reason). A retime of a
 /// slot any swap replaces is checked by that swap, against its new clip.
 /// Every swap, in listed order, sees the
 /// swaps before it. Every edit, even one with no ops, also points a photo slot
@@ -4038,9 +4073,10 @@ pub async fn apply_ops(
                 SwapTo::Clip { .. } | SwapTo::Slip(_) => None,
             })
             .collect();
+        let searches = !queries.is_empty();
         // Only a search needs the model and a scope that holds something;
         // an exact pick or a slip loads neither.
-        let (model_id, mut embs) = if queries.is_empty() {
+        let (model_id, mut embs) = if !searches {
             let (model_id, _) = eidetic_ml::active_model()
                 .context("failed to resolve the active embedding model")?;
             (model_id, Vec::new().into_iter())
@@ -4055,11 +4091,16 @@ pub async fn apply_ops(
 
         let mut used: std::collections::HashSet<eidetic_core::AssetId> =
             proj.slots.iter().map(|s| s.asset).collect();
-        let mut gate = OfflineGate::new(repo).await?;
-        let (filters, within) = (
-            gate.filters(proj.scope.filters(None, None)),
-            proj.scope.within(),
-        );
+        // Only a search is gated: an exact pick or a slip places what it
+        // names, so neither probes the roots nor reads the private flags.
+        let mut gate = match searches {
+            true => Some(OfflineGate::new(repo).await?),
+            false => None,
+        };
+        let filters = gate
+            .as_ref()
+            .map(|g| g.filters(proj.scope.filters(None, None)));
+        let within = proj.scope.within();
 
         for (i, to) in &swaps {
             let query = match to {
@@ -4083,8 +4124,12 @@ pub async fn apply_ops(
             let emb = embs
                 .next()
                 .expect("one embedding per query swap, in the same order");
+            let (gate, filters) = (
+                gate.as_mut().expect("a query swap builds the gate"),
+                filters.as_ref().expect("a query swap builds the gate"),
+            );
             let hits = gate
-                .search(repo, query, &emb, model_id, 20, &filters)
+                .search(repo, query, &emb, model_id, 20, filters)
                 .await
                 .context("swap search failed")?;
             // Near-duplicate screening compares each hit's matched moment
@@ -4202,11 +4247,23 @@ pub async fn apply_ops(
         load_origins(&repo, &mut signals, proj.slots.iter().map(|s| s.asset)).await?;
         reel::annotate(&mut proj.slots, &signals);
     }
-    // Screening never steers an exact pick or a slip, so say when one
-    // repeats a shot the edited reel keeps.
+    // No gate steers an exact pick or a slip, so say when one repeats a
+    // shot the edited reel keeps, and when an exact pick is footage the
+    // local screen flagged (by its mark only: the model's reason stays on
+    // this machine, and these notes reach MCP clients).
     for (i, to) in &swaps {
         if matches!(to, SwapTo::Query(_)) || drops.contains(i) {
             continue;
+        }
+        if matches!(to, SwapTo::Clip { .. })
+            && let Some(screen) = proj.slots[*i].screen.as_ref().filter(|s| s.is_marked())
+        {
+            notes.push(format!(
+                "swap {}: {} is flagged {} by the screen; placed as asked",
+                i + 1,
+                clip_name(&proj.slots[*i]),
+                screen.mark()
+            ));
         }
         let repeats: Vec<String> = reel::similar_to(&proj.slots, *i)
             .unwrap_or_default()
@@ -4416,6 +4473,7 @@ pub(crate) mod tests {
             filename: None,
             origin: None,
             exposure: None,
+            screen: None,
         }
     }
 
@@ -8787,6 +8845,182 @@ pub(crate) mod tests {
         assert!(counted(notes.as_slice()), "{notes:?}");
     }
 
+    const PRIVATE_REASON: &str = "a person in a hospital bed";
+
+    /// Store `screen` as the local screen's verdict on `id`, as `eidetic
+    /// screen` does.
+    async fn screened(config: &Config, id: AssetId, score: u8, flags: &[Flag]) {
+        let repo = AssetsRepo::new(eidetic_db::connect(config).await.unwrap());
+        let verdict = eidetic_core::screen::Verdict {
+            screen: eidetic_core::screen::Screen {
+                score,
+                flags: flags.to_vec(),
+            },
+            reason: PRIVATE_REASON.into(),
+        };
+        repo.screens()
+            .store(id, &verdict, "gemma4:12b", "sha256:test")
+            .await
+            .unwrap();
+    }
+
+    use eidetic_core::screen::Flag;
+
+    /// Five photos in query order: a private-flagged one matches best, a
+    /// junk-flagged one next, then three unflagged ones. No two of the
+    /// last four repeat each other (each pair at least 27° apart). Returns
+    /// (private, junk, unflagged).
+    async fn screened_library(config: &Config) -> (AssetId, AssetId, Vec<AssetId>) {
+        let ids = library(
+            config,
+            &[
+                photo_at("ward.jpg", "2025-03-01", "Goa", [1.0, 0.0]),
+                photo_at("receipt.jpg", "2025-03-02", "Goa", [0.9397, 0.3420]),
+                photo_at("beach1.jpg", "2025-03-03", "Goa", [0.8910, -0.4540]),
+                photo_at("beach2.jpg", "2025-03-04", "Goa", [0.6820, 0.7314]),
+                photo_at("beach3.jpg", "2025-03-05", "Goa", [0.5878, -0.8090]),
+            ],
+        )
+        .await;
+        screened(config, ids[0], 8, &[Flag::Medical]).await;
+        screened(config, ids[1], 6, &[Flag::Receipt]).await;
+        screened(config, ids[2], 7, &[]).await;
+        (ids[0], ids[1], ids[2..].to_vec())
+    }
+
+    /// Plans never place a private-flagged photo and place a junk-flagged
+    /// one only once every unflagged photo is in: three 3 s photos take the
+    /// three unflagged ones, a fourth the junk one, marked and counted; the
+    /// private one never, though it matches best. Prompt and recipe plans
+    /// alike.
+    #[tokio::test]
+    async fn plans_leave_private_shots_out_and_place_junk_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let (private, junk, clean) = screened_library(&config).await;
+        let embed = fixed_embedder([1.0, 0.0]);
+        let set = |ids: Vec<AssetId>| ids.into_iter().collect::<std::collections::HashSet<_>>();
+        for recipe in [None, Some(one_section_recipe())] {
+            let plan = |secs| {
+                let s = spec(dir.path(), Scope::default(), recipe.clone(), secs);
+                let (config, embed) = (&config, &embed);
+                async move { plan_projects(&s, config, embed).await.unwrap().remove(0) }
+            };
+            let (short, notes) = plan(9.0).await;
+            assert_eq!(set(assets(&short)), set(clean.clone()), "{notes:?}");
+            assert!(notes.iter().all(|n| !n.contains("screen")), "{notes:?}");
+
+            let (long, notes) = plan(12.0).await;
+            let placed = assets(&long);
+            assert_eq!(placed.len(), 4, "{placed:?}");
+            assert!(!placed.contains(&private), "{placed:?}");
+            assert_eq!(placed.iter().filter(|&&a| a == junk).count(), 1);
+            if recipe.is_none() {
+                assert_eq!(placed.last(), Some(&junk), "after every unflagged photo");
+            }
+            let slot = long.slots.iter().find(|s| s.asset == junk).unwrap();
+            assert!(
+                slot.describe().contains("[junk: receipt]"),
+                "{}",
+                slot.describe()
+            );
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n.starts_with("1 slot(s) hold shots the screen flagged")),
+                "{notes:?}"
+            );
+            // A clean verdict is carried too, unmarked.
+            let first = long.slots.iter().find(|s| s.asset == clean[0]).unwrap();
+            assert_eq!(first.screen.as_ref().map(|s| s.score), Some(7));
+            assert!(!first.describe().contains("screen"), "{}", first.describe());
+        }
+    }
+
+    /// An exact swap places a private-flagged photo as asked, marks its
+    /// slot and says so in a note that carries no reason; a slip of a
+    /// flagged slot says nothing about the screen; a query swap never
+    /// brings the private photo in.
+    #[tokio::test]
+    async fn an_exact_swap_places_a_flagged_shot_and_marks_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let (private, _, _) = screened_library(&config).await;
+        let embed = fixed_embedder([1.0, 0.0]);
+        let mut p = plan_projects(
+            &spec(dir.path(), Scope::default(), None, 6.0),
+            &config,
+            &embed,
+        )
+        .await
+        .unwrap()
+        .remove(0)
+        .0;
+        assert!(!assets(&p).contains(&private));
+
+        let ops: Vec<EditOp> = serde_json::from_value(serde_json::json!([
+            {"op": "swap", "slot": 1, "asset": private.to_string()}
+        ]))
+        .unwrap();
+        let notes = apply_ops(&mut p, &ops, &config, &embed).await.unwrap();
+        assert_eq!(p.slots[0].asset, private);
+        let screen = p.slots[0]
+            .screen
+            .as_ref()
+            .expect("the slot carries its screen");
+        assert!(screen.is_private());
+        assert!(p.slots[0].describe().contains("[private]"));
+        let note = notes
+            .iter()
+            .find(|n| n.contains("by the screen"))
+            .unwrap_or_else(|| panic!("{notes:?}"));
+        assert_eq!(
+            note,
+            "swap 1: ward.jpg is flagged private by the screen; placed as asked"
+        );
+        // The project file keeps score and flags, never the reason.
+        let saved = serde_json::to_string(&p).unwrap();
+        assert!(!saved.contains(PRIVATE_REASON), "{saved}");
+        assert!(note.find(PRIVATE_REASON).is_none());
+
+        // A query swap of the other slot does not bring the private photo
+        // back in (it is the query's best match).
+        let ops: Vec<EditOp> =
+            serde_json::from_value(serde_json::json!([{"op": "swap", "slot": 2, "query": "x"}]))
+                .unwrap();
+        apply_ops(&mut p, &ops, &config, &embed).await.unwrap();
+        assert_ne!(p.slots[1].asset, private);
+        assert_eq!(p.slots[0].asset, private, "the exact pick stays");
+    }
+
+    /// A slip keeps the slot's footage, so it brings in nothing flagged and
+    /// says nothing about the screen.
+    #[tokio::test]
+    async fn a_slip_of_a_flagged_slot_says_nothing_about_the_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let ids = library(&config, &[clip_named("IMG_0001.MOV", [1.0, 0.0])]).await;
+        screened(&config, ids[0], 2, &[Flag::AppScreen]).await;
+        let embed = fixed_embedder([1.0, 0.0]);
+        let mut p = plan_projects(
+            &spec(dir.path(), Scope::default(), None, 4.0),
+            &config,
+            &embed,
+        )
+        .await
+        .unwrap()
+        .remove(0)
+        .0;
+        assert_eq!(assets(&p), ids, "the only shot, flagged or not");
+        assert!(p.slots[0].describe().contains("[junk: app-screen]"));
+        let ops: Vec<EditOp> =
+            serde_json::from_value(serde_json::json!([{"op": "swap", "slot": 1, "start": 2}]))
+                .unwrap();
+        let notes = apply_ops(&mut p, &ops, &config, &embed).await.unwrap();
+        assert!(notes.iter().all(|n| !n.contains("screen")), "{notes:?}");
+        assert!(p.slots[0].screen.is_some(), "the mark stays");
+    }
+
     /// Source and exposure never block a swap or a narration span's pick:
     /// with the best hit received and clipped, both still take it.
     #[test]
@@ -8916,7 +9150,8 @@ pub(crate) mod tests {
             notes,
             vec![
                 "1 slot(s) show a frame mostly near black or blown out (marked in the cut list): \
-                 their queries matched no other unused shot the reel could use, apart from repeats"
+                 their queries matched no other unused shot the reel could use, apart from repeats \
+                 and shots the screen flagged"
                     .to_string()
             ]
         );

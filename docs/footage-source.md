@@ -121,17 +121,25 @@ Every prompt and recipe plan picks shots through one chooser. Among the
 unused candidates, the first of these that differs decides:
 
 1. a repeat of a shot already placed comes last (no score buys a repeat);
-2. then a clipped frame (dark or blown);
-3. then received footage;
-4. then a shot whose orientation is in doubt;
-5. then a shot that would not fill the frame (letterboxed or pillarboxed);
-6. then the better match.
+2. then a shot the local screen flagged as junk or scored 3 or less
+   (`eidetic screen`, see [screen.md](screen.md));
+3. then a clipped frame (dark or blown);
+4. then received footage;
+5. then a shot whose orientation is in doubt;
+6. then a shot that would not fill the frame (letterboxed or pillarboxed);
+7. then the better match.
 
 So a received shot comes after every unused camera or unknown shot, even
 a doubtful or letterboxed one, and a clipped frame after a received one:
-an unusable frame is worse than a usable forward. Recipes fill each
+an unusable frame is worse than a usable forward. A screenshot or a
+receipt is not a shot at all, so it waits behind both. Recipes fill each
 section from its own pool first, so a section can take a received shot
 while another section's pool still holds a camera shot.
+
+A shot the screen flagged private (bathroom, medical, nudity, an ID) is
+not in this order at all: every plan and query swap searches with it left
+out, so it is never placed unless someone names it in an exact swap. An
+unscreened shot is never deferred by the screen.
 
 Every slot of a cut list shows its source: `[camera: make Apple]`,
 `[received: WhatsApp filename]` or `[source unknown]`, and
@@ -142,9 +150,10 @@ only on a clipped slot, `exposure` (`dark` or `blown`). A slot planned
 before the check existed has `origin` null and no mark; an edit that swaps
 or retimes a video slot judges every slot again.
 
-Swaps and voiceover plans defer neither received footage nor clipped
-frames: a swap asks for a query's best shot, and voiceover picks among the
-few hits for what is being said. A swapped-in slot still shows its source
+Swaps and voiceover plans defer neither received footage, clipped frames
+nor junk-flagged shots: a swap asks for a query's best shot, and voiceover
+picks among the few hits for what is being said. Neither ever takes a
+private-flagged shot. A swapped-in slot still shows its source
 mark, and a query swap its exposure mark.
 
 ## Backfill

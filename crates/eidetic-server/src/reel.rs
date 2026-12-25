@@ -15,6 +15,7 @@ use axum::extract::{Path, Query, RawQuery, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use eidetic_core::screen::Verdict;
 use eidetic_core::{AssetId, Sha256};
 use maud::{Markup, html};
 use serde::Deserialize;
@@ -216,6 +217,7 @@ img.picked { background: #eee; max-height: 70vh; }
 .slot-card > .offline-notice { flex: none; width: 112px; height: 112px; box-sizing: border-box; overflow: hidden; }
 .tile .caption { position: absolute; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.6); color: white; font-size: 0.7rem; padding: 0.15rem 0.3rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tile .used { position: absolute; top: 0.3rem; right: 0.3rem; background: #8a5a00; color: white; padding: 0.1rem 0.4rem; border-radius: 3px; font-size: 0.7rem; }
+.tile .flag { position: absolute; top: 1.7rem; left: 0.3rem; background: #a12; color: white; padding: 0.1rem 0.4rem; border-radius: 3px; font-size: 0.7rem; z-index: 1; }
 "#;
 
 pub(crate) fn router(state: Arc<ReelState>) -> Router {
@@ -558,6 +560,10 @@ struct Candidate {
     /// Where the pick page starts the player.
     at: f64,
     score: Option<f32>,
+    /// The local screen's verdict when it marks the shot (junk-flagged or
+    /// low-scored); the page is served only on this machine, so its reason
+    /// shows.
+    screen: Option<Verdict>,
 }
 
 async fn slot_page(
@@ -670,8 +676,15 @@ fn candidate_tile(n: usize, c: &Candidate, used: &[usize]) -> Markup {
     } else {
         format!("/reel/slots/{n}/pick/{}", c.id)
     };
+    let title = match &c.screen {
+        Some(v) => format!("{}: {}: {}", c.name, v.screen.mark(), v.reason),
+        None => c.name.clone(),
+    };
     html! {
-        a class="tile" href=(href) title=(c.name) {
+        a class="tile" href=(href) title=(title) {
+            @if let Some(v) = &c.screen {
+                span class="flag" { (v.screen.mark()) }
+            }
             @if c.thumbnails {
                 img src=(format!("/thumbs/m/{}", c.hash)) loading="lazy" alt=(c.name);
             } @else {
@@ -703,11 +716,22 @@ async fn candidates(
     query: Option<&str>,
 ) -> Result<(Vec<Candidate>, Option<String>), ServerError> {
     const LIMIT: u32 = 24;
+    // Never offered: what the local screen flagged private (docs/screen.md),
+    // left out before the cut to LIMIT so a page stays full. Opening one by
+    // its pick page still works, as an exact swap does.
+    let private = app
+        .repo
+        .screens()
+        .private_ids()
+        .await
+        .map_err(ServerError::DbFailed)?;
     let hits = match query {
         Some(q) => {
             let vec = crate::handlers::embed_query(app, q).await?;
+            let mut filters = view.filters.clone();
+            filters.exclude.extend(private.iter().copied());
             app.repo
-                .search(q, &vec, app.model_id, LIMIT, &view.filters)
+                .search(q, &vec, app.model_id, LIMIT, &filters)
                 .await
                 .map_err(ServerError::DbFailed)?
         }
@@ -732,12 +756,14 @@ async fn candidates(
                 .fetch_filtered_ids(&view.filters)
                 .await
                 .map_err(ServerError::DbFailed)?;
+            let wanted =
+                (LIMIT + 1).saturating_add(u32::try_from(private.len()).unwrap_or(u32::MAX));
             app.repo
-                .search_similar(&embedding, app.model_id, LIMIT + 1, allowed.as_ref())
+                .search_similar(&embedding, app.model_id, wanted, allowed.as_ref())
                 .await
                 .map_err(ServerError::DbFailed)?
                 .into_iter()
-                .filter(|h| h.id != slot.asset)
+                .filter(|h| h.id != slot.asset && !private.contains(&h.id))
                 .take(LIMIT as usize)
                 .collect()
         }
@@ -751,7 +777,13 @@ async fn candidates(
         .fetch_original_filenames(&ids)
         .await
         .map_err(ServerError::DbFailed)?;
-    let found = hits
+    let mut screens = app
+        .repo
+        .screens()
+        .fetch(&ids)
+        .await
+        .map_err(ServerError::DbFailed)?;
+    let mut found: Vec<Candidate> = hits
         .into_iter()
         .filter(|h| !offline.contains_key(&h.id))
         .map(|h| {
@@ -777,9 +809,13 @@ async fn candidates(
                 duration: h.duration_secs,
                 at: hundredths(at),
                 score: query.map(|_| h.score),
+                screen: screens.remove(&h.id).filter(|v| v.screen.is_marked()),
             }
         })
         .collect();
+    // Junk-flagged and low-scored shots last, in their own order, as plans
+    // place them.
+    found.sort_by_key(|c| c.screen.is_some());
     Ok((found, None))
 }
 
@@ -826,11 +862,22 @@ async fn pick_page(
     } else {
         asset.to_string()
     };
+    // A flagged shot can still be picked here, as an exact swap places it.
+    let screen = match state.app.repo.screens().fetch(&[asset]).await {
+        Ok(mut s) => s.remove(&asset).filter(|v| v.screen.is_marked()),
+        Err(e) => return ServerError::DbFailed(e).into_response(),
+    };
     let body = html! {
         div id="pick-page" data-version=(version) {
             p {
                 a href="/reel" { "← the reel" } " · "
                 a href=(format!("/reel/slots/{n}")) { "slot " (n) }
+            }
+            @if let Some(v) = &screen {
+                p class="warn" {
+                    "The screen flagged this shot " strong { (v.screen.mark()) } ": " (v.reason)
+                    ". Plans leave it out or place it last; saving it here places it as asked."
+                }
             }
             h2 {
                 "Slot " (n) ": "

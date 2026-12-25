@@ -240,6 +240,7 @@ mod tests {
                     filename: Some("IMG_2201.MOV".into()),
                     origin: None,
                     exposure: None,
+                    screen: None,
                 },
                 Slot {
                     asset: AssetId::new(),
@@ -259,6 +260,7 @@ mod tests {
                     filename: None,
                     origin: None,
                     exposure: None,
+                    screen: None,
                 },
             ],
         )

@@ -100,8 +100,9 @@ infer = "0.19"
 # EXIF parsing (Rust module name: exif)
 kamadak-exif = "0.6"
 
-# Sync HTTP client for the GeoNames first-use download. Pinned to 2.x:
-# ureq 3.x changed the request-builder / response-body API.
+# Sync HTTP client for the GeoNames first-use download and the local
+# screen's loopback Ollama requests. Pinned to 2.x: ureq 3.x changed the
+# request-builder / response-body API.
 ureq = { version = "2", default-features = false, features = ["tls"] }
 
 # Zip decompression for the downloaded cities500.zip blob. Only the flate2
