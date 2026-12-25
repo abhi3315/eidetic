@@ -99,10 +99,7 @@ pub fn screen_hit(r: &SearchResult, library_dir: &Path, floor: f64) -> (bool, Op
 /// then defers. A frame that cannot be measured is kept and never clipped.
 /// Each check decodes a frame (an ffmpeg run for video moments), and a plan
 /// checks its whole [`candidate_pool`]. The checks run on
-/// [`crate::embed::default_jobs`] workers, each taking the next unchecked hit,
-/// and every grab decodes on few threads
-/// ([`eidetic_ingest::video::extract_frame`]): one 4K decode per core, each
-/// with its own thread pool, ran a machine out of memory.
+/// [`crate::embed::default_jobs`] workers, each taking the next unchecked hit.
 pub fn quality_pass(
     results: &[SearchResult],
     library_dir: &Path,
@@ -4644,10 +4641,12 @@ mod tests {
     /// With more video candidates than workers, the frame checks never run
     /// more ffmpeg/ffprobe processes at once than the bound, still run
     /// several at once when the bound allows, check every candidate once,
-    /// and give every grab 2 decoder threads. A stub stands in for both
-    /// binaries: it notes its arguments, counts the stubs running beside it
-    /// and fails, so every hit is unmeasurable and kept. ffmpeg's path is
-    /// cached per process, so the check runs in a child given the stub.
+    /// give every grab 2 decoder threads, and file each verdict under its
+    /// own candidate. A stub stands in for both binaries: it notes its
+    /// arguments, counts the stubs running beside it, and returns a dark
+    /// frame for every third candidate's timestamp and fails for the rest
+    /// (unmeasurable, so kept and never clipped). ffmpeg's path is cached
+    /// per process, so the check runs in a child given the stub.
     #[cfg(unix)]
     #[test]
     fn frame_checks_run_at_most_the_bound_with_two_decoder_threads() {
@@ -4655,21 +4654,42 @@ mod tests {
         let test = "reel::tests::frame_checks_run_at_most_the_bound_with_two_decoder_threads";
         let bound = frame_check_bound();
         let hits = bound * 3 + 1;
+        let ts = |i: usize| i as f64 * 0.5;
+        let dark = |i: usize| i % 3 == 0;
         if let Ok(dir) = std::env::var("EIDETIC_FRAME_STUB_DIR") {
             let results: Vec<SearchResult> = (0..hits)
-                .map(|i| hit(0.9, Some(i as f64 * 0.5), Some(10.0)))
+                .map(|i| hit(0.9, Some(ts(i)), Some(10.0)))
                 .collect();
             let (kept, clipped) = quality_pass(&results, Path::new(&dir), MIN_SHARPNESS);
-            assert_eq!(kept.len(), hits, "an unmeasurable frame is kept");
-            assert!(clipped.is_empty());
+            let ids = |keep: &dyn Fn(usize) -> bool| -> Vec<AssetId> {
+                (0..hits)
+                    .filter(|i| keep(*i))
+                    .map(|i| results[i].id)
+                    .collect()
+            };
+            assert_eq!(
+                kept.iter().map(|h| h.id).collect::<Vec<_>>(),
+                ids(&|_| true),
+                "a dark frame clears the floor and an unmeasurable one is kept, in order"
+            );
+            assert_eq!(
+                clipped.iter().map(|(m, _)| m.asset).collect::<Vec<_>>(),
+                ids(&dark),
+                "only the dark frames' candidates are clipped, in order"
+            );
             return;
         }
         let tmp = tempfile::tempdir().unwrap();
         let logs = tmp.path().join("logs");
         std::fs::create_dir(&logs).unwrap();
+        dark_texture(&tmp.path().join("dark.png"));
+        for i in (0..hits).filter(|i| dark(*i)) {
+            std::fs::write(tmp.path().join(format!("dark.{:.3}", ts(i))), "").unwrap();
+        }
         let stub = tmp.path().join("stub.sh");
         // A run.* file exists only while its stub runs, so the count a stub
-        // sees is never more than the processes running at once.
+        // sees is never more than the processes running at once. A grab
+        // whose -ss has a dark.<ss> mark beside the logs prints dark.png.
         std::fs::write(
             &stub,
             "#!/bin/sh\n\
@@ -4680,6 +4700,9 @@ mod tests {
              ls \"$d\" | grep -c '^run\\.' > \"$d/seen.$$\"\n\
              sleep 0.2\n\
              rm -f \"$d/run.$$\"\n\
+             ss=; prev=\n\
+             for a in \"$@\"; do [ \"$prev\" = -ss ] && ss=\"$a\"; prev=\"$a\"; done\n\
+             [ -n \"$ss\" ] && [ -e \"$d/../dark.$ss\" ] && exec cat \"$d/../dark.png\"\n\
              exit 1\n",
         )
         .unwrap();
@@ -4697,7 +4720,7 @@ mod tests {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        let (mut most, mut grabs) = (0, 0);
+        let (mut most, mut grabbed) = (0, Vec::new());
         for entry in std::fs::read_dir(&logs).unwrap() {
             let path = entry.unwrap().path();
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
@@ -4709,7 +4732,8 @@ mod tests {
                 if !args.contains(&"-frames:v") {
                     continue;
                 }
-                grabs += 1;
+                let ss = args.iter().position(|a| *a == "-ss").unwrap();
+                grabbed.push(args[ss + 1].to_owned());
                 let threads = args.iter().position(|a| *a == "-threads");
                 let input = args.iter().position(|a| *a == "-i");
                 assert!(
@@ -4722,7 +4746,10 @@ mod tests {
         if bound >= 2 {
             assert!(most >= 2, "the checks ran one at a time (bound {bound})");
         }
-        assert_eq!(grabs, hits, "every candidate's frame is grabbed once");
+        grabbed.sort();
+        let mut expected: Vec<String> = (0..hits).map(|i| format!("{:.3}", ts(i))).collect();
+        expected.sort();
+        assert_eq!(grabbed, expected, "every candidate's frame is grabbed once");
     }
 
     /// Times the frame checks over a 30 s reel's candidates on synthetic 4K
