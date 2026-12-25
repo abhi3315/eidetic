@@ -4,7 +4,7 @@
 
 use eidetic_core::screen::{Flag, Screen, Verdict};
 use eidetic_core::{AssetId, Config};
-use eidetic_db::{AssetsRepo, InsertOutcome, NewAsset};
+use eidetic_db::{AssetsRepo, InsertOutcome, MarkGroup, NewAsset};
 use std::path::PathBuf;
 
 const DIGEST: &str = "sha256:aaaa";
@@ -295,11 +295,13 @@ async fn clearing_a_never_screened_asset_changes_nothing() {
 #[tokio::test]
 async fn marks_list_marked_and_cleared_verdicts_with_filenames() {
     let (_dir, repo) = library().await;
-    let private = insert(&repo, 1, "image/jpeg").await;
-    let junk = insert(&repo, 2, "image/jpeg").await;
-    let clean = insert(&repo, 3, "image/jpeg").await;
-    let low = insert(&repo, 4, "image/jpeg").await;
-    let fixed = insert(&repo, 5, "image/jpeg").await;
+    // Filename and insertion order run against the group order, so only
+    // the grouping can put them in the expected order.
+    let fixed = insert(&repo, 1, "image/jpeg").await;
+    let clean = insert(&repo, 2, "image/jpeg").await;
+    let low = insert(&repo, 3, "image/jpeg").await;
+    let junk = insert(&repo, 4, "image/jpeg").await;
+    let private = insert(&repo, 5, "image/jpeg").await;
     let screens = repo.screens();
     for (id, v) in [
         (private, verdict(8, &[Flag::Id], "an id card")),
@@ -320,10 +322,20 @@ async fn marks_list_marked_and_cleared_verdicts_with_filenames() {
     assert_eq!(
         got,
         [
-            (private, "f1", false),
-            (junk, "f2", false),
-            (low, "f4", false),
-            (fixed, "f5", true),
+            (private, "f5", false),
+            (low, "f3", false),
+            (junk, "f4", false),
+            (fixed, "f1", true),
+        ]
+    );
+    let groups: Vec<MarkGroup> = marks.iter().map(|m| m.group()).collect();
+    assert_eq!(
+        groups,
+        [
+            MarkGroup::Private,
+            MarkGroup::Deferred,
+            MarkGroup::Deferred,
+            MarkGroup::Cleared
         ]
     );
     assert_eq!(marks[3].verdict.reason, "a pool shower");

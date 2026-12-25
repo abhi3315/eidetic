@@ -830,12 +830,25 @@ fn flagged_lists_marks_with_the_reason_and_needs_no_server() {
 
     let fake = ollama(|_| receipt());
     assert!(screen(h, &fake, &[]).status.success());
+    // A private one whose filename sorts after the deferred ones.
+    jpeg(&h.join("more/p9.jpg"), 200);
+    ok(h, &["import", h.join("more").to_str().unwrap()]);
+    let fake = ollama(|_| {
+        verdict(
+            &json!({"score": 6, "flags": ["id"], "reason": "a passport"}).to_string(),
+            "",
+        )
+    });
+    assert!(screen(h, &fake, &[]).status.success());
     let sent = fake.requests().len();
     let (p0, p1) = (id_of(h, "p0.jpg"), id_of(h, "p1.jpg"));
 
     let out = owner(h, &["--flagged"]);
     assert!(out.status.success(), "{}", both(&out));
     let stdout = text(&out.stdout);
+    let first = stdout.lines().next().unwrap_or_default();
+    assert!(first.starts_with("private"), "{stdout}");
+    assert!(first.contains("p9.jpg"), "{stdout}");
     for (id, name) in [(p0, "p0.jpg"), (p1, "p1.jpg")] {
         let line = stdout
             .lines()
@@ -849,7 +862,7 @@ fn flagged_lists_marks_with_the_reason_and_needs_no_server() {
         );
     }
     assert!(
-        stdout.contains("2 marked by the screen, 0 cleared by you"),
+        stdout.contains("3 marked by the screen, 0 cleared by you"),
         "{stdout}"
     );
 
@@ -859,7 +872,7 @@ fn flagged_lists_marks_with_the_reason_and_needs_no_server() {
     let line = stdout.lines().find(|l| l.contains("p0.jpg")).unwrap();
     assert!(line.starts_with("cleared"), "{line}");
     assert!(
-        stdout.contains("1 marked by the screen, 1 cleared by you"),
+        stdout.contains("2 marked by the screen, 1 cleared by you"),
         "{stdout}"
     );
     assert_eq!(fake.requests().len(), sent, "nothing more was sent");

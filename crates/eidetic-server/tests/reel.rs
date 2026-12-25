@@ -878,13 +878,16 @@ async fn a_slot_page_hides_private_shots_and_lists_junk_last() {
         .await
         .unwrap();
     assert!(missing.is_empty());
-    let (_, _, body) = get(&f.router, "/reel/slots/1").await;
+    let (status, _, body) = get(&f.router, "/reel/slots/1").await;
+    assert_eq!(status, StatusCode::OK);
     let html = text(&body);
     assert!(html.contains(&ward_pick), "{html}");
     assert!(!html.contains("<span class=\"flag\">"), "{html}");
     assert!(!html.contains("a receipt on the pier"), "{html}");
-    let (_, _, body) = get(&f.router, &ward_pick).await;
+    let (status, _, body) = get(&f.router, &ward_pick).await;
+    assert_eq!(status, StatusCode::OK);
     let html = text(&body);
+    assert!(html.contains("Save this photo"), "{html}");
     assert!(!html.contains("The screen flagged this shot"), "{html}");
     assert!(!html.contains("a hospital bed"), "{html}");
 }

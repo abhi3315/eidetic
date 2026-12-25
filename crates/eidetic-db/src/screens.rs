@@ -38,6 +38,38 @@ pub struct Marked {
     pub cleared: bool,
 }
 
+/// Where a [`Marked`] verdict sits in `eidetic screen --flagged`, in
+/// listing order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MarkGroup {
+    Private,
+    Deferred,
+    Cleared,
+}
+
+impl MarkGroup {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Private => "private",
+            Self::Deferred => "deferred",
+            Self::Cleared => "cleared",
+        }
+    }
+}
+
+impl Marked {
+    /// The owner's clearing wins over what the screen said.
+    pub fn group(&self) -> MarkGroup {
+        if self.cleared {
+            MarkGroup::Cleared
+        } else if self.verdict.screen.is_private() {
+            MarkGroup::Private
+        } else {
+            MarkGroup::Deferred
+        }
+    }
+}
+
 impl ScreenItem {
     pub fn is_video(&self) -> bool {
         self.mime_type.starts_with("video/")
@@ -250,8 +282,8 @@ impl ScreensRepo {
         Ok(missing)
     }
 
-    /// Every marked verdict and every cleared one: private first, then
-    /// deferred, then cleared; by filename within each.
+    /// Every marked verdict and every cleared one, in [`MarkGroup`] order
+    /// (private, deferred, cleared) and by filename within each.
     pub async fn marks(&self) -> crate::Result<Vec<Marked>> {
         let rows: Vec<(String, String, i64, String, String, bool)> = sqlx::query_as(
             "SELECT s.asset_id, a.original_filename, s.score, s.flags, s.reason, s.cleared \
@@ -272,16 +304,7 @@ impl ScreensRepo {
                 });
             }
         }
-        out.sort_by_cached_key(|m| {
-            let group = if m.cleared {
-                2
-            } else if m.verdict.screen.is_private() {
-                0
-            } else {
-                1
-            };
-            (group, m.original_filename.clone(), m.id.to_string())
-        });
+        out.sort_by_cached_key(|m| (m.group(), m.original_filename.clone(), m.id.to_string()));
         Ok(out)
     }
 }

@@ -258,13 +258,7 @@ pub async fn flagged(repo: &AssetsRepo) -> Result<()> {
         return Ok(());
     }
     for m in &marks {
-        let group = if m.cleared {
-            "cleared"
-        } else if m.verdict.screen.is_private() {
-            "private"
-        } else {
-            "deferred"
-        };
+        let group = m.group().label();
         println!(
             "{group:<8}  {}  {}  {}",
             m.id,

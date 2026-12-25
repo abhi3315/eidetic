@@ -7510,7 +7510,7 @@ fn a_cleared_private_shot_shows_no_mark_over_mcp() {
         assert_eq!(out["slots"][2]["asset"], json!(ward.0));
         (text, out["slots"][2].clone())
     };
-    let sheet = |mcp: &mut Mcp| {
+    let preview = |mcp: &mut Mcp| {
         let project = write_project(
             dir,
             (320, 180),
@@ -7526,8 +7526,7 @@ fn a_cleared_private_shot_shows_no_mark_over_mcp() {
     let (text, slot) = swap(&mut mcp);
     assert!(slot.get("screen").is_none(), "{slot}");
     assert!(!text.contains("is flagged private by the screen"), "{text}");
-    let result = sheet(&mut mcp);
-    assert!(!result.to_string().contains("flagged private"), "{result}");
+    sheet(&preview(&mut mcp));
 
     owner("--recheck");
     let (text, slot) = swap(&mut mcp);
@@ -7536,7 +7535,7 @@ fn a_cleared_private_shot_shows_no_mark_over_mcp() {
         text.contains("swap 3: ward.png is flagged private by the screen; placed as asked"),
         "{text}"
     );
-    let result = sheet(&mut mcp);
+    let result = preview(&mut mcp);
     assert_eq!(result["isError"], json!(true), "{result}");
     assert!(
         result["content"][0]["text"]
