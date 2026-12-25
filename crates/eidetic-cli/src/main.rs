@@ -251,7 +251,8 @@ enum Command {
     /// Footage received from someone else (messenger forwards, downloads:
     /// see docs/footage-source.md) is placed only after every unused camera
     /// or unknown-source shot, and frames mostly near black or blown out
-    /// after every other shot; the cut list marks each one that is still
+    /// after every other shot apart from screened-down ones (below); the
+    /// cut list marks each one that is still
     /// used. Swaps and voiceover reels ignore both.
     ///
     /// Once `eidetic screen` has run, a shot it flagged private is never
@@ -347,7 +348,8 @@ enum Command {
         /// matched frame or photo scores below this never enter the reel.
         /// The same decode scores exposure: a frame mostly near black (with
         /// no lights in it) or blown out to white is placed only after every
-        /// other unused shot, and the cut list marks it. 0 disables both.
+        /// other unused shot apart from ones `eidetic screen` deferred, and
+        /// the cut list marks it. 0 disables both.
         #[arg(long, default_value_t = reel::MIN_SHARPNESS)]
         min_sharpness: f64,
 
@@ -942,7 +944,7 @@ async fn main() -> anyhow::Result<()> {
             timeout,
         } => {
             // Refused before the library is opened.
-            eidetic_ingest::screen::Endpoint::parse(&endpoint)?;
+            let endpoint = eidetic_ingest::screen::Endpoint::parse(&endpoint)?;
             let config = Config::from_env()?;
             let pool = eidetic_db::connect(&config)
                 .await

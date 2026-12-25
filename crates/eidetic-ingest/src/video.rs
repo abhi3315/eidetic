@@ -397,9 +397,8 @@ fn parse_iso6709(s: &str) -> Option<(f64, f64)> {
 /// [`Error::SubprocessTimeout`], so a caller sampling many frames of one
 /// file can stop instead of waiting out the deadline again per frame.
 ///
-/// `sdr` is the source's [`sdr_filter`]: thumbnails, embeddings, faces,
-/// motion and the sideways score all read frames through here, so an HDR
-/// source passes its tone map and every one of them sees SDR.
+/// `sdr` is an optional `-vf` chain: the source's [`sdr_filter`], so an HDR
+/// source comes out as SDR, possibly followed by a scale.
 pub fn extract_frame(path: &Path, ts_secs: f64, sdr: Option<&str>) -> Result<Option<DynamicImage>> {
     let Some(ffmpeg) = ffmpeg() else {
         return Ok(None);

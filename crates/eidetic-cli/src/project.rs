@@ -8937,10 +8937,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// An exact swap places a private-flagged photo as asked, marks its
-    /// slot and says so in a note that carries no reason; a slip of a
-    /// flagged slot says nothing about the screen; a query swap never
-    /// brings the private photo in.
+    /// A query swap never brings a private-flagged photo in; an exact swap
+    /// places it as asked, marks its slot and says so in a note that
+    /// carries no reason.
     #[tokio::test]
     async fn an_exact_swap_places_a_flagged_shot_and_marks_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -8957,6 +8956,14 @@ pub(crate) mod tests {
         .remove(0)
         .0;
         assert!(!assets(&p).contains(&private));
+
+        // A query swap does not bring the private photo in, though it is the
+        // query's best match and in no slot.
+        let query: Vec<EditOp> =
+            serde_json::from_value(serde_json::json!([{"op": "swap", "slot": 2, "query": "x"}]))
+                .unwrap();
+        apply_ops(&mut p, &query, &config, &embed).await.unwrap();
+        assert!(!assets(&p).contains(&private), "{:?}", assets(&p));
 
         let ops: Vec<EditOp> = serde_json::from_value(serde_json::json!([
             {"op": "swap", "slot": 1, "asset": private.to_string()}
@@ -8983,12 +8990,8 @@ pub(crate) mod tests {
         assert!(!saved.contains(PRIVATE_REASON), "{saved}");
         assert!(note.find(PRIVATE_REASON).is_none());
 
-        // A query swap of the other slot does not bring the private photo
-        // back in (it is the query's best match).
-        let ops: Vec<EditOp> =
-            serde_json::from_value(serde_json::json!([{"op": "swap", "slot": 2, "query": "x"}]))
-                .unwrap();
-        apply_ops(&mut p, &ops, &config, &embed).await.unwrap();
+        // A later query swap of the other slot leaves the exact pick alone.
+        apply_ops(&mut p, &query, &config, &embed).await.unwrap();
         assert_ne!(p.slots[1].asset, private);
         assert_eq!(p.slots[0].asset, private, "the exact pick stays");
     }
@@ -9019,6 +9022,32 @@ pub(crate) mod tests {
         let notes = apply_ops(&mut p, &ops, &config, &embed).await.unwrap();
         assert!(notes.iter().all(|n| !n.contains("screen")), "{notes:?}");
         assert!(p.slots[0].screen.is_some(), "the mark stays");
+    }
+
+    /// A plan left with no footage because the screen flagged it private
+    /// says so.
+    #[tokio::test]
+    async fn an_empty_plan_counts_the_private_flagged_assets() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let ids = library(
+            &config,
+            &[photo_at("ward.jpg", "2025-03-01", "Goa", [1.0, 0.0])],
+        )
+        .await;
+        screened(&config, ids[0], 8, &[Flag::Medical]).await;
+        let err = plan_projects(
+            &spec(dir.path(), Scope::default(), None, 6.0),
+            &config,
+            &fixed_embedder([1.0, 0.0]),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{err:#}")
+                .contains("1 private-flagged asset(s) are left out of every search-driven pick"),
+            "{err:#}"
+        );
     }
 
     /// Source and exposure never block a swap or a narration span's pick:

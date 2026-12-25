@@ -7481,6 +7481,19 @@ fn preview_sheet_refuses_a_slot_flagged_private() {
         !text.contains("nudity") && !text.contains(SCREEN_REASON),
         "{text}"
     );
+
+    // A page that starts after the private slot is not refused for it.
+    let project = write_project(
+        dir,
+        (320, 180),
+        "auto",
+        &[photo(&ward.1, 2.0), photo(&till.1, 2.0)],
+    );
+    let result = mcp.call_raw(
+        "preview_sheet",
+        json!({"project": project.to_str().unwrap(), "first": 2}),
+    );
+    assert!(!result.to_string().contains("flagged private"), "{result}");
 }
 
 /// `search` shows the screen locally (the mark under `--fields screen`, the

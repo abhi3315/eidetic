@@ -8,6 +8,8 @@
 //! no test opens a socket to anything but its own listeners on 127.0.0.1.
 //! Video steps need ffmpeg and are skipped without it.
 
+use eidetic_core::screen::{Flag, Verdict};
+use eidetic_db::AssetsRepo;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -287,23 +289,48 @@ fn screen(home: &Path, fake: &Fake, extra: &[&str]) -> Output {
     eidetic(home, &args)
 }
 
-/// Every stored screen row: (score, flags, reason, model, digest).
-fn rows(home: &Path) -> Vec<(i64, String, String, String, String)> {
-    let db = home.join("eidetic.db");
-    tokio::runtime::Runtime::new()
-        .unwrap()
-        .block_on(async move {
-            let url = format!("sqlite://{}", db.display());
-            let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
-            let rows = sqlx::query_as(
-                "SELECT score, flags, reason, model, digest FROM screens ORDER BY asset_id",
-            )
-            .fetch_all(&pool)
+/// `f` run on the test home's database.
+fn with_repo<T>(home: &Path, f: impl AsyncFnOnce(&AssetsRepo) -> T) -> T {
+    let config = eidetic_core::Config {
+        database_path: home.join("eidetic.db"),
+        paths: eidetic_core::Paths {
+            library_dir: home.join("library"),
+            models_cache: home.join("models"),
+            cache_dir: home.join("eidetic-cache"),
+        },
+    };
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let pool = eidetic_db::connect(&config).await.unwrap();
+        let out = f(&AssetsRepo::new(pool.clone())).await;
+        pool.close().await;
+        out
+    })
+}
+
+/// Every stored verdict.
+fn rows(home: &Path) -> Vec<Verdict> {
+    with_repo(home, async |repo| {
+        let ids: Vec<_> = repo
+            .fetch_all_hashes()
             .await
-            .unwrap();
-            pool.close().await;
-            rows
-        })
+            .unwrap()
+            .into_iter()
+            .map(|(id, ..)| id)
+            .collect();
+        repo.screens()
+            .fetch(&ids)
+            .await
+            .unwrap()
+            .into_values()
+            .collect()
+    })
+}
+
+/// How many photos and videos are screened by the model with `digest`.
+fn screened_by(home: &Path, digest: &str) -> i64 {
+    with_repo(home, async |repo| {
+        repo.screens().count_screened(digest).await.unwrap()
+    })
 }
 
 #[test]
@@ -335,13 +362,12 @@ fn verdicts_are_stored_and_a_rerun_sends_nothing_already_screened() {
 
     let rows = rows(h);
     assert_eq!(rows.len(), 3);
-    for (score, flags, reason, model, digest) in &rows {
-        assert_eq!(*score, 2);
-        assert_eq!(flags, r#"["receipt"]"#);
-        assert_eq!(reason, REASON);
-        assert_eq!(model, MODEL);
-        assert_eq!(digest, DIGEST);
+    for v in &rows {
+        assert_eq!(v.screen.score, 2);
+        assert_eq!(v.screen.flags, [Flag::Receipt]);
+        assert_eq!(v.reason, REASON);
     }
+    assert_eq!(screened_by(h, DIGEST), 3);
     let stdout = text(&out.stdout);
     assert!(
         stdout.contains("Screen: 3 screened (0 private, 3 junk or ≤3), 0 already screened"),
@@ -371,15 +397,13 @@ fn verdicts_are_stored_and_a_rerun_sends_nothing_already_screened() {
     let out = screen(h, &fresh, &[]);
     assert!(out.status.success(), "{}", both(&out));
     assert_eq!(fresh.chats().len(), 3, "a new digest re-sends");
+    assert_eq!(screened_by(h, "sha256:ffff"), 3);
+    let rows = self::rows(h);
     assert!(
-        rows_with(h, |r| r.4 == "sha256:ffff" && r.0 == 8 && r.1 == "[]") == 3,
-        "{:?}",
-        self::rows(h)
+        rows.iter()
+            .all(|v| v.screen.score == 8 && v.screen.flags.is_empty()),
+        "{rows:?}"
     );
-}
-
-fn rows_with(home: &Path, f: impl Fn(&(i64, String, String, String, String)) -> bool) -> usize {
-    rows(home).iter().filter(|r| f(r)).count()
 }
 
 #[test]
@@ -397,8 +421,8 @@ fn a_verdict_in_thinking_is_read_when_content_is_empty() {
     assert!(out.status.success(), "{}", both(&out));
     let rows = rows(h);
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].0, 7);
-    assert_eq!(rows[0].1, r#"["screenshot","id"]"#);
+    assert_eq!(rows[0].screen.score, 7);
+    assert_eq!(rows[0].screen.flags, [Flag::Screenshot, Flag::Id]);
     assert!(
         text(&out.stdout).contains("1 screened (1 private, 0 junk or ≤3)"),
         "{}",

@@ -197,13 +197,7 @@ pub async fn refuse_private(
     if private.is_empty() {
         return Ok(());
     }
-    let page = proj
-        .slots
-        .iter()
-        .enumerate()
-        .skip(first.saturating_sub(1))
-        .take(MAX_TILES);
-    for (i, slot) in page {
+    for (n, slot) in page(proj, first) {
         let mut owners = vec![slot.asset];
         if let Some(hash) = reel::stem_hash(&slot.source)
             && let Some(id) = repo.find_by_hash(&hash.to_string()).await?
@@ -212,18 +206,31 @@ pub async fn refuse_private(
         }
         ensure!(
             !owners.iter().any(|id| private.contains(id)),
-            "slot {} is flagged private by the screen; preview_sheet does not send its pixels \
-             (swap the slot, or start the sheet after it with first)",
-            i + 1
+            "slot {n} is flagged private by the screen; preview_sheet does not send its pixels \
+             (swap the slot, or start the sheet after it with first)"
         );
     }
     Ok(())
+}
+
+/// The slots of the sheet that starts at slot `first` (1-based), at most
+/// [`MAX_TILES`] of them, each with its slot number: the tiles
+/// [`contact_sheet`] draws and [`refuse_private`] checks.
+fn page(proj: &ReelProject, first: usize) -> impl Iterator<Item = (usize, &Slot)> {
+    proj.slots
+        .iter()
+        .enumerate()
+        .skip(first.saturating_sub(1))
+        .take(MAX_TILES)
+        .map(|(i, s)| (i + 1, s))
 }
 
 /// Build the sheet for slots `first..` (1-based) of `proj`, at most
 /// [`MAX_TILES`] of them. Every slot's tile file (a photo's medium
 /// thumbnail, else the slot's source) must lie inside `library_dir` (see
 /// [`library_sources`]), which is checked before ffmpeg is even looked up.
+/// It does not read the screen: a caller sending the sheet off the machine
+/// runs [`refuse_private`] on the same page first.
 pub async fn contact_sheet(
     proj: &ReelProject,
     first: usize,
@@ -256,14 +263,7 @@ pub async fn contact_sheet(
     };
     let fit = reel::Fit::parse(&proj.frame, proj.height > proj.width)?;
     let (tw, th) = tile_size(proj.width, proj.height)?;
-    let slots: Vec<(usize, &Slot)> = proj
-        .slots
-        .iter()
-        .enumerate()
-        .skip(first - 1)
-        .take(MAX_TILES)
-        .map(|(i, s)| (i + 1, s))
-        .collect();
+    let slots: Vec<(usize, &Slot)> = page(proj, first).collect();
 
     // Validate everything before spending a subprocess on anything.
     let mut tiles = Vec::with_capacity(slots.len());

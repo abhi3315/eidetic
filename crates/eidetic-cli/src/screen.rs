@@ -21,7 +21,7 @@ const STOP_AFTER: usize = 3;
 /// What `eidetic screen` was asked to do.
 pub struct Options {
     pub model: String,
-    pub endpoint: String,
+    pub endpoint: Endpoint,
     pub jobs: usize,
     pub timeout: Duration,
 }
@@ -68,8 +68,7 @@ struct Counts {
 /// Run the screen over the library behind `repo`; `library_dir` holds the
 /// thumbnails.
 pub async fn run(repo: AssetsRepo, library_dir: PathBuf, opts: Options) -> Result<()> {
-    let endpoint = Endpoint::parse(&opts.endpoint)?;
-    let model = opts.model.clone();
+    let (endpoint, model) = (opts.endpoint, opts.model.clone());
     let client = tokio::task::spawn_blocking(move || Ollama::connect(endpoint, &model))
         .await
         .context("screen thread panicked")??;

@@ -152,8 +152,9 @@ or retimes a video slot judges every slot again.
 
 Swaps and voiceover plans defer neither received footage, clipped frames
 nor junk-flagged shots: a swap asks for a query's best shot, and voiceover
-picks among the few hits for what is being said. Neither ever takes a
-private-flagged shot. A swapped-in slot still shows its source
+picks among the few hits for what is being said. Neither a query swap
+nor a voiceover plan ever takes a private-flagged shot; an exact swap
+places what it names. A swapped-in slot still shows its source
 mark, and a query swap its exposure mark.
 
 ## Backfill

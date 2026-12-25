@@ -590,8 +590,8 @@ edges matter.
   decided it ([footage-source.md](footage-source.md)). The planner takes
   a received shot only after every unused camera or unknown one (within a
   recipe section's own pool first), and a frame mostly near black or blown
-  out (`exposure: dark`/`blown`) after every other shot; repeats still
-  come last. A plan note counts the slots that got one anyway. If the
+  out (`exposure: dark`/`blown`) after every other shot apart from
+  screened-down ones; repeats still come last. A plan note counts the slots that got one anyway. If the
   human has a camera alternative, swap the slot with a query for it;
   swaps defer neither (they only mark what they bring in), so a swap can
   also bring a forward in on purpose. A night shot with lights in it (a city, stars)

@@ -719,17 +719,17 @@ async fn candidates(
     // Never offered: what the local screen flagged private (docs/screen.md),
     // left out before the cut to LIMIT so a page stays full. Opening one by
     // its pick page still works, as an exact swap does.
-    let private = app
-        .repo
-        .screens()
-        .private_ids()
-        .await
-        .map_err(ServerError::DbFailed)?;
+    let mut filters = view.filters.clone();
+    filters.exclude.extend(
+        app.repo
+            .screens()
+            .private_ids()
+            .await
+            .map_err(ServerError::DbFailed)?,
+    );
     let hits = match query {
         Some(q) => {
             let vec = crate::handlers::embed_query(app, q).await?;
-            let mut filters = view.filters.clone();
-            filters.exclude.extend(private.iter().copied());
             app.repo
                 .search(q, &vec, app.model_id, LIMIT, &filters)
                 .await
@@ -753,19 +753,20 @@ async fn candidates(
             };
             let allowed = app
                 .repo
-                .fetch_filtered_ids(&view.filters)
+                .fetch_filtered_ids(&filters)
                 .await
                 .map_err(ServerError::DbFailed)?;
-            let wanted =
-                (LIMIT + 1).saturating_add(u32::try_from(private.len()).unwrap_or(u32::MAX));
+            filters.exclude.insert(slot.asset);
             app.repo
-                .search_similar(&embedding, app.model_id, wanted, allowed.as_ref())
+                .search_similar(
+                    &embedding,
+                    app.model_id,
+                    LIMIT,
+                    allowed.as_ref(),
+                    &filters.exclude,
+                )
                 .await
                 .map_err(ServerError::DbFailed)?
-                .into_iter()
-                .filter(|h| h.id != slot.asset && !private.contains(&h.id))
-                .take(LIMIT as usize)
-                .collect()
         }
     };
     // A swap never picks an offline original (ADR-0016), so neither does

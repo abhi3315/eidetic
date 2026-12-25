@@ -173,6 +173,12 @@ impl Ollama {
             Found::Cloud => Error::ScreenCloudModel {
                 model: model.to_string(),
             },
+            // Verdicts are kept per digest, so one cannot be keyed on nothing.
+            Found::NoDigest => Error::ScreenStatus {
+                subject: TAGS,
+                status: 200,
+                detail: format!("no digest listed for {model}"),
+            },
         })?;
         Ok(client)
     }
@@ -268,11 +274,9 @@ impl Ollama {
         if status == 200 {
             return Ok(Reply::Ok(text));
         }
-        let detail = serde_json::from_str::<Value>(&text)
-            .ok()
-            .and_then(|v| v["error"].as_str().map(str::to_string))
-            .unwrap_or_else(|| text.chars().take(REASON_CHARS).collect());
-        Ok(Reply::Status(status, detail))
+        let json = serde_json::from_str::<Value>(&text).ok();
+        let error = json.as_ref().and_then(|v| v["error"].as_str());
+        Ok(Reply::Status(status, printable(error.unwrap_or(&text))))
     }
 
     fn transport(&self, t: ureq::Transport, subject: &'static str, timeout: Duration) -> Error {
@@ -338,11 +342,12 @@ fn is_cloud_tag(name: &str) -> bool {
 enum Found {
     Missing,
     Cloud,
+    NoDigest,
 }
 
 /// The digest of `model` in an `/api/tags` answer (`model:latest` when the
 /// name has no tag). A cloud entry is refused: one with a remote host or
-/// remote model, or a cloud tag.
+/// remote model, or a cloud tag. So is an entry with no digest.
 fn find_model(tags: &Value, model: &str) -> std::result::Result<String, Found> {
     let latest = format!("{model}:latest");
     let entry = tags["models"]
@@ -359,7 +364,11 @@ fn find_model(tags: &Value, model: &str) -> std::result::Result<String, Found> {
     if set("remote_host") || set("remote_model") || is_cloud_tag(name) {
         return Err(Found::Cloud);
     }
-    Ok(entry["digest"].as_str().unwrap_or_default().to_string())
+    entry["digest"]
+        .as_str()
+        .filter(|d| !d.is_empty())
+        .map(str::to_string)
+        .ok_or(Found::NoDigest)
 }
 
 /// What one request shows the model.
@@ -491,12 +500,17 @@ fn verdict_of(obj: &Value) -> std::result::Result<Verdict, String> {
             score: score as u8,
             flags,
         },
-        reason: line
-            .unwrap_or_default()
-            .chars()
-            .take(REASON_CHARS)
-            .collect(),
+        reason: printable(line.unwrap_or_default()),
     })
+}
+
+/// `text` without control characters (a model or server could send terminal
+/// escapes), cut to [`REASON_CHARS`]: what is printed and stored.
+fn printable(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control())
+        .take(REASON_CHARS)
+        .collect()
 }
 
 /// A photo's picture: its medium thumbnail's bytes.
@@ -679,6 +693,15 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(v.screen.score, 5);
+
+        // Terminal escapes in the reason are dropped.
+        let v = parse_reply(&reply(
+            &json!({"score": 6, "flags": [], "reason": "a \u{1b}]0;title\u{7}dog\r on grass"})
+                .to_string(),
+            "",
+        ))
+        .unwrap();
+        assert_eq!(v.reason, "a ]0;titledog on grass");
     }
 
     #[test]
@@ -727,6 +750,17 @@ mod tests {
         assert!(matches!(find_model(&tags, "gemma4"), Err(Found::Missing)));
         for m in ["remote:7b", "other:7b", "gpt-oss:120b-cloud"] {
             assert!(matches!(find_model(&tags, m), Err(Found::Cloud)), "{m}");
+        }
+    }
+
+    #[test]
+    fn a_model_listed_without_a_digest_is_refused() {
+        let tags = json!({"models": [
+            {"name": "bare:7b"},
+            {"name": "blank:7b", "digest": ""},
+        ]});
+        for m in ["bare:7b", "blank:7b"] {
+            assert!(matches!(find_model(&tags, m), Err(Found::NoDigest)), "{m}");
         }
     }
 

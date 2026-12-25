@@ -10,11 +10,14 @@ to match a query lands in a reel. A test on 2026-12-19 ran Gemma 4 12B through O
 over the trip library: it was a good junk and privacy screen, a modest judge of taste and weak at
 in-points. So the model is used as a screen, not a picker.
 
-Until now nothing Eidetic sends off the process carries media. Its outbound requests are downloads: the
+Until now no request Eidetic itself makes carries media. Its outbound requests are downloads: the
 GeoNames dataset (`eidetic_core::geocoder`), pinned models by URL (`eidetic_ml::pinned`), Hugging Face
 model snapshots (SigLIP, the face models, Whisper) and the effects engine's npm packages and headless
-Chrome (`eidetic_render::engine`). None of them sends a picture. The screen does: every photo's thumbnail
-and a grid of every video's frames go to a model server. That needs a rule.
+Chrome (`eidetic_render::engine`). None of them sends a picture. The one existing path for pixels is the
+opt-in MCP `preview_sheet` (ADR-0012, `eidetic mcp --allow-previews`): it returns frames to the MCP
+client, and a cloud client passes them to its provider; rule 6 below restricts it. The screen sends
+pictures itself: every photo's thumbnail and a grid of every video's frames go to a model server. That
+needs a rule.
 
 ## Decision
 
