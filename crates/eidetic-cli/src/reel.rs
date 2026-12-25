@@ -4655,7 +4655,7 @@ mod tests {
         let bound = frame_check_bound();
         let hits = bound * 3 + 1;
         let ts = |i: usize| i as f64 * 0.5;
-        let dark = |i: usize| i % 3 == 0;
+        let dark = |i: usize| i.is_multiple_of(3);
         if let Ok(dir) = std::env::var("EIDETIC_FRAME_STUB_DIR") {
             let results: Vec<SearchResult> = (0..hits)
                 .map(|i| hit(0.9, Some(ts(i)), Some(10.0)))
