@@ -209,9 +209,10 @@ struct CreateReelParams {
     /// cover, blur, pad. Default auto. Whatever the style, the planner
     /// takes a shot that would render letterboxed or pillarboxed (see
     /// fills_frame) only after every unused shot that fills the frame,
-    /// apart from shots in doubt of being sideways, received footage and
-    /// clipped frames, which come later still (see origin and exposure);
-    /// voiceover plans do not apply this.
+    /// apart from shots in doubt of being sideways, received footage,
+    /// clipped frames and shots the local screen flagged, which come later
+    /// still (see origin, exposure and screen); voiceover plans do not
+    /// apply this.
     frame: Option<String>,
     /// Plan N candidate cut lists instead of one (different shot pools and
     /// joint styles); render each as a preview and pick.
@@ -353,7 +354,7 @@ impl EideticMcp {
     }
 
     #[tool(
-        description = "Semantic search over the whole library: photo content, video moments (with the matching timestamp), and spoken words. Returns scored hits with asset ids and file paths. Hits whose original cannot be read are marked offline ({root, why}; null otherwise), why being root-unavailable (its library root is unmounted), not-in-root (the last rescan did not find or could not read the file) or no-location (no known file holds its bytes; root is null). The mark reflects the last rescan, so a file changed since then is caught only when it is opened; reels never use offline hits."
+        description = "Semantic search over the whole library: photo content, video moments (with the matching timestamp), and spoken words. Returns scored hits with asset ids and file paths. Hits whose original cannot be read are marked offline ({root, why}; null otherwise), why being root-unavailable (its library root is unmounted), not-in-root (the last rescan did not find or could not read the file) or no-location (no known file holds its bytes; root is null). The mark reflects the last rescan, so a file changed since then is caught only when it is opened; reels never use offline hits. A hit the owner's local screen has looked at carries screen ({score 1-10, flags}; absent = not screened): junk flags by name, any private one as just \"private\". Search hides nothing, but plans and query swaps never use a private hit; exact-swap one in only when the human names it."
     )]
     async fn search_library(
         &self,
@@ -599,10 +600,10 @@ impl EideticMcp {
     }
 
     #[tool(
-        description = "Plan a reel from a prompt (or a recipe: see validate_recipe): search, quality-gate, beat-sync (with audio), assign shots (high-energy spans prefer measured motion; near-duplicate scenes, frames mostly near black or blown out, footage received from someone else (messenger forwards, downloads) and shots that would not fill the frame are held back). Writes a project file per plan and returns the cut list(s) — nothing is rendered yet; each slot carries motion, similar_to, fills_frame, origin, exposure and geometry fields explained in the cut list's signals note. Iterate with edit_reel, then call render. Assets on unmounted library roots, and clips shorter than the slot they would fill (no slot is ever shorter than 0.3 s or runs past its clip's end), are skipped and counted in the notes. \
+        description = "Plan a reel from a prompt (or a recipe: see validate_recipe): search, quality-gate, beat-sync (with audio), assign shots (high-energy spans prefer measured motion; near-duplicate scenes, frames mostly near black or blown out, footage received from someone else (messenger forwards, downloads), shots the owner's local screen flagged as junk or scored low, and shots that would not fill the frame are held back; a shot it flagged private is never placed). Writes a project file per plan and returns the cut list(s) — nothing is rendered yet; each slot carries motion, similar_to, fills_frame, origin, exposure, screen and geometry fields explained in the cut list's signals note. Iterate with edit_reel, then call render. Assets on unmounted library roots, and clips shorter than the slot they would fill (no slot is ever shorter than 0.3 s or runs past its clip's end), are skipped and counted in the notes. \
             after and before (YYYY-MM-DD, before exclusive) and place (a place/state/country substring) scope the reel: every search the plan makes uses them, the prompt's, each recipe section's (together with the section's kind and person) and the narration's. The scope is saved in the project and returned as scope in the cut list, and edit_reel's query swaps search within it (an exact swap may name a clip outside it); a scope nothing in the library falls inside is refused naming it. Photo times are camera-local and video times UTC, so a day boundary can be a few hours off. \
             The output, its preview, its .otio and the project file must not exist yet, must not be reached through a symbolic link, and must lie outside the library directory; each project gets an id that its renders and exports carry, so later calls can replace those files and nothing else. \
-            A recipe's effects are placed only when the effects engine is installed (`eidetic engine install`): a shape-split on the first run of 3-10 short, distinct slots of its section (the joints inside it become cuts), a punch-in on each stretch of its section's slots (up to 16 slots and 30 s each, skipping stretches no beat hits; only with music, since it zooms on the beat grid), a text-behind-subject on the first of its section's slots that passes the frame check, a subject-pop on the first cover-framed slot of 1-8 s in its section whose every frame holds a person who does not fill it, a freeze-title only on the reel's last slot, when that slot is in its section (in practice the closing section) and its freeze frame passes the text check (at most 3 shots are checked per text or subject-pop; the person-matte model, ~176 MB, is downloaded once for the first check). That check mattes every visible frame of a shot, as the full-size render of the project as planned does, so that render accepts a placed text or subject-pop; on a CPU it costs about a third of a second per frame, so a plan with either can take minutes per variation. A section listing alternatives places the first that fits, effects placed in the order shape-splits, punch-ins, then texts and subject-pops. Each project's notes say, one line per section asking for effects, where its effect went or why it was not placed (with alternatives, each tried one in turn), after an orientation: line when portrait overrode the recipe's orientation (leave portrait out to follow it) and a line counting the slots that still do not fill the frame (fills_frame false; prompt reels other than voiceover get that line too): tell the human, and add one by hand with edit_reel's add_effect where it did not fit. A line each also counts the slots that still hold received footage or a clipped frame: swap those when a camera alternative exists (see the signals note)."
+            A recipe's effects are placed only when the effects engine is installed (`eidetic engine install`): a shape-split on the first run of 3-10 short, distinct slots of its section (the joints inside it become cuts), a punch-in on each stretch of its section's slots (up to 16 slots and 30 s each, skipping stretches no beat hits; only with music, since it zooms on the beat grid), a text-behind-subject on the first of its section's slots that passes the frame check, a subject-pop on the first cover-framed slot of 1-8 s in its section whose every frame holds a person who does not fill it, a freeze-title only on the reel's last slot, when that slot is in its section (in practice the closing section) and its freeze frame passes the text check (at most 3 shots are checked per text or subject-pop; the person-matte model, ~176 MB, is downloaded once for the first check). That check mattes every visible frame of a shot, as the full-size render of the project as planned does, so that render accepts a placed text or subject-pop; on a CPU it costs about a third of a second per frame, so a plan with either can take minutes per variation. A section listing alternatives places the first that fits, effects placed in the order shape-splits, punch-ins, then texts and subject-pops. Each project's notes say, one line per section asking for effects, where its effect went or why it was not placed (with alternatives, each tried one in turn), after an orientation: line when portrait overrode the recipe's orientation (leave portrait out to follow it) and a line counting the slots that still do not fill the frame (fills_frame false; prompt reels other than voiceover get that line too): tell the human, and add one by hand with edit_reel's add_effect where it did not fit. A line each also counts the slots that still hold received footage, a clipped frame or a shot the screen flagged: swap those when a camera alternative exists (see the signals note)."
     )]
     async fn create_reel(
         &self,
@@ -613,7 +614,7 @@ impl EideticMcp {
 
     #[tool(
         description = "Mutate a reel project: swap a slot for a fresh search or an exact clip, move a slot's in-point, drop, pin/unpin, retime, set transitions (cut/crossfade/dip/slide/whip, e.g. \"crossfade:0.8\"; or flash, a hard cut under a white flash that peaks at the cut and fades out: \"flash\", \"flash:FADE\" or \"flash:FADE:STRENGTH\", fade 0.1-0.6 s (default 0.3), strength 0.1-1.0 (default 0.6), e.g. \"flash:0.25:0.8\"; it needs no overlap and both engines draw it), rotate, reorder, and add, re-param or remove effects such as titles. \
-            A query swap ({\"op\":\"swap\",\"slot\":4,\"query\":\"the waterfall\"}) searches within the project's saved scope (scope in the cut list: the date window and place create_reel was given), takes only a clip long enough to fill the slot (refused, naming the slot's length, when every match is shorter) and prefers shots that repeat nothing already in the reel, falling back to a repeat (similar_to shows it). An exact swap ({\"op\":\"swap\",\"slot\":4,\"asset\":\"IMG_2201\",\"start\":12.5}: asset is an asset id, a hash prefix of 8+ hex digits, a storage path or an original filename, any case, extension optional; start is the in-point in seconds, 0 when left out, none for photos) places that clip as asked: it keeps the slot's length, is refused when the in-point plus that length does not fit in the clip (naming the latest in-point) or the name is ambiguous (candidates listed with id, date, place and length; a name with exactly one match in the scope takes it), and may name a clip outside the scope (the notes say so, and say when the clip repeats a slot). start alone ({\"op\":\"swap\",\"slot\":4,\"start\":3.5}) moves the slot's own in-point and keeps everything else. Each slot's filename, asset and start in the cut list name what to give. A slot placed by hand has score 0: that is not a weak match, so pin it to keep it; no op changes the scope. Assets on unmounted library roots are skipped and counted in the notes; a slot whose original is offline is noted, and an op that must read its footage (a video retime, a cutout check) is refused until the root is back or the slot is swapped. \
+            A query swap ({\"op\":\"swap\",\"slot\":4,\"query\":\"the waterfall\"}) searches within the project's saved scope (scope in the cut list: the date window and place create_reel was given), takes only a clip long enough to fill the slot (refused, naming the slot's length, when every match is shorter) and prefers shots that repeat nothing already in the reel, falling back to a repeat (similar_to shows it); it never takes an asset the owner's local screen flagged private. An exact swap ({\"op\":\"swap\",\"slot\":4,\"asset\":\"IMG_2201\",\"start\":12.5}: asset is an asset id, a hash prefix of 8+ hex digits, a storage path or an original filename, any case, extension optional; start is the in-point in seconds, 0 when left out, none for photos) places that clip as asked: it keeps the slot's length, is refused when the in-point plus that length does not fit in the clip (naming the latest in-point) or the name is ambiguous (candidates listed with id, date, place and length; a name with exactly one match in the scope takes it), and may name a clip outside the scope (the notes say so, and say when the clip repeats a slot, or when the screen flagged it: it is placed as asked, so name a private-flagged one only when the human asks for it). start alone ({\"op\":\"swap\",\"slot\":4,\"start\":3.5}) moves the slot's own in-point and keeps everything else. Each slot's filename, asset and start in the cut list name what to give. A slot placed by hand has score 0: that is not a weak match, so pin it to keep it; no op changes the scope. Assets on unmounted library roots are skipped and counted in the notes; a slot whose original is offline is noted, and an op that must read its footage (a video retime, a cutout check) is refused until the root is back or the slot is swapped. \
             Index basis: every slot number in one call — reorder included — is the 1-based \"n\" from the cut list BEFORE the call; a drop does not renumber later ops. \
             Ops apply in a fixed order regardless of how they are listed: pin/unpin, retime, transition, swap, rotate, drop, reorder. \
             look grades the whole reel (natural, vivid, warm, cool, film, mono; {\"op\":\"look\",\"look\":\"warm\"}, no slot). \
@@ -794,7 +795,7 @@ impl EideticMcp {
         description = "PRIVACY OPT-IN: available only when the operator started the server with `eidetic mcp --allow-previews`; otherwise it is refused and nothing is read. \
             Returns a JPEG contact sheet of a reel project so you can judge the cut with your own vision: one tile per slot (the midpoint frame of a video slot's span, or the photo), framed and rotated the way the render frames it, labelled with slot number, duration and incoming transition (OPEN on slot 1). \
             These are real frames from the user's library; with a cloud client they are sent to its provider. \
-            Every tile's file (a photo's medium thumbnail, found by the hash its source names, else the slot's source) must resolve to a regular file inside the library directory: a project leading to any other file (an absolute path elsewhere, a `..` escape, or a symlink out of the library) is refused before anything is decoded, and the error names the slot. \
+            Every tile's file (a photo's medium thumbnail, found by the hash its source names, else the slot's source) must resolve to a regular file inside the library directory: a project leading to any other file (an absolute path elsewhere, a `..` escape, or a symlink out of the library) is refused before anything is decoded, and the error names the slot. So is a page with a slot the owner's local screen flagged private (by the slot's asset or the asset its file belongs to): swap that slot, or page past it with first. \
             At most 24 slots per sheet (page with first); tiles are at most 320px on the long edge. \
             A text block with the per-tile timestamps comes first, so clients that cannot show images still get the metadata. \
             Reads only: the project file and any rendered video are left untouched, and no sheet file is written."
@@ -812,6 +813,7 @@ impl EideticMcp {
             let path = PathBuf::from(&p.project);
             let proj = ReelProject::load_untrusted(&path).await?;
             let first = p.first.unwrap_or(1) as usize;
+            preview::refuse_private(&proj, first, &self.repo).await?;
             let sheet = match preview::contact_sheet(
                 &proj,
                 first,
@@ -895,6 +897,7 @@ impl EideticMcp {
         let offline = roots
             .offline(&ids, &roots.snapshot_for(&ids).await?)
             .await?;
+        let screens = self.repo.screens().fetch(&ids).await?;
         Ok(json!({
             "hits": results.iter().map(|r| {
                 let mut hit = json!({
@@ -919,6 +922,10 @@ impl EideticMcp {
                 }
                 if let Some(s) = &r.speech {
                     o.insert("speech".into(), json!(s));
+                }
+                // Score and flags only: the model's reason stays local.
+                if let Some(v) = screens.get(&r.id) {
+                    o.insert("screen".into(), screen_json(&v.screen));
                 }
                 hit
             }).collect::<Vec<_>>()
@@ -1205,6 +1212,10 @@ fn cut_list_json(proj: &ReelProject, project_path: &Path) -> Value {
             if let Some(c) = s.exposure {
                 o.insert("exposure".into(), json!(c));
             }
+            // Only a screened slot carries the key.
+            if let Some(screen) = &s.screen {
+                o.insert("screen".into(), screen_json(screen));
+            }
             if let Some(g) = s.geometry {
                 o.insert("width".into(), json!(g.width));
                 o.insert("height".into(), json!(g.height));
@@ -1217,6 +1228,13 @@ fn cut_list_json(proj: &ReelProject, project_path: &Path) -> Value {
             slot
         }).collect::<Vec<_>>(),
     })
+}
+
+/// The local screen's verdict as an MCP client sees it: the score and the
+/// junk flags, with every private flag folded into one `private`, so which
+/// private thing the model saw never leaves this machine (nor its reason).
+fn screen_json(s: &eidetic_core::screen::Screen) -> Value {
+    json!({"score": s.score, "flags": s.shared_flags()})
 }
 
 /// Where a grid's beats and bars came from — so an agent never mistakes
@@ -1234,10 +1252,11 @@ fn grid_provenance(g: &eidetic_ingest::beats::BeatGrid) -> Value {
 /// agent never mistakes a heuristic for a measurement it is not.
 const SIGNALS_NOTE: &str = "motion (videos only): mean pixel change between the matched frame and one 0.2s later, 0..1, uncalibrated — compare slots, don't threshold; null = not measured. \
      similar_to: other slots that repeat this one — the same footage (same photo, or the same moment of the same video) or a near-duplicate stored embedding (same scene, maybe a different file); null = could not be checked. \
-     fills_frame: false = a landscape shot in a portrait reel or the reverse, fitted inside the frame (over a blurred fill or between black bars, letterboxed or pillarboxed) instead of cover-cropped; prompt and recipe plans place such a shot only after every unused shot of the frame's orientation, apart from shots in doubt of being sideways, received footage and clipped frames (voiceover plans and swaps do not check, so there it only reports framing); only orientation counts, so a 4:3 shot in a 16:9 frame is true; null = size unknown. \
+     fills_frame: false = a landscape shot in a portrait reel or the reverse, fitted inside the frame (over a blurred fill or between black bars, letterboxed or pillarboxed) instead of cover-cropped; prompt and recipe plans place such a shot only after every unused shot of the frame's orientation, apart from shots in doubt of being sideways, received footage, clipped frames and shots the screen deferred (voiceover plans and swaps do not check, so there it only reports framing); only orientation counts, so a 4:3 shot in a 16:9 frame is true; null = size unknown. \
      origin: the footage source — camera (the owner's own: a camera make, or a camera filename like IMG_/VID_/PXL_/DSC at 1080p or more), received (no make, and a messenger or UUID filename, a short side of 720 px or less, or a messenger or editor app in the software tag) or unknown; origin_evidence says which fact decided it; null = a slot from before the check existed. \
      exposure: dark = the planned or query-swapped-in frame is mostly near black with no lights in it, blown = mostly blown out to white; absent = fine or not measured (voiceover slots, exact swaps and slips, or a plan with min_sharpness 0). \
-     Prompt and recipe plans take a clipped frame only after every other unused shot, and received footage only after every unused camera or unknown one (within a recipe section's own pool first), short of repeats; the plan notes count the slots that still got one. Swaps and voiceover plans defer neither (a query swap still marks the slot it fills): swap a received or clipped slot when a camera alternative exists. \
+     screen: the owner's opt-in local vision screen (`eidetic screen`, a model on their own machine): score 1-10 and flags, junk ones by name (screenshot, document, receipt, app-screen, qr-code) and every private one as just \"private\"; absent = never screened. A signal the owner overrides, not a verdict: plans never place a private-flagged asset and place a junk-flagged or score <= 3 one only after every other unused shot, clipped and received ones included (short of repeats); query swaps never bring a private one in; an exact swap places what it names and its note says the slot is flagged. Bring a private-flagged asset into a reel only when the human names it. \
+     Prompt and recipe plans take a clipped frame only after every other unused shot apart from screened-down ones, and received footage only after every unused camera or unknown one (within a recipe section's own pool first), short of repeats and screened-down shots; the plan notes count the slots that still got one. Swaps and voiceover plans defer neither, nor screened-down shots (a query swap still marks the slot it fills): swap a received, clipped or screened-down slot when a camera alternative exists. \
      width/height/rotation_cw come from file metadata: they can flag a rotation the render will not apply (may_render_sideways), but rotation 0 does not prove the picture is upright. \
      rotate: the clockwise turn (90, 180 or 270) this edit applies on top of that, set with the rotate op for a clip whose content lies on its side or upside down; absent = none. \
      sideways: what zero-shot detection made of the shot's content (videos; photos too under so400m) when it was planned or swapped in — turn is the clockwise turn that would stand it upright (90 or 270 for content on its side, 180 for upside down); applied: true means the planner already set rotate to it (undo with rotate 0 if the clip was upright), false means the evidence was weak: look before turning. Absent = not flagged, or never checked; detection misses some sideways and upside-down clips.";

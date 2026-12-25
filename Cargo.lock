@@ -1051,6 +1051,7 @@ dependencies = [
  "kamadak-exif",
  "libc",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
  "ureq 2.12.1",
@@ -1082,6 +1083,7 @@ dependencies = [
 name = "eidetic-ingest"
 version = "0.9.0"
 dependencies = [
+ "base64 0.23.1",
  "chrono",
  "eidetic-core",
  "eidetic-db",
@@ -1098,6 +1100,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tracing",
+ "ureq 2.12.1",
  "walkdir",
 ]
 

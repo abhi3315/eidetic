@@ -83,8 +83,9 @@ not invented.
      fit (the refusal names the latest in-point). A name several assets
      share takes the one inside the scope; otherwise the refusal lists
      each candidate by id, date, place and length, so ask the human which
-     one. The pick is placed as asked: it is not screened for repeats and
-     may come from outside the scope (the notes say both), it scores 0,
+     one. The pick is placed as asked: it is not checked for repeats, may
+     come from outside the scope and may be a shot the owner's screen
+     flagged (the notes say all three), it scores 0,
      and it is stood upright and framed like a planned shot.
    - **Lengths hold.** A query swap only brings in a clip long enough to
      fill the slot, and is refused (naming the slot's length) when every
@@ -569,8 +570,9 @@ edges matter.
   landscape reel renders pillarboxed. The planner prefers shots that fill
   the frame: such a shot is taken only once its section's pool (the
   prompt's hits, for a prompt reel) has no other unused shot that fills
-  it, apart from shots whose orientation is in doubt, received footage and
-  clipped frames, which come after it, as do repeats. Whatever is left is
+  it, apart from shots whose orientation is in doubt, received footage,
+  clipped frames and shots the owner's screen flagged as junk or scored
+  low, which come after it, as do repeats. Whatever is left is
   marked in the cut list (`[landscape
   shot letterboxed over a blurred fill]`, `fills_frame: false`) and
   counted in one plan note: the queries
@@ -588,12 +590,24 @@ edges matter.
   decided it ([footage-source.md](footage-source.md)). The planner takes
   a received shot only after every unused camera or unknown one (within a
   recipe section's own pool first), and a frame mostly near black or blown
-  out (`exposure: dark`/`blown`) after every other shot; repeats still
-  come last. A plan note counts the slots that got one anyway. If the
+  out (`exposure: dark`/`blown`) after every other shot apart from
+  screened-down ones; repeats still come last. A plan note counts the slots that got one anyway. If the
   human has a camera alternative, swap the slot with a query for it;
   swaps defer neither (they only mark what they bring in), so a swap can
   also bring a forward in on purpose. A night shot with lights in it (a city, stars)
   is not `dark`.
+- **The owner's screen is theirs to override.** When the owner has run
+  `eidetic screen` ([screen.md](screen.md)), a slot or search hit the
+  local model looked at carries `screen: {score, flags}`. Junk flags
+  (`screenshot`, `document`, `receipt`, `app-screen`, `qr-code`) are named;
+  every private one shows only as `private`, and the model's reason never
+  reaches you. Plans never place a private-flagged shot and place a junk
+  one or one scored 3 or less only after every other unused shot, clipped
+  and received ones included; a plan note counts the slots that got one.
+  Query swaps never bring a private shot in. An exact swap places what it
+  names and its note says the slot is flagged: name a private-flagged
+  asset only when the human asks for it by name. `preview_sheet` refuses
+  a page with a private-flagged slot; page past it with `first`.
 - **Pin what the human approves.** When the user says "keep that shot",
   `pin` it immediately — later swaps and drops will refuse to touch it.
 
@@ -618,7 +632,8 @@ edges matter.
   check existed), and `exposure` appears only on a slot whose planned or
   query-swapped-in frame was clipped: it is absent on voiceover slots,
   exact swaps and slips, and in plans with `min_sharpness` 0, which do not
-  measure it.
+  measure it. `screen` appears only on a slot the owner's local screen has
+  looked at (see "The owner's screen is theirs to override").
   Voiceover shots get the same treatment per narration span, but only
   among that span's relevant hits (the usual weak-tail floor): a repeat
   of the right scene beats a fresh but unrelated shot; a span no relevant

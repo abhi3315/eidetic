@@ -17,6 +17,7 @@
 
 use anyhow::{Context, Result, bail};
 use eidetic_core::AssetId;
+use eidetic_core::screen::Screen;
 use eidetic_db::SearchResult;
 use eidetic_ingest::beats::BeatGrid;
 pub use eidetic_ingest::origin::{Origin, Verdict as OriginVerdict};
@@ -226,6 +227,13 @@ pub struct Slot {
     /// gate off). An annotation: the render ignores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exposure: Option<Clipped>,
+    /// The local screen's score and flags for the asset (`eidetic screen`,
+    /// docs/screen.md), as stored when the slot was planned or last
+    /// annotated; never the model's reason, so a project file, an OTIO
+    /// export or an MCP reply carries none. None = not screened. An
+    /// annotation: the render ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screen: Option<Screen>,
 }
 
 /// A slot's footage source and the evidence it rests on, in words.
@@ -505,6 +513,10 @@ pub struct Signals {
     /// Candidate moments whose frame the plan measured as clipped; absent =
     /// fine, or not measured.
     clipped: HashMap<(AssetId, Option<u64>), Clipped>,
+    /// The local screen's verdicts (score and flags, `eidetic screen`) per
+    /// asset; absent = never screened, planned as if the screen did not
+    /// exist.
+    screens: HashMap<AssetId, Screen>,
 }
 
 /// Tests only: production code always says which model it compares.
@@ -526,7 +538,25 @@ impl Signals {
             misfits: std::collections::HashSet::new(),
             origins: HashMap::new(),
             clipped: HashMap::new(),
+            screens: HashMap::new(),
         }
+    }
+
+    /// Record `asset`'s screen verdict.
+    pub fn set_screen(&mut self, asset: AssetId, s: Screen) {
+        self.screens.insert(asset, s);
+    }
+
+    pub fn screen(&self, asset: AssetId) -> Option<&Screen> {
+        self.screens.get(&asset)
+    }
+
+    /// Flagged junk, scored low, or private by the screen
+    /// ([`Screen::is_marked`]): choosers place it after every other unused
+    /// shot (see [`pick`]). A private asset is kept out of search-driven
+    /// pools altogether; one that reaches a pool anyway still comes last.
+    pub fn is_screened_down(&self, asset: AssetId) -> bool {
+        self.screen(asset).is_some_and(Screen::is_marked)
     }
 
     /// Record `asset`'s footage-source verdict.
@@ -700,6 +730,9 @@ pub fn annotate(slots: &mut [Slot], signals: &Signals) {
         if let Some(v) = signals.origin(slot.asset) {
             slot.origin = Some(v.into());
         }
+        // Always assigned, so a slot whose asset was screened again under
+        // another verdict shows the new one.
+        slot.screen = signals.screen(slot.asset).cloned();
         let repeats: Vec<SlotRef> = (0..refs.len())
             .filter(|&j| j != i && signals.repeats(refs[i], refs[j]))
             .map(|j| names[j])
@@ -1040,6 +1073,9 @@ impl Slot {
             Some(Clipped::Blown) => s.push_str(" [frame blown out]"),
             None => {}
         }
+        if let Some(screen) = self.screen.as_ref().filter(|s| s.is_marked()) {
+            s.push_str(&format!(" [{}]", screen.mark()));
+        }
         s
     }
 }
@@ -1073,6 +1109,7 @@ pub(crate) fn video_slot(
         filename: None,
         origin: None,
         exposure: None,
+        screen: None,
     }
 }
 
@@ -1099,6 +1136,7 @@ fn photo_slot(r: &SearchResult, duration: f64, scenic: bool) -> Slot {
         filename: None,
         origin: None,
         exposure: None,
+        screen: None,
     }
 }
 
@@ -1216,7 +1254,12 @@ fn plain_slot(r: &SearchResult, scenes: &HashMap<AssetId, Vec<f64>>) -> Slot {
 /// lexicographic: a near-duplicate of an already-chosen shot is taken only
 /// when nothing else is left (scarcity), so no score can buy a repeat —
 /// and when scarcity forces one, [`annotate`] surfaces it as `similar_to`.
-/// Below the repeat tier, a moment whose frame is clipped to black or white
+/// Below the repeat tier, a shot the local screen flagged as junk or scored
+/// low ([`Signals::is_screened_down`]) comes after every other unused shot,
+/// clipped and received ones included: the screen says the picture is not a
+/// shot at all (a receipt, a screenshot), which outranks every flaw below;
+/// an unscreened shot is never screened down. Below that, a moment whose
+/// frame is clipped to black or white
 /// ([`Signals::clipped`]) comes after every other, then received footage
 /// ([`Signals::is_received`]) after every camera or unknown shot, whatever
 /// their orientation or fit: an unusable frame is worse than a usable
@@ -1238,12 +1281,14 @@ fn pick(
 ) -> Option<usize> {
     (0..pool.len()).filter(|&j| !used[j]).min_by(|&a, &b| {
         let dup = |j: usize| signals.repeats_any(MomentRef::of_hit(&pool[j]), chosen);
+        let screened = |j: usize| signals.is_screened_down(pool[j].id);
         let clipped = |j: usize| signals.clipped(MomentRef::of_hit(&pool[j])).is_some();
         let received = |j: usize| signals.is_received(pool[j].id);
         let doubt = |j: usize| signals.is_doubtful(pool[j].id);
         let misfit = |j: usize| signals.is_misfit(pool[j].id);
         dup(a)
             .cmp(&dup(b))
+            .then(screened(a).cmp(&screened(b)))
             .then(clipped(a).cmp(&clipped(b)))
             .then(received(a).cmp(&received(b)))
             .then(doubt(a).cmp(&doubt(b)))
@@ -2588,16 +2633,21 @@ pub fn fill_note(slots: &[Slot], fit: Fit, frame: (u32, u32)) -> Option<String> 
     Some(format!(
         "{n} slot(s) are {shots} shots in a {reel} reel and render {boxed}: their queries \
          matched no other {reel} shot the reel could use, apart from any in doubt of being \
-         sideways (marked in the cut list), received from someone else or badly exposed"
+         sideways (marked in the cut list), received from someone else, badly exposed or \
+         flagged by the screen"
     ))
 }
 
-/// The plan notes for slots that hold footage the planner defers: received
-/// footage, and moments whose frame was clipped. Each slot is marked in the
-/// cut list. A recipe fills each section from its own pool first, so a
-/// section can take one while another section's pool still holds a camera
-/// shot.
+/// The plan notes for slots that hold footage the planner defers: shots the
+/// local screen flagged as junk or scored low, received footage, and
+/// moments whose frame was clipped. Each slot is marked in the cut list. A
+/// recipe fills each section from its own pool first, so a section can take
+/// one while another section's pool still holds a camera shot.
 pub fn deferral_note(slots: &[Slot]) -> Vec<String> {
+    let screened = slots
+        .iter()
+        .filter(|s| s.screen.as_ref().is_some_and(Screen::is_marked))
+        .count();
     let received = slots
         .iter()
         .filter(|s| {
@@ -2608,18 +2658,25 @@ pub fn deferral_note(slots: &[Slot]) -> Vec<String> {
         .count();
     let clipped = slots.iter().filter(|s| s.exposure.is_some()).count();
     let mut notes = Vec::new();
+    if screened > 0 {
+        notes.push(format!(
+            "{screened} slot(s) hold shots the screen flagged as junk or scored low (marked in \
+             the cut list): their queries matched no other unused shot the reel could use, \
+             apart from repeats"
+        ));
+    }
     if received > 0 {
         notes.push(format!(
             "{received} slot(s) are received footage (marked in the cut list): their queries \
              matched no other unused camera or unknown-source shot the reel could use, apart \
-             from repeats and clipped frames"
+             from repeats, clipped frames and shots the screen flagged"
         ));
     }
     if clipped > 0 {
         notes.push(format!(
             "{clipped} slot(s) show a frame mostly near black or blown out (marked in the cut \
              list): their queries matched no other unused shot the reel could use, apart from \
-             repeats"
+             repeats and shots the screen flagged"
         ));
     }
     notes
@@ -4045,7 +4102,7 @@ pub fn photo_thumbnail(r: &SearchResult, library_dir: &Path) -> PathBuf {
 }
 
 /// The content hash a library file is named by (its stem).
-fn stem_hash(path: &Path) -> Option<eidetic_core::Sha256> {
+pub(crate) fn stem_hash(path: &Path) -> Option<eidetic_core::Sha256> {
     path.file_stem()
         .and_then(|s| s.to_str())
         .and_then(eidetic_core::Sha256::from_hex)
@@ -5577,6 +5634,43 @@ mod tests {
         assert_eq!(exposure.iter().flatten().count(), 1);
     }
 
+    /// A shot the screen flagged as junk or scored 3 or less waits behind a
+    /// clipped frame and a received shot, but ahead of a repeat; a private
+    /// one that reaches a pool waits there too. An unscreened shot and a
+    /// clean verdict rank as if nothing were screened.
+    #[test]
+    fn screened_down_shots_wait_behind_clipped_and_received_but_ahead_of_repeats() {
+        use eidetic_core::screen::Flag;
+        let screen = |score, flags: &[Flag]| Screen {
+            score,
+            flags: flags.to_vec(),
+        };
+        // 0 junk, 1 scored 2, 2 private, 3 clipped, 4 received, 5 a clean
+        // verdict, 6 unscreened, 7 a repeat of 6: best score first.
+        let pool: Vec<SearchResult> = (0..8)
+            .map(|i| hit(0.9 - i as f32 * 0.05, None, None))
+            .collect();
+        let mut s = Signals::default();
+        s.set_screen(pool[0].id, screen(9, &[Flag::Screenshot]));
+        s.set_screen(pool[1].id, screen(2, &[]));
+        s.set_screen(pool[2].id, screen(8, &[Flag::Nudity]));
+        s.set_clipped(MomentRef::of_hit(&pool[3]), Clipped::Dark);
+        s.set_origin(pool[4].id, verdict(Origin::Received));
+        s.set_screen(pool[5].id, screen(4, &[]));
+        for j in [6, 7] {
+            s.insert(
+                MomentRef::of_hit(&pool[j]),
+                Moment {
+                    frame: None,
+                    embedding: Some(vec![1.0, 0.0]),
+                    motion: None,
+                },
+            );
+        }
+        assert!(!s.is_screened_down(pool[5].id) && !s.is_screened_down(pool[6].id));
+        assert_eq!(diverse_order(&pool, &s), vec![5, 6, 4, 3, 0, 1, 2, 7]);
+    }
+
     /// A blown frame defers like a dark one, and below received footage.
     #[test]
     fn a_clipped_frame_waits_behind_a_received_shot() {
@@ -5763,8 +5857,8 @@ mod tests {
             Some(
                 "2 slot(s) are landscape shots in a portrait reel and render letterboxed: their \
                  queries matched no other portrait shot the reel could use, apart from any in \
-                 doubt of being sideways (marked in the cut list), received from someone else or \
-                 badly exposed"
+                 doubt of being sideways (marked in the cut list), received from someone else, \
+                 badly exposed or flagged by the screen"
             )
         );
         let marks: Vec<Option<String>> = slots
@@ -6679,6 +6773,7 @@ mod tests {
             filename: None,
             origin: None,
             exposure: None,
+            screen: None,
         }
     }
 
@@ -7850,6 +7945,7 @@ mod tests {
             filename: None,
             origin: None,
             exposure: None,
+            screen: None,
         }
     }
 

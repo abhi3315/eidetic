@@ -226,7 +226,7 @@ async fn bench(videos: usize, frames: usize) {
     let query = rng.unit();
     let (time, heap) = measure(5, || async {
         let hits = repo
-            .search_similar(&query, MODEL, 20, None)
+            .search_similar(&query, MODEL, 20, None, &Default::default())
             .await
             .expect("search");
         assert_eq!(hits.len(), 20);
@@ -240,7 +240,7 @@ async fn bench(videos: usize, frames: usize) {
 
     let (time, heap) = measure(5, || async {
         let hits = repo
-            .search_similar(&query, MODEL, 20, Some(&photo_ids))
+            .search_similar(&query, MODEL, 20, Some(&photo_ids), &Default::default())
             .await
             .expect("search");
         assert_eq!(hits.len(), 20);

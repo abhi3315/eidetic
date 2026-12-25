@@ -254,7 +254,7 @@ pub struct RemovalManifest {
 }
 
 /// Structured search filters combined with semantic ranking (v0.7.1).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct SearchFilters {
     /// Person name substring (matches named persons whose faces are in the
     /// asset).
@@ -1569,7 +1569,7 @@ impl AssetsRepo {
 
         let allowed = self.fetch_filtered_ids(filters).await?;
         let semantic = self
-            .rank_similar(
+            .search_similar(
                 query_vec,
                 model_id,
                 limit,
@@ -1948,21 +1948,9 @@ impl AssetsRepo {
     /// ids named a pinned revision. With `allowed` set, only those assets'
     /// rows are read, so a filtered search costs what its candidates hold
     /// and a corrupt vector only fails a search it could have ranked in.
+    /// An asset in `exclude` is never returned: it is dropped before the cut
+    /// to `limit`, so the page fills from the rest.
     pub async fn search_similar(
-        &self,
-        query_vec: &[f32],
-        model_id: &str,
-        limit: u32,
-        allowed: Option<&std::collections::HashSet<AssetId>>,
-    ) -> crate::Result<Vec<SearchResult>> {
-        self.rank_similar(query_vec, model_id, limit, allowed, &Default::default())
-            .await
-    }
-
-    /// [`Self::search_similar`], never returning an asset in `exclude`: the
-    /// excluded assets are dropped before the cut to `limit`, so the page
-    /// fills from the rest.
-    async fn rank_similar(
         &self,
         query_vec: &[f32],
         model_id: &str,
@@ -2218,6 +2206,11 @@ impl AssetsRepo {
     /// Roots and locations, over the same database (ADR-0016).
     pub fn roots(&self) -> crate::RootsRepo {
         crate::RootsRepo::new(self.pool.clone())
+    }
+
+    /// The local screen's verdicts, over the same database.
+    pub fn screens(&self) -> crate::ScreensRepo {
+        crate::ScreensRepo::new(self.pool.clone())
     }
 }
 

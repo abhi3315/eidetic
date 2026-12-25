@@ -357,7 +357,13 @@ async fn search_similar_orders_by_cosine_similarity() {
     // Query with e1: asset A should come first (score ~1.0), B second (score ~0.0).
     let query = emb_a.clone();
     let results = repo
-        .search_similar(&query, "siglip2-base-patch16-256", 10, None)
+        .search_similar(
+            &query,
+            "siglip2-base-patch16-256",
+            10,
+            None,
+            &Default::default(),
+        )
         .await
         .expect("search");
 
@@ -446,7 +452,10 @@ async fn legacy_rows_never_rank_under_a_pinned_model_id() {
 
     // Only legacy rows: a loud mismatch naming both ids, not an empty page
     // and not legacy hits.
-    let Err(err) = repo.search_similar(&v, PINNED, 10, None).await else {
+    let Err(err) = repo
+        .search_similar(&v, PINNED, 10, None, &Default::default())
+        .await
+    else {
         panic!("legacy rows must not answer a pinned query");
     };
     let msg = err.to_string();
@@ -490,7 +499,7 @@ async fn legacy_rows_never_rank_under_a_pinned_model_id() {
         .await
         .expect("re-embed photo");
     let hits = repo
-        .search_similar(&v, PINNED, 10, None)
+        .search_similar(&v, PINNED, 10, None, &Default::default())
         .await
         .expect("search");
     assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![photo]);
@@ -1231,7 +1240,7 @@ async fn an_old_density_video_is_pending_until_it_is_re_sampled_once() {
 
     // Until it is re-sampled it still ranks, by its old frames.
     let hits = repo
-        .search_similar(&unit_vector(), PINNED, 10, None)
+        .search_similar(&unit_vector(), PINNED, 10, None, &Default::default())
         .await
         .expect("search");
     assert_eq!(hits.len(), 1);
@@ -1333,7 +1342,7 @@ async fn a_failed_re_sample_keeps_the_old_frames() {
         assert_eq!(backlog.iter().map(|v| v.0).collect::<Vec<_>>(), vec![video]);
     }
     let hits = repo
-        .search_similar(&unit_vector(), PINNED, 10, None)
+        .search_similar(&unit_vector(), PINNED, 10, None, &Default::default())
         .await
         .expect("search");
     assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![video]);
@@ -1401,7 +1410,7 @@ async fn a_better_matching_photo_outranks_a_dense_video() {
             .await
             .expect("frames");
         let hits = repo
-            .search_similar(&QUERY, PINNED, 10, None)
+            .search_similar(&QUERY, PINNED, 10, None, &Default::default())
             .await
             .expect("search");
         assert_eq!(
@@ -1455,14 +1464,14 @@ async fn dense_videos_filling_the_top_still_yield_distinct_assets() {
     }
 
     let hits = repo
-        .search_similar(&QUERY, PINNED, 10, None)
+        .search_similar(&QUERY, PINNED, 10, None, &Default::default())
         .await
         .expect("search");
     assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), videos[..10]);
     assert!(hits.windows(2).all(|w| w[0].score >= w[1].score));
 
     let all = repo
-        .search_similar(&QUERY, PINNED, 100, None)
+        .search_similar(&QUERY, PINNED, 100, None, &Default::default())
         .await
         .expect("search");
     let want: Vec<_> = videos.iter().chain(&photos).copied().collect();
@@ -1471,7 +1480,7 @@ async fn dense_videos_filling_the_top_still_yield_distinct_assets() {
     // A photos-only filter still finds the photos under all those frames.
     let allowed: std::collections::HashSet<_> = photos.iter().copied().collect();
     let only = repo
-        .search_similar(&QUERY, PINNED, 3, Some(&allowed))
+        .search_similar(&QUERY, PINNED, 3, Some(&allowed), &Default::default())
         .await
         .expect("search");
     assert_eq!(only.iter().map(|h| h.id).collect::<Vec<_>>(), photos[..3]);
@@ -1500,7 +1509,7 @@ async fn search_skips_other_widths_and_fails_on_a_corrupt_vector_it_would_rank()
     .expect("video");
 
     let hits = repo
-        .search_similar(&QUERY, PINNED, 10, None)
+        .search_similar(&QUERY, PINNED, 10, None, &Default::default())
         .await
         .expect("search");
     assert_eq!(
@@ -1513,7 +1522,9 @@ async fn search_skips_other_widths_and_fails_on_a_corrupt_vector_it_would_rank()
         .execute(&pool)
         .await
         .expect("corrupt");
-    let err = repo.search_similar(&QUERY, PINNED, 10, None).await;
+    let err = repo
+        .search_similar(&QUERY, PINNED, 10, None, &Default::default())
+        .await;
     assert!(
         matches!(
             err,
@@ -1526,7 +1537,7 @@ async fn search_skips_other_widths_and_fails_on_a_corrupt_vector_it_would_rank()
     );
     let photos_only: std::collections::HashSet<_> = [photo].into_iter().collect();
     let hits = repo
-        .search_similar(&QUERY, PINNED, 10, Some(&photos_only))
+        .search_similar(&QUERY, PINNED, 10, Some(&photos_only), &Default::default())
         .await
         .expect("a filtered-out corrupt row is never decoded");
     assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![photo]);

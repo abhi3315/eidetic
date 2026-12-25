@@ -7247,3 +7247,352 @@ fn edit_reel_swaps_an_exact_clip_by_asset_and_start() {
     assert_eq!(out["slots"][2]["asset"], json!(ids[3]));
     assert_eq!(out["slots"][2]["secs"], json!(3.0));
 }
+
+// -- the local screen's verdicts on MCP surfaces ------------------------------
+
+/// What the screen fixtures' model said; it must never reach an MCP reply.
+const SCREEN_REASON: &str = "a patient in a hospital ward";
+
+/// The config [`hermetic`] points the binary at.
+fn home_config(home: &Path) -> eidetic_core::Config {
+    eidetic_core::Config {
+        database_path: home.join("eidetic.db"),
+        paths: eidetic_core::Paths {
+            library_dir: home.join("library"),
+            models_cache: home.join("models"),
+            cache_dir: home.join("eidetic-cache"),
+        },
+    }
+}
+
+/// Store a screen verdict on each `(asset, score, flags)`, as `eidetic
+/// screen` does.
+fn store_screens(home: &Path, verdicts: &[(String, u8, &[eidetic_core::screen::Flag])]) {
+    let config = home_config(home);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let pool = eidetic_db::connect(&config).await.unwrap();
+        let screens = eidetic_db::AssetsRepo::new(pool.clone()).screens();
+        for (id, score, flags) in verdicts {
+            let verdict = eidetic_core::screen::Verdict {
+                screen: eidetic_core::screen::Screen {
+                    score: *score,
+                    flags: flags.to_vec(),
+                },
+                reason: SCREEN_REASON.into(),
+            };
+            let id = eidetic_core::AssetId::from(id.parse::<uuid::Uuid>().unwrap());
+            screens
+                .store(id, &verdict, "gemma4:12b", "sha256:test")
+                .await
+                .unwrap();
+        }
+        pool.close().await;
+    });
+}
+
+/// Two photo assets in the library, each a real PNG named by its hash as a
+/// copy import stores it; returns their (id, path).
+fn hashed_photos(home: &Path) -> Vec<(String, PathBuf)> {
+    let lib = library(home);
+    let config = home_config(home);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let pool = eidetic_db::connect(&config).await.unwrap();
+        let repo = eidetic_db::AssetsRepo::new(pool.clone());
+        let mut out = Vec::new();
+        for (byte, name) in [('d', "ward.png"), ('e', "till.png")] {
+            let hash = byte.to_string().repeat(64);
+            let path = lib.join(format!("{hash}.png"));
+            image::RgbImage::from_pixel(160, 90, image::Rgb([200, 40, 40]))
+                .save(&path)
+                .unwrap();
+            let a = eidetic_db::NewAsset {
+                hash,
+                original_filename: name.into(),
+                storage_path: path.clone(),
+                file_size: 1,
+                mime_type: Some("image/png".into()),
+                date_taken: None,
+                latitude: None,
+                longitude: None,
+                camera_make: None,
+                camera_model: None,
+                lens_make: None,
+                lens_model: None,
+                focal_length: None,
+                focal_length_35mm: None,
+                aperture: None,
+                shutter: None,
+                iso: None,
+                orientation: None,
+                altitude: None,
+                gps_direction: None,
+                exif_raw: None,
+                country_code: None,
+                country_name: None,
+                admin1: None,
+                place: None,
+                place_distance_m: None,
+                thumbnails_generated: false,
+                duration_secs: None,
+                video_codec: None,
+                pixel_width: Some(160),
+                pixel_height: Some(90),
+            };
+            let id = match repo.insert_asset(a).await.unwrap() {
+                eidetic_db::InsertOutcome::Inserted(id) => id,
+                eidetic_db::InsertOutcome::Existing(_) => panic!("fixture hashes are unique"),
+            };
+            out.push((id.to_string(), path));
+        }
+        pool.close().await;
+        out
+    })
+}
+
+/// A cut-list slot carries `screen: {score, flags}` with every private flag
+/// folded into `private` and never the reason; an unscreened slot has no
+/// key, and a flag slug this build does not know reads as private. An
+/// exact swap of a private-flagged asset is placed as asked and noted.
+#[test]
+fn cut_lists_carry_the_screen_but_not_its_reason() {
+    use eidetic_core::screen::Flag;
+    let home = scratch();
+    let dir = home.path();
+    let photos = hashed_photos(dir);
+    let (ward, till) = (&photos[0], &photos[1]);
+    store_screens(
+        dir,
+        &[
+            (ward.0.clone(), 8, &[Flag::Medical, Flag::Receipt]),
+            (till.0.clone(), 2, &[Flag::Receipt]),
+        ],
+    );
+    let project = four_photos(dir);
+    let mut p = saved(&project);
+    p["slots"][0]["screen"] = json!({"score": 9, "flags": ["nudity", "screenshot"]});
+    p["slots"][1]["screen"] = json!({"score": 2, "flags": []});
+    p["slots"][3]["screen"] = json!({"score": 7, "flags": ["selfie-with-id"]});
+    std::fs::write(&project, serde_json::to_vec_pretty(&p).unwrap()).unwrap();
+
+    let mut mcp = Mcp::start(dir);
+    let edit = |mcp: &mut Mcp, ops: Value| {
+        mcp.call_raw(
+            "edit_reel",
+            json!({"project": project.to_str().unwrap(), "ops": ops}),
+        )
+    };
+    let result = edit(&mut mcp, json!([]));
+    let text = result["content"][0]["text"].as_str().unwrap().to_string();
+    assert_ne!(result["isError"], json!(true), "{text}");
+    let out: Value = serde_json::from_str(&text).unwrap();
+    let slots = out["slots"].as_array().unwrap();
+    assert_eq!(
+        slots[0]["screen"],
+        json!({"score": 9, "flags": ["screenshot", "private"]})
+    );
+    assert_eq!(slots[1]["screen"], json!({"score": 2, "flags": []}));
+    assert!(slots[2].get("screen").is_none(), "{}", slots[2]);
+    assert_eq!(
+        slots[3]["screen"],
+        json!({"score": 7, "flags": ["private"]})
+    );
+    assert!(!text.contains("nudity"), "{text}");
+    assert!(out["signals"].as_str().unwrap().contains("screen: "));
+
+    // An exact swap brings the private-flagged photo in, as asked.
+    let result = edit(
+        &mut mcp,
+        json!([{"op": "swap", "slot": 3, "asset": ward.0}]),
+    );
+    let text = result["content"][0]["text"].as_str().unwrap().to_string();
+    assert_ne!(result["isError"], json!(true), "{text}");
+    let out: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(out["slots"][2]["asset"], json!(ward.0));
+    assert_eq!(
+        out["slots"][2]["screen"],
+        json!({"score": 8, "flags": ["receipt", "private"]})
+    );
+    assert!(
+        text.contains("swap 3: ward.png is flagged private by the screen; placed as asked"),
+        "{text}"
+    );
+    assert!(!text.contains(SCREEN_REASON), "{text}");
+    assert!(!text.contains("medical"), "{text}");
+    assert!(
+        !std::fs::read_to_string(&project)
+            .unwrap()
+            .contains(SCREEN_REASON)
+    );
+}
+
+/// preview_sheet refuses a page with a private-flagged slot before anything
+/// is decoded: one whose asset is flagged, and one that claims another
+/// asset but whose source file is the flagged asset's.
+#[test]
+fn preview_sheet_refuses_a_slot_flagged_private() {
+    use eidetic_core::screen::Flag;
+    let home = scratch();
+    let dir = home.path();
+    let photos = hashed_photos(dir);
+    let (ward, till) = (&photos[0], &photos[1]);
+    store_screens(dir, &[(ward.0.clone(), 8, &[Flag::Nudity])]);
+    let project = write_project(
+        dir,
+        (320, 180),
+        "auto",
+        &[photo(&till.1, 2.0), photo(&ward.1, 2.0)],
+    );
+    let mut mcp = Mcp::start_with(dir, &["--allow-previews"]);
+    let sheet = |mcp: &mut Mcp, first: u32| {
+        let result = mcp.call_raw(
+            "preview_sheet",
+            json!({"project": project.to_str().unwrap(), "first": first}),
+        );
+        assert_eq!(result["isError"], json!(true), "{result}");
+        assert!(image_blocks(&result).is_empty(), "{result}");
+        result["content"][0]["text"].as_str().unwrap().to_string()
+    };
+
+    // Slot 2 names a random asset but its file is the flagged one's.
+    let text = sheet(&mut mcp, 1);
+    assert!(
+        text.contains("slot 2 is flagged private by the screen"),
+        "{text}"
+    );
+    // By its asset id too.
+    let mut p = saved(&project);
+    p["slots"][1]["asset"] = json!(ward.0);
+    p["slots"][1]["source"] = json!(dir.join("library/elsewhere.png"));
+    std::fs::write(&project, serde_json::to_vec_pretty(&p).unwrap()).unwrap();
+    let text = sheet(&mut mcp, 2);
+    assert!(
+        text.contains("slot 2 is flagged private by the screen"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("nudity") && !text.contains(SCREEN_REASON),
+        "{text}"
+    );
+
+    // A page that starts after the private slot is not refused for it.
+    let project = write_project(
+        dir,
+        (320, 180),
+        "auto",
+        &[photo(&ward.1, 2.0), photo(&till.1, 2.0)],
+    );
+    let result = mcp.call_raw(
+        "preview_sheet",
+        json!({"project": project.to_str().unwrap(), "first": 2}),
+    );
+    assert!(!result.to_string().contains("flagged private"), "{result}");
+}
+
+/// `search` shows the screen locally (the mark under `--fields screen`, the
+/// full verdict under `--json`), and MCP's search_library carries score and
+/// flags with private ones folded and no reason. Needs ffmpeg and a cached
+/// SigLIP base.
+#[test]
+fn search_shows_the_screen_and_mcp_never_gets_the_reason() {
+    use eidetic_core::screen::Flag;
+    let Some(models) = plan_setup() else { return };
+    let home = scratch();
+    let dir = home.path();
+    let media = dir.join("media");
+    std::fs::create_dir_all(&media).unwrap();
+    for (i, colour) in ["red", "blue"].iter().enumerate() {
+        ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c={colour}:s=320x240"),
+            "-frames:v",
+            "1",
+            media.join(format!("photo{i}.jpg")).to_str().unwrap(),
+        ]);
+    }
+    planned(dir, &models, &["import".as_ref(), media.as_os_str()]);
+    planned(dir, &models, &["embed".as_ref()]);
+    let ids: Vec<String> = {
+        let config = home_config(dir);
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let repo = eidetic_db::AssetsRepo::new(eidetic_db::connect(&config).await.unwrap());
+            let mut ids = Vec::new();
+            for i in 0..2 {
+                let hash = eidetic_ingest::hash_file(&media.join(format!("photo{i}.jpg")))
+                    .unwrap()
+                    .to_string();
+                ids.push(repo.find_by_hash(&hash).await.unwrap().unwrap().to_string());
+            }
+            ids
+        })
+    };
+    store_screens(
+        dir,
+        &[
+            (ids[0].clone(), 8, &[Flag::Medical]),
+            (ids[1].clone(), 5, &[Flag::Receipt]),
+        ],
+    );
+
+    let out = planned(
+        dir,
+        &models,
+        &[
+            "search".as_ref(),
+            "a colour".as_ref(),
+            "--fields".as_ref(),
+            "screen".as_ref(),
+        ],
+    );
+    let lines = String::from_utf8_lossy(&out.stdout).to_string();
+    let mut marks: Vec<&str> = lines.lines().collect();
+    marks.sort();
+    assert_eq!(marks, ["junk: receipt", "private"], "{lines}");
+
+    let out = planned(
+        dir,
+        &models,
+        &["search".as_ref(), "a colour".as_ref(), "--json".as_ref()],
+    );
+    let hits: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        hits.as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["screen"]["reason"] == json!(SCREEN_REASON)),
+        "{hits}"
+    );
+
+    let mut mcp = Mcp::start_env(dir, &[], &[("EIDETIC_MODELS_CACHE", &models)]);
+    let result = mcp.call_raw("search_library", json!({"query": "a colour"}));
+    let text = result["content"][0]["text"].as_str().unwrap().to_string();
+    assert_ne!(result["isError"], json!(true), "{text}");
+    assert!(
+        !text.contains(SCREEN_REASON) && !text.contains("medical"),
+        "{text}"
+    );
+    let hits: Value = serde_json::from_str(&text).unwrap();
+    let mut screens: Vec<Value> = hits["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["screen"].clone())
+        .collect();
+    screens.sort_by_key(|s| s["score"].as_u64());
+    assert_eq!(
+        screens,
+        [
+            json!({"score": 5, "flags": ["receipt"]}),
+            json!({"score": 8, "flags": ["private"]})
+        ]
+    );
+}

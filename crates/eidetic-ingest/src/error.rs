@@ -91,6 +91,70 @@ pub enum Error {
         elapsed: Duration,
         stderr_tail: String,
     },
+    /// `--endpoint` is not an `[http://]host[:port]` address.
+    #[error(
+        "--endpoint {input:?} is not an address the screen can use ({why}); give \
+         [http://]HOST[:PORT] with HOST localhost, 127.0.0.1 or [::1]"
+    )]
+    ScreenEndpointInvalid { input: String, why: &'static str },
+    /// `--endpoint` names a server that is not on this machine.
+    #[error(
+        "--endpoint {endpoint} is not on this machine; the screen sends your photos only to a \
+         server on this machine (localhost, 127.0.0.1 or [::1]), and there is no flag to \
+         change that"
+    )]
+    ScreenEndpointRemote { endpoint: String },
+    /// Nothing answered at the endpoint, or the connection broke.
+    #[error(
+        "cannot reach Ollama at {endpoint} ({detail}). Install it from \
+         https://ollama.com/download, start it (the desktop app, or `ollama serve`), then pull \
+         the model: `ollama pull {model}`"
+    )]
+    OllamaUnreachable {
+        endpoint: String,
+        model: String,
+        detail: String,
+    },
+    /// The server answered but does not have the model.
+    #[error(
+        "the Ollama server at {endpoint} does not have the model {model}{detail}; pull it \
+         with `ollama pull {model}` (or name another with --model)"
+    )]
+    OllamaModelMissing {
+        endpoint: String,
+        model: String,
+        detail: String,
+    },
+    /// The model runs on someone else's machine, so it would get the media.
+    #[error(
+        "{model} is an Ollama cloud model, which would send your photos off this machine; \
+         the screen refuses it. Pull a local model (e.g. `ollama pull gemma4:12b`)"
+    )]
+    ScreenCloudModel { model: String },
+    /// The server answered with a redirect, which the screen never follows.
+    #[error(
+        "the server at {endpoint} answered {subject} with a redirect ({status}{location}); \
+         the screen never follows one, so nothing was sent on"
+    )]
+    ScreenRedirect {
+        endpoint: String,
+        subject: &'static str,
+        status: u16,
+        location: String,
+    },
+    /// No answer before the request's deadline.
+    #[error("Ollama did not answer {subject} within {secs} s")]
+    ScreenTimeout { subject: &'static str, secs: u64 },
+    /// An error status from the server.
+    #[error("Ollama answered {subject} with {status}{}", tail(.detail))]
+    ScreenStatus {
+        subject: &'static str,
+        status: u16,
+        detail: String,
+    },
+    /// The answer held no verdict the screen can read.
+    #[error("Ollama's answer held no usable verdict: {0}")]
+    ScreenReply(String),
 }
 
 /// `": <stderr tail>"`, or nothing when the subprocess printed nothing.
